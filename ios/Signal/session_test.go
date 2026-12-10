@@ -1,0 +1,121 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net"
+	"testing"
+	"time"
+)
+
+// Exercise the user's channel entry/exit through framed socket messages. A
+// healthy session must retain its signaling socket until the user leaves.
+func TestChannelSession(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     string
+		disconnect bool
+	}{{"leave", "ok", false}, {"network loss", "ok", true}, {"access denied", "denied", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			local, remote := net.Pipe()
+			defer local.Close()
+			defer remote.Close()
+			client := &channelSocket{webSocket: &webSocket{conn: local, r: bufio.NewReader(local)}, roomID: "12", wsID: "sid"}
+			server := &webSocket{conn: remote, r: bufio.NewReader(remote)}
+			serverDone := make(chan error, 1)
+			go func() {
+				payload, err := server.readText(time.Second)
+				if err != nil {
+					serverDone <- err
+					return
+				}
+				var request struct {
+					Method string
+					Params map[string]any
+				}
+				err = json.Unmarshal(payload, &request)
+				if err != nil {
+					serverDone <- err
+					return
+				}
+				if request.Method != "chatroom/channel/enter_channel" || request.Params["room_id"] != "12" || request.Params["channel_id"] != "34" {
+					t.Errorf("unexpected join %s", payload)
+				}
+				err = server.WriteJSON(map[string]any{"id": 1, "status": tc.status, "result": map[string]string{"app_id": "app", "token": "test", "api_type": "volc"}})
+				if err != nil || tc.status != "ok" {
+					serverDone <- err
+					return
+				}
+				if tc.disconnect {
+					remote.Close()
+					serverDone <- nil
+					return
+				}
+				payload, err = server.readText(time.Second)
+				if err == nil {
+					err = json.Unmarshal(payload, &request)
+					if request.Method != "chatroom/channel/exit_channel" {
+						t.Errorf("unexpected leave %s", payload)
+					}
+				}
+				serverDone <- err
+			}()
+			session, cred, err := joinChannel(context.Background(), client, []channelOption{{ChannelID: "34"}}, "34", "56")
+			if tc.status != "ok" {
+				if err == nil || session != nil || cred.Token != "" {
+					t.Fatal("denied session returned credentials")
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cred.Channel != "34" || cred.User != "56" || cred.Token != "test" || cred.Session != session.id {
+					t.Fatal("invalid credentials")
+				}
+				if tc.disconnect {
+					deadline := time.Now().Add(time.Second)
+					for session.active.Load() && time.Now().Before(deadline) {
+						time.Sleep(time.Millisecond)
+					}
+					if session.active.Load() {
+						t.Fatal("lost signaling still active")
+					}
+				} else {
+					if !session.active.Load() {
+						t.Fatal("session ended before exit")
+					}
+					mobileSessions.Store(session.id, session)
+					defer mobileSessions.Delete(session.id)
+					for _, req := range []mobileRequest{{Action: "status", Session: session.id}, {Action: "leave", Session: session.id}} {
+						v, e := mobileCall(req)
+						if e != nil || v != true {
+							t.Fatalf("%s returned %v %v", req.Action, v, e)
+						}
+					}
+					v, _ := mobileCall(mobileRequest{Action: "status", Session: session.id})
+					if v != false {
+						t.Fatal("left session still active")
+					}
+				}
+			}
+			if err := <-serverDone; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestChannelMemberIDsKeepPrecision(t *testing.T) {
+	const id = "9123456789012345678"
+	snap := map[string]any{"view": map[string]any{"channels_v2": []any{
+		map[string]any{"channel_type": json.Number("0"), "channel_id": json.Number(id), "members": []any{
+			map[string]any{"user_id": json.Number(id), "user_info": map[string]any{"nickname": "听众"}},
+		}},
+		map[string]any{"channel_type": json.Number("1"), "channel_id": "text"},
+	}}}
+	channels := audioChannelOptions(snap)
+	if len(channels) != 1 || channels[0].ChannelID != id || channels[0].Count != 1 || channels[0].Members[0] != (memberOption{UserID: id, Nickname: "听众"}) {
+		t.Fatalf("unexpected channels %v", channels)
+	}
+}

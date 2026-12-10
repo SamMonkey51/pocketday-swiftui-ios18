@@ -1,0 +1,7 @@
+source 'https://github.com/volcengine/volcengine-specs.git'
+platform :ios, '18.0'
+project 'VoiceDesk.xcodeproj'
+target 'VoiceDesk' do
+  use_frameworks!
+  pod 'VolcEngineRTC', '3.60.108.2300', :subspecs => %w[Core RealXBase RTCFFmpeg]
+end

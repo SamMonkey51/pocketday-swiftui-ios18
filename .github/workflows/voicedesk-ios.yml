@@ -1,0 +1,61 @@
+name: VoiceDesk iOS Build
+
+on:
+  push:
+    branches: [main]
+    paths: ['ios/**', '.github/workflows/voicedesk-ios.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  device:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      APP_PATH: build/Build/Products/Release-iphoneos/VoiceDesk.app
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Test the Go signaling bridge
+        working-directory: ios/Signal
+        run: |
+          go test ./...
+          go vet ./...
+
+      - name: Generate the Xcode workspace
+        run: |
+          xcodebuild -version
+          bash prepare.sh
+
+      - name: Build the unsigned iOS device app
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -workspace VoiceDesk.xcworkspace \
+            -scheme VoiceDesk \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            'OTHER_LDFLAGS=$(inherited) -lresolv -Wl,-no_adhoc_codesign'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP_PATH/Info.plist")" = '18.0'
+          test "$(xcrun lipo -archs "$APP_PATH/VoiceDesk")" = 'arm64'
+          ditto -c -k --keepParent "$APP_PATH" build/VoiceDesk-iOS-Device.zip
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: VoiceDesk-iOS-Device
+          path: ios/build/VoiceDesk-iOS-Device.zip
+          if-no-files-found: error
+          compression-level: 0

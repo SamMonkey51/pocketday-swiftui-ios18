@@ -1,0 +1,51 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+)
+
+var mobileSessions sync.Map
+
+type mobileRequest struct {
+	Action  string
+	Cookie  string
+	Room    string
+	Channel string
+	Session string
+}
+
+func mobileCall(req mobileRequest) (any, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	switch req.Action {
+	case "rooms":
+		return fetchAccountRooms(ctx, req.Cookie)
+	case "channels":
+		return discoverRoom(ctx, req.Cookie, req.Room)
+	case "join":
+		if req.Cookie == "" || req.Room == "" || req.Channel == "" {
+			return nil, errors.New("账号或频道信息缺失")
+		}
+		session, credentials, err := joinVoice(ctx, req.Cookie, req.Room, req.Channel)
+		if err != nil {
+			return nil, err
+		}
+		mobileSessions.Store(session.id, session)
+		return credentials, nil
+	case "status":
+		value, ok := mobileSessions.Load(req.Session)
+		return ok && value.(*voiceSession).active.Load(), nil
+	case "leave":
+		if value, ok := mobileSessions.LoadAndDelete(req.Session); ok {
+			value.(*voiceSession).close()
+		}
+		return true, nil
+	default:
+		return nil, errors.New("未知操作")
+	}
+}
+
+func main() {}
