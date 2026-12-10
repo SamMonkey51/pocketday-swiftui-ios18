@@ -108,7 +108,7 @@ final class Media: NSObject, ByteRTCRoomDelegate {
         room?.delegate = nil
         select(nil)
         _ = engine?.stopAudioCapture()
-        _ = room?.leaveRoom()
+        _ = room?.leave()
         room?.destroy()
         room = nil
         if engine != nil { ByteRTCEngine.destroyRTCEngine() }
