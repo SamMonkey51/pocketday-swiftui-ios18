@@ -54,13 +54,44 @@ jobs:
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             'OTHER_LDFLAGS=$(inherited) -lresolv -Wl,-no_adhoc_codesign'
-          test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP_PATH/Info.plist")" = '18.0'
-          test "$(xcrun lipo -archs "$APP_PATH/VoiceDesk")" = 'arm64'
-          ditto -c -k --keepParent "$APP_PATH" build/VoiceDesk-iOS-Device.zip
+
+      - name: Verify and package the unsigned IPA
+        run: |
+          payload=build/ipa/Payload
+          app="$payload/VoiceDesk.app"
+          mkdir -p "$payload"
+          ditto "$APP_PATH" "$app"
+
+          test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app/Info.plist")" = '18.0'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist")" = 'iphoneos'
+          test "$(xcrun lipo -archs "$app/VoiceDesk")" = 'arm64'
+          test ! -e "$app/embedded.mobileprovision"
+
+          # Vendored frameworks can carry signatures even when Xcode signing is disabled.
+          find "$app" -type f -print0 > build/ipa-files
+          while IFS= read -r -d '' binary; do
+            kind=$(file -b "$binary")
+            [[ "$kind" == *Mach-O* ]] || continue
+            load_commands=$(xcrun otool -l "$binary")
+            if grep -qw LC_CODE_SIGNATURE <<< "$load_commands"; then
+              codesign --remove-signature "$binary"
+              load_commands=$(xcrun otool -l "$binary")
+              if grep -qw LC_CODE_SIGNATURE <<< "$load_commands"; then
+                echo "Signature remains in $binary" >&2
+                exit 1
+              fi
+            fi
+          done < build/ipa-files
+          find "$app" -type d -name _CodeSignature -prune -exec rm -r {} +
+          test -z "$(find "$app" -name _CodeSignature -print)"
+
+          ipa=build/VoiceDesk-iOS-Unsigned.ipa
+          ditto -c -k --norsrc --keepParent "$payload" "$ipa"
+          unzip -tq "$ipa"
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: VoiceDesk-iOS-Device
-          path: ios/build/VoiceDesk-iOS-Device.zip
+          name: VoiceDesk-iOS-Unsigned
+          path: ios/build/VoiceDesk-iOS-Unsigned.ipa
           if-no-files-found: error
           compression-level: 0
