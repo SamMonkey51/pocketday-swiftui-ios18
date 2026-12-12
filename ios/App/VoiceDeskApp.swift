@@ -1,12 +1,17 @@
 import SwiftUI
+import AVKit
 
 @main
 struct VoiceDeskApp: App {
     @StateObject private var store = VoiceStore()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             RoomBrowser(store: store)
+                .onChange(of: scenePhase == .active && store.media.selected != nil, initial: true) { _, watching in
+                    UIApplication.shared.isIdleTimerDisabled = watching
+                }
                 .alert("VoiceDesk", isPresented: Binding(
                     get: { store.error != nil },
                     set: { if !$0 { store.error = nil } }
@@ -167,16 +172,32 @@ private struct VideoSurface: UIViewRepresentable {
     func updateUIView(_ uiView: UIView, context: Context) {}
 }
 
+private struct AudioOutputPicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        AVRoutePickerView()
+    }
+
+    func updateUIView(_ view: AVRoutePickerView, context: Context) {}
+}
+
 private struct SessionView: View {
     @ObservedObject var store: VoiceStore
 
     @State private var expanded = false
+    @State private var controlsVisible = true
+    @State private var confirmMic = false
+    @State private var waitExpired = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 if store.phase == .listening {
-                    if let source = store.tokenSource { Text("RTC 凭据 · " + source).foregroundStyle(.secondary) }
+                    HStack {
+                        Label(store.mic ? "麦克风已开" : "麦克风已关", systemImage: store.mic ? "mic.fill" : "mic.slash")
+                            .foregroundStyle(store.mic ? Color.green : Color.secondary)
+                        Spacer()
+                        AudioOutputPicker().frame(width: 44, height: 44).accessibilityLabel("音频输出")
+                    }
                     Label(store.invisible ? "黑盒可见 · RTC 隐藏" : "黑盒和 RTC 均可见", systemImage: "person.wave.2")
                         .foregroundStyle(.secondary)
                     if let selected = store.media.selected {
@@ -186,16 +207,26 @@ private struct SessionView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 12))
                         }
                         Button("全屏观看 · " + store.label(for: selected), systemImage: "arrow.up.left.and.arrow.down.right") {
+                            controlsVisible = true
                             expanded = true
                         }
                     }
                     if let publisher = store.requestedPublisher {
                         HStack {
-                            ProgressView()
-                            Text("等待共享画面")
+                            if waitExpired {
+                                Text("尚未收到共享，请确认对方仍在共享")
+                            } else {
+                                ProgressView()
+                                Text("等待共享画面")
+                            }
                             Spacer()
                             Button("取消等待") { store.selectScreen(nil) }
-                        }.accessibilityHint("正在等待 \(publisher) 的共享流")
+                        }
+                        .task(id: publisher) {
+                            waitExpired = false
+                            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                            waitExpired = true
+                        }
                     }
                     GroupBox("屏幕共享") {
                         VStack(alignment: .leading, spacing: 12) {
@@ -211,13 +242,10 @@ private struct SessionView: View {
                                 }
                             }
                             if store.media.selected != nil {
-                                Toggle("共享声音", isOn: Binding(
-                                    get: { store.media.sharedSound },
-                                    set: {
-                                        store.media.sharedSound = $0
-                                        store.media.syncAudio()
-                                        store.objectWillChange.send()
-                                    }))
+                                Toggle("共享声音", isOn: sharedSound)
+                                Button("重新订阅画面", systemImage: "arrow.clockwise") {
+                                    store.selectScreen(store.media.selected)
+                                }
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
                     }
@@ -228,12 +256,9 @@ private struct SessionView: View {
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
-                    ViewThatFits(in: .horizontal) {
-                        HStack { audioButtons }
-                        VStack(alignment: .leading) { audioButtons }
+                    if let source = store.tokenSource {
+                        Text("RTC 凭据 · " + source).font(.caption).foregroundStyle(.secondary)
                     }
-                    Button("离开频道", role: .destructive) { Task { await store.leave() } }
-                        .buttonStyle(.bordered)
                 } else {
                     ProgressView(store.phase == .leaving ? "正在离开频道" : "正在连接频道")
                     if store.phase == .connecting {
@@ -242,28 +267,71 @@ private struct SessionView: View {
                 }
             }.padding().frame(maxWidth: 850, alignment: .leading)
         }
+        .safeAreaInset(edge: .bottom) {
+            if store.phase == .listening {
+                HStack {
+                    if !expanded { audioButtons }
+                    Button("离开", systemImage: "phone.down.fill", role: .destructive) {
+                        Task { await store.leave() }
+                    }.buttonStyle(.bordered)
+                }
+                .labelStyle(.iconOnly).controlSize(.large)
+                .frame(maxWidth: .infinity).padding(.vertical, 8).background(.regularMaterial)
+            }
+        }
         .navigationTitle(store.channel?.name ?? "语音频道")
         .onChange(of: store.media.selected) { _, stream in
             if stream == nil { expanded = false }
         }
         .fullScreenCover(isPresented: $expanded) {
-            ZStack(alignment: .topTrailing) {
+            ZStack(alignment: .bottom) {
                 Color.black.ignoresSafeArea()
                 VideoSurface(surface: store.media.surface).ignoresSafeArea()
-                Button("退出全屏", systemImage: "arrow.down.right.and.arrow.up.left") {
-                    expanded = false
-                }.buttonStyle(.borderedProminent).padding()
+                    .contentShape(Rectangle())
+                    .onTapGesture { controlsVisible.toggle() }
+                if controlsVisible {
+                    HStack {
+                        audioButtons
+                        Toggle("共享声音", systemImage: "hifispeaker.fill", isOn: sharedSound)
+                            .toggleStyle(.button)
+                        Button("退出全屏", systemImage: "arrow.down.right.and.arrow.up.left") {
+                            expanded = false
+                        }.buttonStyle(.bordered)
+                    }
+                    .labelStyle(.iconOnly).controlSize(.large)
+                    .padding(10).background(.regularMaterial, in: Capsule()).padding(.bottom)
+                }
+            }
+            .preferredColorScheme(.dark)
+            .onChange(of: store.error) { _, message in
+                if message != nil { expanded = false }
             }
         }
     }
 
+    private var sharedSound: Binding<Bool> {
+        Binding(get: { store.media.sharedSound }, set: { enabled in
+            store.media.sharedSound = enabled
+            store.media.syncAudio()
+            store.objectWillChange.send()
+        })
+    }
+
     @ViewBuilder private var audioButtons: some View {
         Button {
-            Task { await store.toggleMic() }
+            if store.invisible && !store.mic {
+                confirmMic = true
+            } else {
+                Task { await store.toggleMic() }
+            }
         } label: {
             Label(store.mic ? "关闭麦克风" : (store.invisible ? "转为可见并开麦" : "打开麦克风"),
                   systemImage: store.mic ? "mic.fill" : "mic.slash")
         }.buttonStyle(.borderedProminent).disabled(store.micPending)
+        .confirmationDialog("开麦后，RTC 其他成员也能看到你", isPresented: $confirmMic, titleVisibility: .visible) {
+            Button("转为可见并开麦") { Task { await store.toggleMic() } }
+            Button("取消", role: .cancel) {}
+        }
         Button {
             store.togglePlayback()
         } label: {
