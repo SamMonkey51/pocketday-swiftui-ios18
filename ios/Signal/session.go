@@ -10,8 +10,10 @@ import (
 )
 
 type roomOption struct {
-	RoomID string `json:"room_id"`
-	Name   string `json:"name"`
+	Count   *int           `json:"count,omitempty"`
+	Members []memberOption `json:"members"`
+	RoomID  string         `json:"room_id"`
+	Name    string         `json:"name"`
 }
 
 type channelOption struct {
@@ -22,6 +24,7 @@ type channelOption struct {
 }
 
 type memberOption struct {
+	Sharing  bool   `json:"sharing"`
 	UserID   string `json:"user_id"`
 	Nickname string `json:"nickname"`
 }
@@ -209,7 +212,7 @@ func parseMemberOptions(value any) []memberOption {
 			name = stringValue(mapValue(member, "user"), "nickname")
 		}
 		if user != "" {
-			members = append(members, memberOption{UserID: user, Nickname: name})
+			members = append(members, memberOption{UserID: user, Nickname: name, Sharing: len(mapValue(member, "screen_share_info")) > 0})
 		}
 	}
 	return members
@@ -218,6 +221,10 @@ func parseMemberOptions(value any) []memberOption {
 func audioChannelOptions(result map[string]any) []channelOption {
 	view := mapValue(result, "view")
 	channels, _ := view["channels_v2"].([]any)
+	profiles := make(map[string]string)
+	for _, member := range parseMemberOptions(view["members"]) {
+		profiles[member.UserID] = member.Nickname
+	}
 	options := make([]channelOption, 0)
 	for _, raw := range channels {
 		channel, _ := raw.(map[string]any)
@@ -236,6 +243,11 @@ func audioChannelOptions(result map[string]any) []channelOption {
 			name = "语音频道 " + id
 		}
 		members := parseMemberOptions(channel["members"])
+		for i, member := range members {
+			if member.Nickname == "" {
+				members[i].Nickname = profiles[member.UserID]
+			}
+		}
 		count := intValue(channel, "audio_count")
 		if count < len(members) {
 			count = len(members)

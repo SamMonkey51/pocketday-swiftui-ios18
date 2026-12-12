@@ -36,17 +36,22 @@ final class VoiceStore: ObservableObject {
     let media = Media()
     private var credentials: Credentials?
     private var signalMonitor: Task<Void, Never>?
+    @Published private(set) var requestedPublisher: String?
     private var waitingForSignal = false
     private var timeout: Task<Void, Never>?
 
     init() {
         media.micStopped = { [weak self] in self?.mic = false }
-        media.changed = { [weak self] in self?.objectWillChange.send() }
+        media.changed = { [weak self] in
+            self?.watchRequestedScreen()
+            self?.objectWillChange.send()
+        }
         media.warning = { [weak self] in self?.error = $0 }
         media.joined = { [weak self] in
             guard let self, self.phase == .connecting else { return }
             self.timeout?.cancel()
             self.phase = .listening
+            self.watchRequestedScreen()
         }
         media.failed = { [weak self] message in
             guard let self, let session = self.credentials?.session_id else { return }
@@ -83,9 +88,22 @@ final class VoiceStore: ObservableObject {
         catch { self.error = error.localizedDescription }
     }
 
-    func join(_ target: VoiceChannel) async {
+    private func watchRequestedScreen() {
+        guard phase == .listening, let publisher = requestedPublisher,
+              let stream = media.screens.first(where: { $0.value == publisher })?.key else { return }
+        requestedPublisher = nil
+        media.select(stream)
+    }
+
+    func selectScreen(_ stream: String?) {
+        requestedPublisher = nil
+        media.select(stream)
+    }
+
+    func join(_ target: VoiceChannel, watching publisher: String? = nil) async {
         guard let room, !loading, phase == .idle else { return }
         phase = .connecting
+        requestedPublisher = publisher
         channel = target
         invisible = joinInvisible
         waitingForSignal = true
@@ -147,6 +165,7 @@ final class VoiceStore: ObservableObject {
         signalMonitor = nil
         timeout?.cancel()
         timeout = nil
+        requestedPublisher = nil
         media.disconnect()
         mic = false
         micPending = false

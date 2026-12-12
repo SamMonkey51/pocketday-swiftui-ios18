@@ -119,3 +119,24 @@ func TestChannelMemberIDsKeepPrecision(t *testing.T) {
 		t.Fatalf("unexpected channels %v", channels)
 	}
 }
+
+func TestRoomPresenceAndSharing(t *testing.T) {
+	member := map[string]any{"user_id": "42", "screen_share_info": map[string]any{"audience_count": 0}}
+	rooms := parseAccountRooms(map[string]any{"result": map[string]any{"folders": []any{
+		map[string]any{"rooms": []any{
+			map[string]any{"room_id": "1", "members": []any{member}},
+			map[string]any{"room_id": "2", "audio_count": json.Number("0")},
+			map[string]any{"room_id": "3"},
+		}},
+	}}})
+	if len(rooms) != 3 || rooms[0].Count == nil || *rooms[0].Count != 1 || rooms[1].Count == nil || *rooms[1].Count != 0 || rooms[2].Count != nil {
+		t.Fatalf("invalid occupancy: %+v", rooms)
+	}
+	channels := audioChannelOptions(map[string]any{"view": map[string]any{
+		"members":     []any{map[string]any{"user_id": "42", "nickname": "Alex"}},
+		"channels_v2": []any{map[string]any{"channel_id": "8", "audio_count": json.Number("2"), "members": []any{member}}},
+	}})
+	if len(channels) != 1 || channels[0].Count != 2 || len(channels[0].Members) != 1 || channels[0].Members[0] != (memberOption{UserID: "42", Nickname: "Alex", Sharing: true}) {
+		t.Fatalf("missing publisher: %+v", channels)
+	}
+}

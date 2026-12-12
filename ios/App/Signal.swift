@@ -9,6 +9,8 @@ struct VoiceError: LocalizedError {
 struct VoiceRoom: Decodable, Sendable, Identifiable {
     let room_id: String
     let name: String
+    let count: Int?
+    let members: [VoiceChannel.Member]?
     var id: String { room_id }
 }
 
@@ -20,6 +22,8 @@ struct VoiceChannel: Decodable, Sendable, Identifiable {
     struct Member: Decodable, Sendable {
         let user_id: String
         let nickname: String
+        let sharing: Bool
+        var displayName: String { nickname.isEmpty ? user_id : nickname }
     }
     var id: String { channel_id }
 }

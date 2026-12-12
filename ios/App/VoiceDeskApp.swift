@@ -51,9 +51,23 @@ private struct RoomBrowser: View {
                         Text("账号中暂无房间").foregroundStyle(.secondary)
                     }
                     ForEach(store.rooms) { room in
-                        Button(room.name) {
+                        Button {
                             column = .detail
                             Task { await store.open(room) }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text(room.name)
+                                    Spacer()
+                                    if let count = room.count {
+                                        Occupancy(count: count)
+                                    }
+                                }
+                                if let members = room.members, !members.isEmpty {
+                                    Text(members.map(\.displayName).joined(separator: "、"))
+                                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                            }
                         }
                     }
                     .disabled(store.loading || store.phase != .idle)
@@ -61,32 +75,40 @@ private struct RoomBrowser: View {
                 if store.loading { ProgressView() }
             }
             .navigationTitle("VoiceDesk")
+            .refreshable {
+                if store.didLoadRooms { await store.discover() }
+            }
         } detail: {
             if store.phase != .idle {
                 SessionView(store: store)
             } else if let room = store.room {
                 List {
                     Section {
-                        Toggle("以 RTC 隐身听众进入", isOn: $store.joinInvisible)
+                        Toggle("在 RTC 中隐藏身份", isOn: $store.joinInvisible)
                     } footer: {
-                        Text("黑盒频道保留入房状态。隐身听众开麦时会切换为 RTC 可见成员。")
+                        Text("浏览名单无需加入语音。加入收听或观看共享后，黑盒频道成员仍能看到你。开启麦克风会同时公开 RTC 身份。")
                     }
                     Section("语音频道") {
                         if store.loading { ProgressView() }
                         else if store.channels.isEmpty { Text("暂无语音频道").foregroundStyle(.secondary) }
                         ForEach(store.channels) { channel in
-                            Button {
-                                Task { await store.join(channel) }
-                            } label: {
+                            VStack(alignment: .leading, spacing: 10) {
                                 HStack {
-                                    Label(channel.name, systemImage: "waveform")
+                                    Text(channel.name).font(.headline)
                                     Spacer()
-                                    Text("\(channel.count) 人").foregroundStyle(.secondary)
+                                    Occupancy(count: channel.count)
                                 }
-                            }
+                                MemberList(channel: channel) { member in
+                                    Task { await store.join(channel, watching: member.user_id) }
+                                }
+                                Button("加入收听", systemImage: "headphones") {
+                                    Task { await store.join(channel) }
+                                }.buttonStyle(.bordered)
+                            }.padding(.vertical, 5)
                         }
                     }
                 }
+                .refreshable { await store.open(room) }
                 .navigationTitle(room.name)
                 .toolbar {
                     Button("刷新", systemImage: "arrow.clockwise") { Task { await store.open(room) } }
@@ -100,37 +122,91 @@ private struct RoomBrowser: View {
     }
 }
 
+private struct Occupancy: View {
+    let count: Int
+    var body: some View {
+        Label(count == 0 ? "无人" : "\(count) 人", systemImage: count == 0 ? "person" : "person.2.fill")
+            .font(.subheadline.monospacedDigit())
+            .foregroundStyle(count == 0 ? Color.secondary : Color.green)
+    }
+}
+
+private struct MemberList: View {
+    let channel: VoiceChannel
+    var watch: ((VoiceChannel.Member) -> Void)? = nil
+
+    var body: some View {
+        let members = channel.members ?? []
+        ForEach(members, id: \.user_id) { member in
+            HStack {
+                Label(member.displayName, systemImage: "person.crop.circle")
+                    .font(.subheadline)
+                Spacer()
+                if member.sharing, let watch {
+                    Button("加入观看", systemImage: "rectangle.on.rectangle") { watch(member) }
+                        .buttonStyle(.borderedProminent).controlSize(.small)
+                }
+            }
+        }
+        if channel.count > members.count {
+            Text("另有 \(channel.count - members.count) 人未提供昵称")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
 private struct VideoSurface: UIViewRepresentable {
     let surface: UIView
-    func makeUIView(context: Context) -> UIView { surface }
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
+        surface.frame = container.bounds
+        surface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.addSubview(surface)
+        return container
+    }
     func updateUIView(_ uiView: UIView, context: Context) {}
 }
 
 private struct SessionView: View {
     @ObservedObject var store: VoiceStore
 
+    @State private var expanded = false
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 if store.phase == .listening {
                     if let source = store.tokenSource { Text("RTC 凭据 · " + source).foregroundStyle(.secondary) }
-                    Label(store.invisible ? "RTC 隐身听众" : "RTC 可见成员", systemImage: "person.wave.2")
+                    Label(store.invisible ? "黑盒可见 · RTC 隐藏" : "黑盒和 RTC 均可见", systemImage: "person.wave.2")
                         .foregroundStyle(.secondary)
-                    if store.media.selected != nil {
-                        VideoSurface(surface: store.media.surface)
-                            .aspectRatio(16 / 9, contentMode: .fit)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    if let selected = store.media.selected {
+                        if !expanded {
+                            VideoSurface(surface: store.media.surface)
+                                .aspectRatio(16 / 9, contentMode: .fit)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
+                        Button("全屏观看 · " + store.label(for: selected), systemImage: "arrow.up.left.and.arrow.down.right") {
+                            expanded = true
+                        }
+                    }
+                    if let publisher = store.requestedPublisher {
+                        HStack {
+                            ProgressView()
+                            Text("等待共享画面")
+                            Spacer()
+                            Button("取消等待") { store.selectScreen(nil) }
+                        }.accessibilityHint("正在等待 \(publisher) 的共享流")
                     }
                     GroupBox("屏幕共享") {
                         VStack(alignment: .leading, spacing: 12) {
-                            if store.media.screens.isEmpty {
+                            if store.media.screens.isEmpty && store.requestedPublisher == nil {
                                 Text("频道内暂无屏幕共享").foregroundStyle(.secondary)
                             }
                             ForEach(store.media.screens.keys.sorted(), id: \.self) { id in
                                 Button {
-                                    store.media.select(store.media.selected == id ? nil : id)
+                                    store.selectScreen(store.media.selected == id ? nil : id)
                                 } label: {
-                                    Label(store.label(for: id), systemImage:
+                                    Label((store.media.selected == id ? "停止观看 · " : "观看 · ") + store.label(for: id), systemImage:
                                             store.media.selected == id ? "stop.circle.fill" : "play.circle")
                                 }
                             }
@@ -144,6 +220,13 @@ private struct SessionView: View {
                                     }))
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
+                    }
+                    if let channel = store.channel {
+                        GroupBox("加入前的频道名单 · \(channel.count) 人") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                MemberList(channel: channel)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
                     ViewThatFits(in: .horizontal) {
                         HStack { audioButtons }
@@ -160,6 +243,18 @@ private struct SessionView: View {
             }.padding().frame(maxWidth: 850, alignment: .leading)
         }
         .navigationTitle(store.channel?.name ?? "语音频道")
+        .onChange(of: store.media.selected) { _, stream in
+            if stream == nil { expanded = false }
+        }
+        .fullScreenCover(isPresented: $expanded) {
+            ZStack(alignment: .topTrailing) {
+                Color.black.ignoresSafeArea()
+                VideoSurface(surface: store.media.surface).ignoresSafeArea()
+                Button("退出全屏", systemImage: "arrow.down.right.and.arrow.up.left") {
+                    expanded = false
+                }.buttonStyle(.borderedProminent).padding()
+            }
+        }
     }
 
     @ViewBuilder private var audioButtons: some View {
