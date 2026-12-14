@@ -133,10 +133,20 @@ func TestRoomPresenceAndSharing(t *testing.T) {
 		t.Fatalf("invalid occupancy: %+v", rooms)
 	}
 	channels := audioChannelOptions(map[string]any{"view": map[string]any{
-		"members":     []any{map[string]any{"user_id": "42", "nickname": "Alex"}},
+		"members":     []any{map[string]any{"user_id": "42", "nickname": "Alex", "avatar": "//cdn.example.org/p.png"}},
 		"channels_v2": []any{map[string]any{"channel_id": "8", "audio_count": json.Number("2"), "members": []any{member}}},
 	}})
-	if len(channels) != 1 || channels[0].Count != 2 || len(channels[0].Members) != 1 || channels[0].Members[0] != (memberOption{UserID: "42", Nickname: "Alex", Sharing: true}) {
+	if len(channels) != 1 || channels[0].Count != 2 || len(channels[0].Members) != 1 || channels[0].Members[0] != (memberOption{UserID: "42", Nickname: "Alex", Avatar: "https://cdn.example.org/p.png", Sharing: true}) {
 		t.Fatalf("missing publisher: %+v", channels)
+	}
+}
+
+func TestNestedAvatarFallback(t *testing.T) {
+	members := parseMemberOptions([]any{map[string]any{
+		"avatar":    "file:///private/test",
+		"user_info": map[string]any{"user_id": "88", "avatar_url": "http://example.org/avatar?q=1"},
+	}})
+	if len(members) != 1 || members[0].Avatar != "https://example.org/avatar?q=1" {
+		t.Fatal(members)
 	}
 }

@@ -12,12 +12,20 @@ enum TicketStore {
         guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess else { return nil }
         return item as? Data
     }
-    static func save(_ data: Data, id: String) {
+    static func remove(_ id: String) -> Bool {
+        let status = SecItemDelete(query(id) as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    @discardableResult
+    static func save(_ data: Data, id: String) -> Bool {
         let q = query(id)
         let fields: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
-        if SecItemUpdate(q as CFDictionary, fields as CFDictionary) == errSecItemNotFound {
-            SecItemAdd(q.merging(fields) { _, rhs in rhs } as CFDictionary, nil)
+        let status = SecItemUpdate(q as CFDictionary, fields as CFDictionary)
+        if status == errSecItemNotFound {
+            return SecItemAdd(q.merging(fields) { _, rhs in rhs } as CFDictionary, nil) == errSecSuccess
         }
+        return status == errSecSuccess
     }
 }
 

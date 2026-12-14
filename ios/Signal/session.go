@@ -2,14 +2,18 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
+	"strings"
 	"sync/atomic"
 	"time"
 )
 
 type roomOption struct {
+	Avatar  string         `json:"avatar,omitempty"`
 	Count   *int           `json:"count,omitempty"`
 	Members []memberOption `json:"members"`
 	RoomID  string         `json:"room_id"`
@@ -24,6 +28,7 @@ type channelOption struct {
 }
 
 type memberOption struct {
+	Avatar   string `json:"avatar,omitempty"`
 	Sharing  bool   `json:"sharing"`
 	UserID   string `json:"user_id"`
 	Nickname string `json:"nickname"`
@@ -35,6 +40,7 @@ type channelSocket struct {
 }
 
 type voiceSession struct {
+	changed       atomic.Bool
 	id, channelID string
 	*channelSocket
 	active atomic.Bool
@@ -137,10 +143,15 @@ func (s *voiceSession) maintain() {
 		if err != nil {
 			return
 		}
-		if string(frame) == "PING" {
-			if err := s.writeFrame(1, []byte("PONG")); err != nil {
-				return
+		if string(frame) != "PING" {
+			var event map[string]json.RawMessage
+			if json.Unmarshal(frame, &event) == nil && event != nil && (event["id"] == nil || event["method"] != nil) {
+				s.changed.Store(true)
 			}
+			continue
+		}
+		if err := s.writeFrame(1, []byte("PONG")); err != nil {
+			return
 		}
 	}
 }
@@ -198,21 +209,40 @@ func validRoomID(roomID string) bool {
 	return true
 }
 
+func avatarURL(profile map[string]any, keys ...string) string {
+	for _, key := range keys {
+		raw := strings.TrimSpace(stringValue(profile, key))
+		if strings.HasPrefix(raw, "//") {
+			raw = "https:" + raw
+		}
+		u, err := url.Parse(raw)
+		if err == nil && u.Hostname() != "" && u.User == nil && (u.Scheme == "https" || u.Scheme == "http") {
+			u.Scheme = "https"
+			return u.String()
+		}
+	}
+	return ""
+}
+
 func parseMemberOptions(value any) []memberOption {
 	raw, _ := value.([]any)
 	members := make([]memberOption, 0, len(raw))
 	for _, entry := range raw {
 		member, _ := entry.(map[string]any)
-		user := stringValue(member, "user_id")
-		name := stringValue(member, "nickname")
-		if name == "" {
-			name = stringValue(mapValue(member, "user_info"), "nickname")
+		item := memberOption{Sharing: len(mapValue(member, "screen_share_info")) > 0}
+		for _, profile := range []map[string]any{member, mapValue(member, "user_info"), mapValue(member, "user")} {
+			if item.UserID == "" {
+				item.UserID = stringValue(profile, "user_id")
+			}
+			if item.Nickname == "" {
+				item.Nickname = stringValue(profile, "nickname")
+			}
+			if item.Avatar == "" {
+				item.Avatar = avatarURL(profile, "avatar", "avatar_url", "avatar_thumb")
+			}
 		}
-		if name == "" {
-			name = stringValue(mapValue(member, "user"), "nickname")
-		}
-		if user != "" {
-			members = append(members, memberOption{UserID: user, Nickname: name, Sharing: len(mapValue(member, "screen_share_info")) > 0})
+		if item.UserID != "" {
+			members = append(members, item)
 		}
 	}
 	return members
@@ -221,9 +251,9 @@ func parseMemberOptions(value any) []memberOption {
 func audioChannelOptions(result map[string]any) []channelOption {
 	view := mapValue(result, "view")
 	channels, _ := view["channels_v2"].([]any)
-	profiles := make(map[string]string)
+	profiles := make(map[string]memberOption)
 	for _, member := range parseMemberOptions(view["members"]) {
-		profiles[member.UserID] = member.Nickname
+		profiles[member.UserID] = member
 	}
 	options := make([]channelOption, 0)
 	for _, raw := range channels {
@@ -244,8 +274,11 @@ func audioChannelOptions(result map[string]any) []channelOption {
 		}
 		members := parseMemberOptions(channel["members"])
 		for i, member := range members {
+			if member.Avatar == "" {
+				members[i].Avatar = profiles[member.UserID].Avatar
+			}
 			if member.Nickname == "" {
-				members[i].Nickname = profiles[member.UserID]
+				members[i].Nickname = profiles[member.UserID].Nickname
 			}
 		}
 		count := intValue(channel, "audio_count")

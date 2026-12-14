@@ -66,7 +66,7 @@ func parseAccountRooms(envelope map[string]any) []roomOption {
 			if name == "" {
 				name = "房间 " + id
 			}
-			option := roomOption{RoomID: id, Name: name, Members: parseMemberOptions(room["members"])}
+			option := roomOption{Avatar: avatarURL(room, "room_avatar", "room_icon", "icon", "avatar", "avatar_url"), RoomID: id, Name: name, Members: parseMemberOptions(room["members"])}
 			if room["audio_count"] != nil || len(option.Members) > 0 {
 				count := max(intValue(room, "audio_count"), len(option.Members))
 				option.Count = &count

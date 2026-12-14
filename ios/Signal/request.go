@@ -35,6 +35,9 @@ func mobileCall(req mobileRequest) (any, error) {
 		}
 		mobileSessions.Store(session.id, session)
 		return credentials, nil
+	case "changed":
+		value, ok := mobileSessions.Load(req.Session)
+		return ok && value.(*voiceSession).changed.Swap(false), nil
 	case "status":
 		value, ok := mobileSessions.Load(req.Session)
 		return ok && value.(*voiceSession).active.Load(), nil

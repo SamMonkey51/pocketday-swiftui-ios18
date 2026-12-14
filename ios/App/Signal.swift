@@ -8,6 +8,7 @@ struct VoiceError: LocalizedError {
 
 struct VoiceRoom: Decodable, Sendable, Identifiable {
     let room_id: String
+    let avatar: String?
     let name: String
     let count: Int?
     let members: [VoiceChannel.Member]?
@@ -22,6 +23,7 @@ struct VoiceChannel: Decodable, Sendable, Identifiable {
     struct Member: Decodable, Sendable {
         let user_id: String
         let nickname: String
+        let avatar: String?
         let sharing: Bool
         var displayName: String { nickname.isEmpty ? user_id : nickname }
     }
@@ -70,6 +72,10 @@ enum Signal {
         guard let value = try await call(["action": "join", "room": room, "channel": channel, "cookie": cookie],
                                          as: Credentials.self) else { throw VoiceError("频道未返回语音凭据") }
         return value
+    }
+
+    static func rosterChanged(_ session: String) async -> Bool {
+        (try? await call(["action": "changed", "session": session], as: Bool.self)) == true
     }
 
     static func active(_ session: String) async -> Bool {

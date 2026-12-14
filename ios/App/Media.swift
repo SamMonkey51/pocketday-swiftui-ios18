@@ -3,7 +3,7 @@ import VolcEngineRTC
 
 // All mutations and UI notifications run on the main queue. A callback queued by
 // a previous room must never attach a stream to the next room's canvas.
-final class Media: NSObject, ByteRTCRoomDelegate {
+final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
     private var engine: ByteRTCEngine?
     private var room: ByteRTCRoom?
     private var voiceTracks: [String: String] = [:]
@@ -13,6 +13,37 @@ final class Media: NSObject, ByteRTCRoomDelegate {
     private var subscribedAudio = Set<String>()
     var sharedSound = true
     let surface = UIView()
+    private var firstFrameTimer: DispatchWorkItem?
+    private var retried = false
+    private var voiceVolume = UserDefaults.standard.object(forKey: "voiceVolume") as? Double ?? 100
+    private var shareVolume = UserDefaults.standard.object(forKey: "shareVolume") as? Double ?? 100
+
+    func volume(screen: Bool) -> Double { screen ? shareVolume : voiceVolume }
+
+    func changeVolume(screen: Bool, value: Double) {
+        if screen { shareVolume = value } else { voiceVolume = value }
+        UserDefaults.standard.set(value, forKey: screen ? "shareVolume" : "voiceVolume")
+        for stream in subscribedAudio where (screenAudio[stream] != nil) == screen {
+            applyVolume(stream)
+        }
+        changed()
+    }
+
+    private func applyVolume(_ stream: String) {
+        let level = volume(screen: screenAudio[stream] != nil)
+        if engine?.setRemoteAudioPlaybackVolume(stream, volume: Int32(level)) != 0 {
+            warning("音量设置失败")
+        }
+    }
+
+    func rtcEngine(_ engine: ByteRTCEngine, onFirstRemoteVideoFrameRendered streamId: String,
+                   info: ByteRTCStreamInfo, withFrameInfo frameInfo: ByteRTCVideoFrameInfo) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.engine === engine, self.selected == streamId else { return }
+            self.firstFrameTimer?.cancel()
+            self.firstFrameTimer = nil
+        }
+    }
     var changed: () -> Void = {}
     var joined: () -> Void = {}
     var micStopped: () -> Void = {}
@@ -23,7 +54,7 @@ final class Media: NSObject, ByteRTCRoomDelegate {
         let config = ByteRTCEngineConfig()
         config.appID = c.app_id
         config.parameters = [:]
-        engine = ByteRTCEngine.createRTCEngine(config, delegate: nil)
+        engine = ByteRTCEngine.createRTCEngine(config, delegate: self)
         guard let engine, let target = engine.createRTCRoom(c.channel_id) else {
             throw VoiceError("无法创建 RTC 房间")
         }
@@ -64,7 +95,10 @@ final class Media: NSObject, ByteRTCRoomDelegate {
         guard engine?.setPlaybackVolume(muted ? 0 : 100) == 0 else { throw VoiceError("播放音量设置失败") }
     }
 
-    func select(_ stream: String?) {
+    func select(_ stream: String?, retry: Bool = false) {
+        firstFrameTimer?.cancel()
+        firstFrameTimer = nil
+        retried = retry
         guard let room, let engine else { return }
         if let old = selected {
             _ = engine.setRemoteVideoCanvas(old, withCanvas: nil)
@@ -78,6 +112,14 @@ final class Media: NSObject, ByteRTCRoomDelegate {
             if engine.setRemoteVideoCanvas(stream, withCanvas: canvas) == 0 &&
                 room.subscribeStreamVideo(stream, subscribe: true) == 0 {
                 selected = stream
+                let timer = DispatchWorkItem { [weak self] in
+                    guard let self, self.selected == stream else { return }
+                    if self.retried {
+                        self.warning("尚未收到共享画面，请检查网络或重新订阅")
+                    } else { self.select(stream, retry: true) }
+                }
+                firstFrameTimer = timer
+                DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timer)
             } else {
                 _ = engine.setRemoteVideoCanvas(stream, withCanvas: nil)
                 warning("共享画面订阅失败，请重新选择")
@@ -100,6 +142,7 @@ final class Media: NSObject, ByteRTCRoomDelegate {
         for id in wanted.subtracting(subscribedAudio) {
             if room.subscribeStreamAudio(id, subscribe: true) == 0 {
                 subscribedAudio.insert(id)
+                applyVolume(id)
             } else { warning("音轨订阅失败") }
         }
     }
