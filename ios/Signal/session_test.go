@@ -52,6 +52,10 @@ func TestChannelSession(t *testing.T) {
 					serverDone <- nil
 					return
 				}
+				if err = server.WriteJSON(map[string]any{"method": "room_changed"}); err != nil {
+					serverDone <- err
+					return
+				}
 				payload, err = server.readText(time.Second)
 				if err == nil {
 					err = json.Unmarshal(payload, &request)
@@ -86,6 +90,16 @@ func TestChannelSession(t *testing.T) {
 						t.Fatal("session ended before exit")
 					}
 					mobileSessions.Store(session.id, session)
+					deadline := time.Now().Add(time.Second)
+					for !session.changed.Load() && time.Now().Before(deadline) {
+						time.Sleep(time.Millisecond)
+					}
+					for _, expected := range []bool{true, false} {
+						changed, err := mobileCall(mobileRequest{Action: "changed", Session: session.id})
+						if err != nil || changed != expected {
+							t.Errorf("notification pending = %v, want %v", changed, expected)
+						}
+					}
 					defer mobileSessions.Delete(session.id)
 					for _, req := range []mobileRequest{{Action: "status", Session: session.id}, {Action: "leave", Session: session.id}} {
 						v, e := mobileCall(req)

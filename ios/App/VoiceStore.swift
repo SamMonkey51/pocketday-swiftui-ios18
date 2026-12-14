@@ -59,6 +59,7 @@ final class VoiceStore: ObservableObject {
     @Published private(set) var reconnecting = false
     private var retryTask: Task<Void, Never>?
     private var refreshing = false
+    private var lastRefresh = Date.distantPast
     private var favoritesKey: String? {
         guard let id = cookie.split(separator: ";").map({ $0.trimmingCharacters(in: .whitespaces) })
             .first(where: { $0.hasPrefix("user_heybox_id=") }) else { return nil }
@@ -95,8 +96,10 @@ final class VoiceStore: ObservableObject {
         await discover()
     }
 
-    func refreshRoster(includeRooms: Bool) async {
+    func refreshRoster(includeRooms: Bool, notification: Bool = false) async {
+        if notification && Date().timeIntervalSince(lastRefresh) < 4 { return }
         guard !refreshing, !loading, didLoadRooms, phase == .idle || phase == .listening else { return }
+        lastRefresh = Date()
         refreshing = true
         defer { refreshing = false }
         let account = cookie
@@ -228,7 +231,7 @@ final class VoiceStore: ObservableObject {
                         return
                     }
                     if await Signal.rosterChanged(c.session_id), credentials?.session_id == c.session_id {
-                        Task { await self.refreshRoster(includeRooms: false) }
+                        Task { await self.refreshRoster(includeRooms: false, notification: true) }
                     }
                 }
             }

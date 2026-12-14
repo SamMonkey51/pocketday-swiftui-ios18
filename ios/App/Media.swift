@@ -14,7 +14,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
     var sharedSound = true
     let surface = UIView()
     private var firstFrameTimer: DispatchWorkItem?
-    private var retried = false
+    private var freezeTimer: DispatchWorkItem?
     private var voiceVolume = UserDefaults.standard.object(forKey: "voiceVolume") as? Double ?? 100
     private var shareVolume = UserDefaults.standard.object(forKey: "shareVolume") as? Double ?? 100
 
@@ -44,6 +44,26 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
             self.firstFrameTimer = nil
         }
     }
+    func rtcEngine(_ engine: ByteRTCEngine, onRemoteVideoStateChanged streamId: String,
+                   info: ByteRTCStreamInfo, withVideoState state: ByteRTCRemoteVideoState,
+                   withVideoStateReason reason: ByteRTCRemoteVideoStateChangeReason) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.engine === engine, self.selected == streamId else { return }
+            if state.rawValue == 2 {
+                self.freezeTimer?.cancel()
+                self.freezeTimer = nil
+            } else if (state.rawValue == 3 || state.rawValue == 4),
+                      self.freezeTimer == nil, self.firstFrameTimer == nil {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.selected == streamId else { return }
+                    self.select(streamId, retry: true)
+                }
+                self.freezeTimer = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: work)
+            }
+        }
+    }
+
     var changed: () -> Void = {}
     var joined: () -> Void = {}
     var micStopped: () -> Void = {}
@@ -98,7 +118,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
     func select(_ stream: String?, retry: Bool = false) {
         firstFrameTimer?.cancel()
         firstFrameTimer = nil
-        retried = retry
+        freezeTimer?.cancel()
+        freezeTimer = nil
         guard let room, let engine else { return }
         if let old = selected {
             _ = engine.setRemoteVideoCanvas(old, withCanvas: nil)
@@ -114,7 +135,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
                 selected = stream
                 let timer = DispatchWorkItem { [weak self] in
                     guard let self, self.selected == stream else { return }
-                    if self.retried {
+                    if retry {
                         self.warning("尚未收到共享画面，请检查网络或重新订阅")
                     } else { self.select(stream, retry: true) }
                 }
