@@ -31,9 +31,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
 
     private func applyVolume(_ stream: String) {
         let level = volume(screen: screenAudio[stream] != nil)
-        if engine?.setRemoteAudioPlaybackVolume(stream, volume: Int32(level)) != 0 {
-            warning("音量设置失败")
-        }
+        _ = engine?.setRemoteAudioPlaybackVolume(stream, volume: Int32(level))
     }
 
     func rtcEngine(_ engine: ByteRTCEngine, onFirstRemoteVideoFrameRendered streamId: String,
@@ -71,6 +69,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
     var warning: (String) -> Void = { _ in }
 
     func connect(_ c: Credentials, invisible: Bool) throws {
+        if engine != nil || room != nil { disconnect() }
         let config = ByteRTCEngineConfig()
         config.appID = c.app_id
         config.parameters = [:]
@@ -164,7 +163,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
             if room.subscribeStreamAudio(id, subscribe: true) == 0 {
                 subscribedAudio.insert(id)
                 applyVolume(id)
-            } else { warning("音轨订阅失败") }
+            }
         }
     }
 
@@ -194,9 +193,12 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
     func rtcRoom(_ rtcRoom: ByteRTCRoom, onRoomStateChanged roomId: String, withUid uid: String,
                  state: Int, extraInfo: String) {
         receive(rtcRoom) { media in
-            if state == 0 { media.joined() }
-            else if state < 0 { media.failed(state, "RTC 连接已结束（\(state)）") }
-            else { media.warning("RTC 状态 \(state)") }
+            if state == 0 {
+                media.syncAudio()
+                media.joined()
+            } else if state < 0 {
+                media.failed(state, "RTC 连接已结束（\(state)）")
+            }
         }
     }
 

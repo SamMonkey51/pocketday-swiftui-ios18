@@ -109,14 +109,36 @@ enum TicketStore {
 struct Ticket: Codable, Sendable, Identifiable {
     static let ttl: TimeInterval = 41400 // 11.5 hours, matching desktop credentialTTL
 
-    let user_id, room_id, channel_id, provider, app_id, token, expire_at: String
+    let user_id: String
+    let room_id: String
+    let channel_id: String
+    let provider: String?
+    let app_id: String
+    let token: String
+    let expire_at: String
 
     var id: String { "\(room_id):\(channel_id)" }
 
+    /// Parses RFC3339 and Go/C++ RFC3339Nano timestamps (e.g. 2026-12-20T09:50:12.123456789+08:00).
+    /// Apple's ISO8601DateFormatter fails on >3 fractional digits, so we strip sub-second digits first.
+    static func parseRFC3339(_ raw: String) -> Date? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        var cleaned = s
+        if let dot = s.firstIndex(of: ".") {
+            var end = s.index(after: dot)
+            while end < s.endIndex && s[end].isNumber {
+                end = s.index(after: end)
+            }
+            cleaned = String(s[..<dot]) + String(s[end...])
+        }
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime]
+        return fmt.date(from: cleaned)
+    }
+
     var expireDate: Date? {
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return withFrac.date(from: expire_at) ?? ISO8601DateFormatter().date(from: expire_at)
+        Self.parseRFC3339(expire_at)
     }
 
     var remainingSeconds: Int {
@@ -124,7 +146,10 @@ struct Ticket: Codable, Sendable, Identifiable {
     }
 
     func valid(user: String, room: String, channel: String) -> Bool {
-        provider == "volc" && user_id == user && room_id == room && channel_id == channel &&
+        let prov = (provider ?? "volc").trimmingCharacters(in: .whitespacesAndNewlines)
+        let providerOK = prov.isEmpty || prov == "volc"
+        let userOK = user.isEmpty || user_id == user
+        return providerOK && userOK && room_id == room && channel_id == channel &&
             !app_id.isEmpty && !token.isEmpty && (expireDate?.timeIntervalSinceNow ?? 0) > 60
     }
 
@@ -173,6 +198,12 @@ struct RemoteServerStatus: Decodable, Sendable {
     let credentials: [RemoteCredentialSummary]?
 }
 
+enum CacheLookupResult: Sendable {
+    case hit(Credentials)
+    case miss
+    case remoteFailed(String)
+}
+
 private final class NoRedirect: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
@@ -218,7 +249,7 @@ enum TicketResolver {
     }
 
     private static func send(_ address: String, key: String, method: String, path: String,
-                             query: [URLQueryItem] = [], body: Data? = nil, timeout: TimeInterval = 5) async throws -> (Data, Int) {
+                             query: [URLQueryItem] = [], body: Data? = nil, timeout: TimeInterval = 8) async throws -> (Data, Int) {
         guard let endpoint = makeEndpoint(address, path: path, query: query) else {
             throw VoiceError("远端服务器地址格式无效")
         }
@@ -249,33 +280,47 @@ enum TicketResolver {
         return (data, code)
     }
 
-    static func fetchRemoteCredential(address: String, key: String, user: String, room: String, channel: String) async -> Ticket? {
-        guard !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        let query = [
-            URLQueryItem(name: "user_id", value: user),
+    static func fetchRemoteCredentialStrict(address: String, key: String, user: String, room: String, channel: String) async throws -> Ticket? {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var query = [
             URLQueryItem(name: "room_id", value: room),
             URLQueryItem(name: "channel_id", value: channel)
         ]
+        if !user.isEmpty {
+            query.insert(URLQueryItem(name: "user_id", value: user), at: 0)
+        }
         struct Reply: Decodable { let found: Bool; let credential: Ticket? }
-        guard let (data, _) = try? await send(address, key: key, method: "GET", path: "api/remote/credential", query: query, timeout: 3.5),
-              let reply = try? JSONDecoder().decode(Reply.self, from: data),
-              reply.found, let ticket = reply.credential,
-              ticket.valid(user: user, room: room, channel: channel) else { return nil }
+        let (data, _) = try await send(trimmed, key: key, method: "GET", path: "api/remote/credential", query: query, timeout: 8)
+        let reply = try JSONDecoder().decode(Reply.self, from: data)
+        guard reply.found, let ticket = reply.credential else { return nil }
+        guard ticket.expireDate != nil else {
+            throw VoiceError("远端凭据过期时间格式无法识别（\(ticket.expire_at)）")
+        }
+        guard ticket.valid(user: user, room: room, channel: channel) else {
+            return nil
+        }
         return ticket
+    }
+
+    static func fetchRemoteCredential(address: String, key: String, user: String, room: String, channel: String) async -> Ticket? {
+        try? await fetchRemoteCredentialStrict(address: address, key: key, user: user, room: room, channel: channel)
     }
 
     static func deleteRemoteCredential(address: String, key: String, user: String, room: String, channel: String) async {
         guard !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let query = [
-            URLQueryItem(name: "user_id", value: user),
+        var query = [
             URLQueryItem(name: "room_id", value: room),
             URLQueryItem(name: "channel_id", value: channel)
         ]
-        _ = try? await send(address, key: key, method: "DELETE", path: "api/remote/credential", query: query, timeout: 4)
+        if !user.isEmpty {
+            query.insert(URLQueryItem(name: "user_id", value: user), at: 0)
+        }
+        _ = try? await send(address, key: key, method: "DELETE", path: "api/remote/credential", query: query, timeout: 5)
     }
 
     static func fetchRemoteStatus(address: String, key: String) async throws -> RemoteServerStatus {
-        let (data, _) = try await send(address, key: key, method: "GET", path: "api/remote/status", timeout: 6)
+        let (data, _) = try await send(address, key: key, method: "GET", path: "api/remote/status", timeout: 8)
         return try JSONDecoder().decode(RemoteServerStatus.self, from: data)
     }
 
@@ -293,7 +338,7 @@ enum TicketResolver {
             var channels: [RemoteChannelTarget]
             var refresh_before_minutes: Int?
         }
-        let (data, _) = try await send(address, key: key, method: "GET", path: "api/remote/config", timeout: 6)
+        let (data, _) = try await send(address, key: key, method: "GET", path: "api/remote/config", timeout: 8)
         var config = (try? JSONDecoder().decode(ConfigBody.self, from: data)) ?? ConfigBody(channels: [], refresh_before_minutes: nil)
         config.channels.removeAll { $0.room_id == target.room_id && $0.channel_id == target.channel_id }
         if include {
@@ -304,21 +349,30 @@ enum TicketResolver {
     }
 
     /// Priority 1: Local Keychain cache (0 signaling).
-    /// Priority 2: Remote token-server cache (0 signaling, persisted to Keychain).
-    static func cached(user: String, room: String, channel: String, address: String, key: String) async -> Credentials? {
-        guard !user.isEmpty else { return nil }
-        if let local = TicketStore.readTicket(user: user, room: room, channel: channel) {
-            return Credentials(session_id: "", channel_id: local.channel_id, user_id: local.user_id,
-                               app_id: local.app_id, token: local.token,
-                               source: "本机缓存 · 零痕迹", expireAt: local.expireDate)
+    /// Priority 2: Remote token-server cache (0 signaling, saved to Keychain).
+    /// Errors from a configured remote server are surfaced explicitly instead of silently falling back to signaling.
+    static func resolveCached(user: String, room: String, channel: String, address: String, key: String) async -> CacheLookupResult {
+        if !user.isEmpty, let local = TicketStore.readTicket(user: user, room: room, channel: channel) {
+            return .hit(Credentials(session_id: "", channel_id: local.channel_id, user_id: local.user_id,
+                                    app_id: local.app_id, token: local.token,
+                                    source: "本机缓存 · 零痕迹", expireAt: local.expireDate))
         }
-        if let remote = await fetchRemoteCredential(address: address, key: key, user: user, room: room, channel: channel) {
-            TicketStore.saveTicket(remote)
-            return Credentials(session_id: "", channel_id: remote.channel_id, user_id: remote.user_id,
-                               app_id: remote.app_id, token: remote.token,
-                               source: "远端缓存 · 零痕迹", expireAt: remote.expireDate)
+        let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAddress.isEmpty else { return .miss }
+        do {
+            if let remote = try await fetchRemoteCredentialStrict(address: trimmedAddress, key: key, user: user, room: room, channel: channel) {
+                let normalized = Ticket.make(user: remote.user_id, room: remote.room_id, channel: remote.channel_id,
+                                             app: remote.app_id, token: remote.token,
+                                             expireAt: remote.expireDate ?? Date().addingTimeInterval(Ticket.ttl))
+                TicketStore.saveTicket(normalized)
+                return .hit(Credentials(session_id: "", channel_id: remote.channel_id, user_id: remote.user_id,
+                                        app_id: remote.app_id, token: remote.token,
+                                        source: "远端缓存 · 零痕迹", expireAt: remote.expireDate))
+            }
+            return .miss
+        } catch {
+            return .remoteFailed(error.localizedDescription)
         }
-        return nil
     }
 
     @discardableResult
@@ -334,7 +388,7 @@ enum TicketResolver {
         if seconds <= 0 { return "已过期" }
         let hours = seconds / 3600
         let minutes = (seconds % 3600) / 60
-        if hours > 0 { return "\(hours) 小时 \(minutes) 分钟" }
-        return "\(max(1, minutes)) 分钟"
+        if hours > 0 { return "\(hours)h \(minutes)m" }
+        return "\(max(1, minutes))m"
     }
 }

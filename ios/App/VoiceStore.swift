@@ -17,6 +17,11 @@ final class VoiceStore: ObservableObject {
         let publisher: String?
     }
 
+    struct CacheBadgeInfo {
+        let remainingSeconds: Int
+        let sourceLabel: String // "本机" or "远端"
+    }
+
     private static let rtcAuthErrors: Set<Int> = [-1000, -1009, -1010, -1025, -1026]
 
     @Published var remember = false {
@@ -44,7 +49,13 @@ final class VoiceStore: ObservableObject {
     @Published private(set) var channel: VoiceChannel?
     @Published private(set) var loading = false
     @Published private(set) var phase: Phase = .idle
-    @Published var joinInvisible = true
+    @Published var showVoiceStage = false
+    @Published var joinInvisible = UserDefaults.standard.object(forKey: "joinInvisible") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(joinInvisible, forKey: "joinInvisible") }
+    }
+    @Published var strictStealth = UserDefaults.standard.object(forKey: "strictStealth") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(strictStealth, forKey: "strictStealth") }
+    }
     @Published private(set) var invisible = true
     @Published private(set) var signalingInChannel = false
     @Published private(set) var mic = false
@@ -63,6 +74,7 @@ final class VoiceStore: ObservableObject {
     @Published private(set) var remoteStatus: RemoteServerStatus?
     @Published private(set) var remoteError: String?
     @Published private(set) var remoteBusy = false
+    @Published private(set) var resolvingChannelID: String?
     @Published private(set) var prefetchingChannelID: String?
     @Published private(set) var favorites = [Favorite]()
     @Published private(set) var rosterStale = false
@@ -75,10 +87,15 @@ final class VoiceStore: ObservableObject {
         return TicketResolver.formatRemaining(max(0, Int(expireAt.timeIntervalSinceNow)))
     }
     var visibilitySummary: String {
-        if !signalingInChannel && invisible { return "完全隐身 · 黑盒不显示 · RTC 隐藏" }
+        if !signalingInChannel && invisible { return "完全隐身 · 零黑盒信令 · RTC 隐藏" }
         if !signalingInChannel { return "仅语音连接 · 黑盒不显示 · RTC 可见" }
         if invisible { return "黑盒可见 · RTC 隐藏" }
         return "普通模式 · 黑盒与 RTC 均可见"
+    }
+    var shortStealthBadge: String {
+        if !signalingInChannel && invisible { return "完全隐身" }
+        if !signalingInChannel { return "仅语音" }
+        return "普通在线"
     }
     var currentUserID: String {
         cookie.components(separatedBy: ";")
@@ -88,6 +105,16 @@ final class VoiceStore: ObservableObject {
     }
     var hasRemoteConfigured: Bool {
         !remoteURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    var activeRoomName: String {
+        if let id = joinedRoomID, let match = rooms.first(where: { $0.id == id }) {
+            return match.name
+        }
+        return room?.name ?? "语音频道"
+    }
+
+    func roomName(for roomID: String) -> String {
+        rooms.first(where: { $0.id == roomID })?.name ?? "房间 \(roomID)"
     }
 
     let media = Media()
@@ -112,22 +139,21 @@ final class VoiceStore: ObservableObject {
         return uid.isEmpty ? nil : "favorites.user_heybox_id=" + uid
     }
 
-    func cachedRemainingSeconds(roomID: String, channelID: String) -> Int? {
-        var best: Int?
+    func cacheBadge(roomID: String, channelID: String) -> CacheBadgeInfo? {
         if let local = localTickets.first(where: { $0.room_id == roomID && $0.channel_id == channelID }),
            local.remainingSeconds > 60 {
-            best = local.remainingSeconds
+            return CacheBadgeInfo(remainingSeconds: local.remainingSeconds, sourceLabel: "本机")
         }
         if let remote = remoteStatus?.credentials?.first(where: {
             $0.room_id == roomID && $0.channel_id == channelID && $0.valid && $0.remaining_seconds > 60
         }) {
-            best = max(best ?? 0, remote.remaining_seconds)
+            return CacheBadgeInfo(remainingSeconds: remote.remaining_seconds, sourceLabel: "远端")
         }
-        return best
+        return nil
     }
 
     func hasCachedCredential(roomID: String, channelID: String) -> Bool {
-        cachedRemainingSeconds(roomID: roomID, channelID: channelID) != nil
+        cacheBadge(roomID: roomID, channelID: channelID) != nil
     }
 
     func isRemoteScheduled(roomID: String, channelID: String) -> Bool {
@@ -164,7 +190,7 @@ final class VoiceStore: ObservableObject {
         defer { remoteBusy = false }
         do {
             try await TicketResolver.syncCookie(address: remoteURL, key: apiKey, cookie: trimmed)
-            notice = "Cookie 已同步到远端凭据服务"
+            notice = "Cookie 已同步到远端服务"
             await refreshRemoteStatus()
         } catch {
             self.error = "同步 Cookie 失败：" + error.localizedDescription
@@ -177,7 +203,7 @@ final class VoiceStore: ObservableObject {
         defer { remoteBusy = false }
         do {
             try await TicketResolver.triggerRemoteRefresh(address: remoteURL, key: apiKey)
-            notice = "已触发远端安全检测（仅无人频道会刷新）"
+            notice = "已触发远端无人安全检测"
             try? await Task.sleep(for: .milliseconds(700))
             await refreshRemoteStatus()
         } catch {
@@ -200,6 +226,11 @@ final class VoiceStore: ObservableObject {
         }
     }
 
+    func removeLocalTicket(_ ticket: Ticket) {
+        TicketStore.removeTicket(user: ticket.user_id, room: ticket.room_id, channel: ticket.channel_id)
+        refreshLocalTickets()
+    }
+
     func clearLocalTickets() {
         TicketStore.clearTickets(user: currentUserID)
         refreshLocalTickets()
@@ -207,7 +238,7 @@ final class VoiceStore: ObservableObject {
     }
 
     func prefetchCredential(for target: VoiceChannel) async {
-        guard let room, !loading, phase == .idle, prefetchingChannelID == nil else { return }
+        guard let room, !loading, phase == .idle, prefetchingChannelID == nil, resolvingChannelID == nil else { return }
         let trimmed = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { error = "请先输入账号 Cookie"; return }
         prefetchingChannelID = target.id
@@ -216,14 +247,14 @@ final class VoiceStore: ObservableObject {
             let cred = try await Signal.acquire(room: room.id, channel: target.id, cookie: trimmed, requireEmpty: true)
             TicketResolver.storeLive(cred, room: room.id)
             refreshLocalTickets()
-            notice = "「\(target.name)」凭据已缓存（11.5 小时内可零痕迹隐身进入）"
+            notice = "「\(target.name)」凭据已缓存（11.5h 零痕迹）"
         } catch {
             self.error = error.localizedDescription
         }
     }
 
     func prefetchEmptyChannels() async {
-        guard let room, !loading, phase == .idle, prefetchingChannelID == nil else { return }
+        guard let room, !loading, phase == .idle, prefetchingChannelID == nil, resolvingChannelID == nil else { return }
         let targets = channels.filter { $0.count == 0 && !hasCachedCredential(roomID: room.id, channelID: $0.id) }
         guard !targets.isEmpty else {
             notice = "当前没有需要预取的无人频道"
@@ -245,7 +276,7 @@ final class VoiceStore: ObservableObject {
         }
         prefetchingChannelID = nil
         if succeeded > 0 {
-            notice = "已预取 \(succeeded) 个无人频道的隐身凭据"
+            notice = "已预取 \(succeeded) 个无人频道凭据"
         }
     }
 
@@ -293,7 +324,7 @@ final class VoiceStore: ObservableObject {
                 let updated = try await Signal.channels(in: selection, cookie: account.trimmingCharacters(in: .whitespacesAndNewlines))
                 guard cookie == account, room?.id == selection, !loading, connectionID == connID else { return }
                 channels = updated
-                if let current = channel {
+                if let current = channel, selection == joinedRoomID {
                     if let match = updated.first(where: { $0.id == current.id }) { channel = match }
                     else { rosterStale = true; return }
                 }
@@ -316,7 +347,7 @@ final class VoiceStore: ObservableObject {
             self?.watchRequestedScreen()
             self?.objectWillChange.send()
         }
-        media.warning = { [weak self] in self?.error = $0 }
+        media.warning = { [weak self] in self?.notice = $0 }
         media.joined = { [weak self] in
             guard let self, self.phase == .connecting else { return }
             self.timeout?.cancel()
@@ -324,7 +355,6 @@ final class VoiceStore: ObservableObject {
             self.phase = .listening
             self.didAutoReconnect = false
             if !self.signalingInChannel, let tempSession = self.credentials?.session_id, !tempSession.isEmpty {
-                // exit_channel was already sent right after enter_channel; close the temp socket now that RTC joined.
                 self.credentials?.session_id = ""
                 Task { await Signal.leave(tempSession) }
             }
@@ -347,7 +377,7 @@ final class VoiceStore: ObservableObject {
                 let key = self.apiKey
                 TicketStore.removeTicket(user: user, room: roomID, channel: channelID)
                 self.refreshLocalTickets()
-                self.error = "缓存凭据已失效（RTC \(code)），已自动清除缓存。请重新加入以获取新凭据。"
+                self.error = "缓存凭据已失效（RTC \(code)），已自动清除缓存。请刷新远端或重新获取凭据。"
                 Task {
                     guard self.connectionID == connID else { return }
                     await self.leave()
@@ -395,7 +425,7 @@ final class VoiceStore: ObservableObject {
     }
 
     func open(_ choice: VoiceRoom) async {
-        guard !loading, phase == .idle else { return }
+        guard !loading else { return }
         loading = true
         defer { loading = false }
         rosterStale = false
@@ -404,6 +434,9 @@ final class VoiceStore: ObservableObject {
         refreshLocalTickets()
         do {
             channels = try await Signal.channels(in: choice.id, cookie: cookie.trimmingCharacters(in: .whitespacesAndNewlines))
+            if hasRemoteConfigured && remoteStatus == nil {
+                Task { await self.refreshRemoteStatus() }
+            }
         } catch {
             self.error = error.localizedDescription
         }
@@ -431,52 +464,61 @@ final class VoiceStore: ObservableObject {
     }
 
     func join(_ target: VoiceChannel, watching publisher: String? = nil, allowLiveAcquire: Bool = false) async {
-        guard let room, !loading, phase == .idle else { return }
+        guard let room, !loading, phase == .idle, resolvingChannelID == nil else { return }
         let stealth = joinInvisible
         let trimmedCookie = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
         let user = currentUserID
 
+        // Step 1: In stealth mode, resolve local/remote cache BEFORE switching to connecting view
+        // so we NEVER flash screens or accidentally send enter_channel/exit_channel.
+        var cachedCredential: Credentials?
+        if stealth {
+            resolvingChannelID = target.id
+            let lookup = await TicketResolver.resolveCached(
+                user: user, room: room.id, channel: target.id,
+                address: remoteURL, key: apiKey
+            )
+            resolvingChannelID = nil
+            switch lookup {
+            case .hit(let cred):
+                cachedCredential = cred
+                refreshLocalTickets()
+            case .remoteFailed(let reason):
+                error = "远端凭据拉取失败（\(reason)）。已拦截黑盒信令以保护隐身，请检查远端服务连接。"
+                return
+            case .miss:
+                if !allowLiveAcquire && (strictStealth || target.count > 0) {
+                    pendingStealthJoin = PendingStealthJoin(room: room, channel: target, publisher: publisher)
+                    return
+                }
+            }
+        }
+
         phase = .connecting
+        showVoiceStage = true
         requestedPublisher = publisher
         channel = target
         joinedRoomID = room.id
         invisible = stealth
         signalingInChannel = !stealth
-        usedCache = false
-        waitingForSignal = true
+        usedCache = cachedCredential != nil
+        waitingForSignal = cachedCredential == nil
         let connID = UUID()
         connectionID = connID
 
         do {
             let resolved: Credentials
-            if stealth {
-                if let cached = await TicketResolver.cached(user: user, room: room.id, channel: target.id,
-                                                            address: remoteURL, key: apiKey) {
-                    guard phase == .connecting, connectionID == connID else { throw CancellationError() }
-                    usedCache = true
-                    signalingInChannel = false
-                    resolved = cached
-                    refreshLocalTickets()
-                } else {
-                    guard phase == .connecting, connectionID == connID else { throw CancellationError() }
-                    if target.count > 0 && !allowLiveAcquire {
-                        waitingForSignal = false
-                        connectionID = nil
-                        channel = nil
-                        joinedRoomID = nil
-                        requestedPublisher = nil
-                        phase = .idle
-                        pendingStealthJoin = PendingStealthJoin(room: room, channel: target, publisher: publisher)
-                        return
-                    }
-                    var live = try await Signal.join(room: room.id, channel: target.id, cookie: trimmedCookie, rtcOnly: true)
-                    let exp = TicketResolver.storeLive(live, room: room.id)
-                    live.source = "短暂取票 · 已退信令"
-                    live.expireAt = exp
-                    signalingInChannel = false
-                    resolved = live
-                    refreshLocalTickets()
-                }
+            if let cached = cachedCredential {
+                signalingInChannel = false
+                resolved = cached
+            } else if stealth {
+                var live = try await Signal.join(room: room.id, channel: target.id, cookie: trimmedCookie, rtcOnly: true)
+                let exp = TicketResolver.storeLive(live, room: room.id)
+                live.source = "短暂取票 · 已退信令"
+                live.expireAt = exp
+                signalingInChannel = false
+                resolved = live
+                refreshLocalTickets()
             } else {
                 var live = try await Signal.join(room: room.id, channel: target.id, cookie: trimmedCookie, rtcOnly: false)
                 let exp = TicketResolver.storeLive(live, room: room.id)
@@ -541,7 +583,9 @@ final class VoiceStore: ObservableObject {
                 if let fresh = await TicketResolver.fetchRemoteCredential(address: remoteURL, key: apiKey,
                                                                           user: currentUserID, room: roomID, channel: channelID),
                    let freshExp = fresh.expireDate, freshExp.timeIntervalSinceNow > 1800 {
-                    TicketStore.saveTicket(fresh)
+                    let normalized = Ticket.make(user: fresh.user_id, room: fresh.room_id, channel: fresh.channel_id,
+                                                 app: fresh.app_id, token: fresh.token, expireAt: freshExp)
+                    TicketStore.saveTicket(normalized)
                     credentials?.expireAt = freshExp
                     refreshLocalTickets()
                     notice = "已从远端静默同步最新凭据"
@@ -558,11 +602,12 @@ final class VoiceStore: ObservableObject {
         }
         let publisher = media.selected.flatMap { media.screens[$0] } ?? requestedPublisher
         let wasMuted = muted
+        let wasSignaling = signalingInChannel
         let sound = media.sharedSound
         phase = .leaving
         reconnecting = true
         retryTask = Task {
-            await finishLeaving()
+            await finishLeaving(keepStage: true)
             guard !Task.isCancelled else { return }
             phase = .connecting
             channel = target
@@ -572,7 +617,8 @@ final class VoiceStore: ObservableObject {
             reconnecting = false
             retryTask = nil
             media.sharedSound = sound
-            await join(target, watching: publisher, allowLiveAcquire: true)
+            // In stealth mode, NEVER allow live enter/exit during auto-reconnect.
+            await join(target, watching: publisher, allowLiveAcquire: wasSignaling)
             if wasMuted && credentials != nil {
                 do { try media.setMuted(true); muted = true }
                 catch { self.error = error.localizedDescription }
@@ -584,14 +630,16 @@ final class VoiceStore: ObservableObject {
         retryTask?.cancel()
         retryTask = nil
         reconnecting = false
-        guard phase != .idle, phase != .leaving else { return }
+        guard phase != .idle, phase != .leaving else {
+            showVoiceStage = false
+            return
+        }
         phase = .leaving
-        // join() releases a late signalling session before allowing another join.
         if waitingForSignal { return }
         await finishLeaving()
     }
 
-    private func finishLeaving() async {
+    private func finishLeaving(keepStage: Bool = false) async {
         signalMonitor?.cancel()
         signalMonitor = nil
         credentialWatcher?.cancel()
@@ -613,6 +661,7 @@ final class VoiceStore: ObservableObject {
         channel = nil
         joinedRoomID = nil
         phase = .idle
+        if !keepStage { showVoiceStage = false }
     }
 
     func toggleMic() async {
