@@ -130,3 +130,48 @@ func TestLoginSMSPasswordAndQR(t *testing.T) {
 		t.Fatalf("unexpected qr ok: %+v err=%v", okRes, err)
 	}
 }
+
+func TestFetchAccountProfile(t *testing.T) {
+	directOK := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/bbs/app/profile/user/profile":
+			if !directOK {
+				_, _ = w.Write([]byte(`{"status":"failed"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"ok","result":{"account_detail":{"userid":4242,"username":"DirectName","avartar":"//cdn.max-c.com/direct.png"}}}`))
+		case "/chatroom/v2/room/users":
+			_, _ = w.Write([]byte(`{"status":"ok","result":{"room_info":{"user_info":[{"user_id":9999,"nickname":"Other","avatar":"https://cdn.max-c.com/o.png"},{"user_id":4242,"nickname":"RoomMemberName","avatar":"http://cdn.max-c.com/room.png"}]}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	prevLogin := loginXHHBase
+	prevChat := profileChatBase
+	loginXHHBase = srv.URL
+	profileChatBase = srv.URL
+	defer func() {
+		loginXHHBase = prevLogin
+		profileChatBase = prevChat
+	}()
+
+	ctx := context.Background()
+	cookie := "user_heybox_id=4242; pkey=abc"
+
+	// 1. Direct profile API succeeds even without rooms
+	prof, err := fetchAccountProfile(ctx, cookie, nil)
+	if err != nil || prof.UserID != "4242" || prof.Nickname != "DirectName" || prof.Avatar != "https://cdn.max-c.com/direct.png" {
+		t.Fatalf("direct profile failed: %+v err=%v", prof, err)
+	}
+
+	// 2. Falls back to /chatroom/v2/room/users when direct API fails
+	directOK = false
+	prof2, err := fetchAccountProfile(ctx, cookie, []string{"123456"})
+	if err != nil || prof2.UserID != "4242" || prof2.Nickname != "RoomMemberName" || prof2.Avatar != "https://cdn.max-c.com/room.png" {
+		t.Fatalf("room users fallback failed: %+v err=%v", prof2, err)
+	}
+}

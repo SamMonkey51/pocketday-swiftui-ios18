@@ -1788,7 +1788,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.5.0")
+                            Text("v0.5.1")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
@@ -1800,6 +1800,9 @@ private struct SettingsTab: View {
             }
             .background(VDTheme.bg.ignoresSafeArea())
             .navigationTitle("设置")
+            .task(id: store.currentUserID) {
+                await store.refreshProfileIfNeeded()
+            }
             .sheet(isPresented: $store.showLoginSheet) {
                 LoginSheet(store: store)
             }

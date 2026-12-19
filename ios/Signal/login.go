@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -37,6 +38,7 @@ const (
 
 var (
 	loginXHHBase     = defaultLoginXHHBase
+	profileChatBase  = baseHTTP
 	heyboxPubKeyOnce sync.Once
 	heyboxPubKey     *rsa.PublicKey
 	heyboxPubKeyErr  error
@@ -316,10 +318,51 @@ func postSignedXHHForm(ctx context.Context, path string, extraQuery map[string]s
 	return env, resp.Header, nil
 }
 
-func extractAccountLoginResult(env map[string]any, headers http.Header) (accountLoginResult, error) {
+func extractProfileFields(roots ...map[string]any) (nickname, avatar string) {
+	queue := make([]map[string]any, 0, len(roots)*4)
+	for _, r := range roots {
+		if r == nil {
+			continue
+		}
+		for _, subKey := range []string{"account_detail", "user_info", "account_info", "user", "my_room_info"} {
+			if sub := mapValue(r, subKey); sub != nil {
+				queue = append(queue, sub)
+			}
+		}
+		queue = append(queue, r)
+	}
+	for _, src := range queue {
+		if nickname == "" {
+			for _, k := range []string{"nickname", "username", "nick_name", "user_name", "room_nickname"} {
+				if v := strings.TrimSpace(stringValue(src, k)); v != "" {
+					nickname = v
+					break
+				}
+			}
+		}
+		if avatar == "" {
+			avatar = avatarURL(src, "avatar", "avartar", "avatar_url", "avatar_thumb", "head_img", "icon")
+		}
+		if nickname != "" && avatar != "" {
+			break
+		}
+	}
+	return nickname, avatar
+}
+
+func extractAccountLoginResult(ctx context.Context, env map[string]any, headers http.Header) (accountLoginResult, error) {
 	res := mapValue(env, "result")
 	detail := mapValue(res, "account_detail")
 	userID := idStringValue(detail, "userid")
+	if userID == "" {
+		userID = idStringValue(detail, "user_id")
+	}
+	if userID == "" {
+		userID = idStringValue(res, "userid")
+	}
+	if userID == "" {
+		userID = idStringValue(res, "user_id")
+	}
 	pkey := strings.TrimSpace(stringValue(res, "pkey"))
 	cookie := mergeLoginCookies(headers.Values("Set-Cookie"), userID, pkey)
 	if userID == "" {
@@ -328,10 +371,17 @@ func extractAccountLoginResult(env map[string]any, headers http.Header) (account
 	if !hasAuthCredential(cookie) {
 		return accountLoginResult{}, errors.New("登录结果缺少账号凭证")
 	}
-	avatar := avatarURL(detail, "avartar", "avatar", "avatar_url")
-	nickname := strings.TrimSpace(stringValue(detail, "username"))
-	if nickname == "" {
-		nickname = strings.TrimSpace(stringValue(detail, "nickname"))
+	nickname, avatar := extractProfileFields(detail, res)
+	if (nickname == "" || avatar == "") && userID != "" {
+		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		dn, da := fetchDirectProfile(pctx, cookie, userID)
+		cancel()
+		if nickname == "" {
+			nickname = dn
+		}
+		if avatar == "" {
+			avatar = da
+		}
 	}
 	return accountLoginResult{
 		LoggedIn: true,
@@ -415,7 +465,7 @@ func loginWithSMS(ctx context.Context, phoneCode, phoneNum, smsCode, ticket, ran
 	}
 	switch stringValue(env, "status") {
 	case "ok":
-		return extractAccountLoginResult(env, headers)
+		return extractAccountLoginResult(ctx, env, headers)
 	case "show_captcha":
 		res := mapValue(env, "result")
 		return accountLoginResult{
@@ -462,7 +512,7 @@ func loginWithPassword(ctx context.Context, phoneCode, phoneNum, password, ticke
 	}
 	switch stringValue(env, "status") {
 	case "ok":
-		return extractAccountLoginResult(env, headers)
+		return extractAccountLoginResult(ctx, env, headers)
 	case "show_captcha":
 		res := mapValue(env, "result")
 		return accountLoginResult{
@@ -564,6 +614,12 @@ func pollLoginQR(ctx context.Context, qr string) (loginQRPollResult, error) {
 	}
 	detail := mapValue(res, "account_detail")
 	userID := idStringValue(detail, "userid")
+	if userID == "" {
+		userID = idStringValue(detail, "user_id")
+	}
+	if userID == "" {
+		userID = idStringValue(res, "userid")
+	}
 	pkey := strings.TrimSpace(stringValue(res, "pkey"))
 	out.Cookie = mergeLoginCookies(resp.Header.Values("Set-Cookie"), userID, pkey)
 	if userID == "" {
@@ -573,27 +629,191 @@ func pollLoginQR(ctx context.Context, qr string) (loginQRPollResult, error) {
 		return loginQRPollResult{}, errors.New("登录结果缺少账号凭证")
 	}
 	out.UserID = userID
-	out.Nickname = strings.TrimSpace(stringValue(detail, "username"))
-	if out.Nickname == "" {
-		out.Nickname = strings.TrimSpace(stringValue(detail, "nickname"))
+	out.Nickname, out.Avatar = extractProfileFields(detail, res)
+	if (out.Nickname == "" || out.Avatar == "") && userID != "" {
+		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		dn, da := fetchDirectProfile(pctx, out.Cookie, userID)
+		cancel()
+		if out.Nickname == "" {
+			out.Nickname = dn
+		}
+		if out.Avatar == "" {
+			out.Avatar = da
+		}
 	}
-	out.Avatar = avatarURL(detail, "avartar", "avatar", "avatar_url")
 	return out, nil
 }
 
-// fetchAccountProfile resolves the signed-in user's nickname & avatar for Cookie-only logins.
-func fetchAccountProfile(ctx context.Context, cookie, roomID string) (accountProfile, error) {
+// fetchDirectProfile queries Heybox's direct user profile API using the signed-in Cookie.
+func fetchDirectProfile(ctx context.Context, cookie, userID string) (nickname, avatar string) {
+	if cookie == "" || userID == "" {
+		return "", ""
+	}
+	const path = "/bbs/app/profile/user/profile"
+	q := commonQuery(userID)
+	q.Set("userid", userID)
+	signQuery(path, q)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, loginXHHBase+path+"?"+q.Encode(), nil)
+	if err != nil {
+		return "", ""
+	}
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("Referer", baseHTTP+"/app/")
+	req.Header.Set("User-Agent", userAgent)
+	resp, err := accountHTTP.Do(req)
+	if err != nil {
+		return "", ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", ""
+	}
+	var env map[string]any
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 2<<20))
+	dec.UseNumber()
+	if err := dec.Decode(&env); err != nil || stringValue(env, "status") != "ok" {
+		return "", ""
+	}
+	return extractProfileFields(mapValue(env, "result"))
+}
+
+// fetchProfileFromRoomUsers queries HeyChat's /chatroom/v2/room/users member directory
+// (pure HTTP GET, zero voice signaling) to locate the signed-in user's nickname & avatar.
+func fetchProfileFromRoomUsers(ctx context.Context, cookie, userID, roomID string) (nickname, avatar string) {
+	if !validRoomID(roomID) || userID == "" {
+		return "", ""
+	}
+	const pageSize = 100
+	const maxPages = 5
+	for page := 0; page < maxPages; page++ {
+		const path = "/chatroom/v2/room/users"
+		q := commonQuery(userID)
+		q.Set("room_id", roomID)
+		q.Set("offset", strconv.Itoa(page*pageSize))
+		q.Set("limit", strconv.Itoa(pageSize))
+		signQuery(path, q)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, profileChatBase+path+"?"+q.Encode(), nil)
+		if err != nil {
+			return nickname, avatar
+		}
+		req.Header.Set("Accept", "application/json, text/plain, */*")
+		req.Header.Set("Cookie", cookie)
+		req.Header.Set("Referer", profileChatBase+"/app/room/"+roomID)
+		req.Header.Set("User-Agent", userAgent)
+		resp, err := accountHTTP.Do(req)
+		if err != nil {
+			return nickname, avatar
+		}
+		var env map[string]any
+		dec := json.NewDecoder(io.LimitReader(resp.Body, 4<<20))
+		dec.UseNumber()
+		decodeErr := dec.Decode(&env)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || decodeErr != nil || stringValue(env, "status") != "ok" {
+			return nickname, avatar
+		}
+		result := mapValue(env, "result")
+		roomInfo := mapValue(result, "room_info")
+		var rawUsers []any
+		if roomInfo != nil {
+			rawUsers, _ = roomInfo["user_info"].([]any)
+		}
+		if len(rawUsers) == 0 && result != nil {
+			if list, ok := result["user_info"].([]any); ok && len(list) > 0 {
+				rawUsers = list
+			} else if list, ok := result["users"].([]any); ok && len(list) > 0 {
+				rawUsers = list
+			}
+		}
+		for _, entry := range rawUsers {
+			u, _ := entry.(map[string]any)
+			if u == nil {
+				continue
+			}
+			uid := idStringValue(u, "user_id")
+			if uid == "" {
+				uid = idStringValue(u, "userid")
+			}
+			if uid == "" {
+				if ui := mapValue(u, "user_info"); ui != nil {
+					uid = idStringValue(ui, "user_id")
+					if uid == "" {
+						uid = idStringValue(ui, "userid")
+					}
+				}
+			}
+			if uid != userID {
+				continue
+			}
+			n, a := extractProfileFields(u)
+			if nickname == "" {
+				nickname = n
+			}
+			if avatar == "" {
+				avatar = a
+			}
+			if nickname != "" && avatar != "" {
+				return nickname, avatar
+			}
+		}
+		if len(rawUsers) < pageSize {
+			break
+		}
+	}
+	return nickname, avatar
+}
+
+// fetchAccountProfile resolves the signed-in user's nickname & avatar via:
+// 1. Direct Heybox user profile API (/bbs/app/profile/user/profile)
+// 2. HeyChat room members directory (/chatroom/v2/room/users, pure HTTP GET)
+// 3. Room snapshot fallback (if user is currently in a voice channel)
+func fetchAccountProfile(ctx context.Context, cookie string, roomIDs []string) (accountProfile, error) {
 	userID := cookieValue(cookie, "user_heybox_id")
 	if userID == "" {
 		return accountProfile{}, errors.New("Cookie 中缺少 user_heybox_id")
 	}
 	prof := accountProfile{UserID: userID}
-	if validRoomID(roomID) {
-		ws, _, snap, err := openRoomWithSnapshot(ctx, cookie, roomID)
+
+	if n, a := fetchDirectProfile(ctx, cookie, userID); n != "" || a != "" {
+		prof.Nickname = n
+		prof.Avatar = a
+		if prof.Nickname != "" && prof.Avatar != "" {
+			return prof, nil
+		}
+	}
+
+	seen := make(map[string]bool)
+	checked := 0
+	for _, rid := range roomIDs {
+		if !validRoomID(rid) || seen[rid] {
+			continue
+		}
+		seen[rid] = true
+		checked++
+		n, a := fetchProfileFromRoomUsers(ctx, cookie, userID, rid)
+		if prof.Nickname == "" {
+			prof.Nickname = n
+		}
+		if prof.Avatar == "" {
+			prof.Avatar = a
+		}
+		if prof.Nickname != "" && prof.Avatar != "" {
+			return prof, nil
+		}
+		if checked >= 5 {
+			break
+		}
+	}
+
+	for _, rid := range roomIDs {
+		if !validRoomID(rid) {
+			continue
+		}
+		ws, _, snap, err := openRoomWithSnapshot(ctx, cookie, rid)
 		if err == nil {
 			_ = ws.Close()
 			view := mapValue(snap, "view")
-			candidates := []map[string]any{mapValue(view, "my_room_info")}
 			for _, m := range parseMemberOptions(view["members"]) {
 				if m.UserID == userID {
 					if prof.Nickname == "" {
@@ -604,23 +824,15 @@ func fetchAccountProfile(ctx context.Context, cookie, roomID string) (accountPro
 					}
 				}
 			}
-			for _, c := range candidates {
-				if c == nil {
-					continue
-				}
-				for _, src := range []map[string]any{c, mapValue(c, "user_info"), mapValue(c, "user")} {
-					if prof.Nickname == "" {
-						prof.Nickname = strings.TrimSpace(stringValue(src, "nickname"))
-					}
-					if prof.Nickname == "" {
-						prof.Nickname = strings.TrimSpace(stringValue(src, "username"))
-					}
-					if prof.Avatar == "" {
-						prof.Avatar = avatarURL(src, "avatar", "avartar", "avatar_url", "avatar_thumb")
-					}
-				}
+			n, a := extractProfileFields(mapValue(view, "my_room_info"))
+			if prof.Nickname == "" {
+				prof.Nickname = n
+			}
+			if prof.Avatar == "" {
+				prof.Avatar = a
 			}
 		}
+		break
 	}
 	return prof, nil
 }

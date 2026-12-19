@@ -11,9 +11,10 @@ var mobileSessions sync.Map
 
 type mobileRequest struct {
 	Action       string `json:"action"`
-	Cookie       string `json:"cookie"`
-	Room         string `json:"room"`
-	Channel      string `json:"channel"`
+	Cookie       string   `json:"cookie"`
+	Room         string   `json:"room"`
+	Rooms        []string `json:"rooms"`
+	Channel      string   `json:"channel"`
 	Session      string `json:"session"`
 	RTCOnly      bool   `json:"rtc_only"`
 	RequireEmpty bool   `json:"require_empty"`
@@ -35,7 +36,11 @@ func mobileCall(req mobileRequest) (any, error) {
 	case "channels":
 		return discoverRoom(ctx, req.Cookie, req.Room)
 	case "profile":
-		return fetchAccountProfile(ctx, req.Cookie, req.Room)
+		rooms := append([]string(nil), req.Rooms...)
+		if req.Room != "" {
+			rooms = append(rooms, req.Room)
+		}
+		return fetchAccountProfile(ctx, req.Cookie, rooms)
 	case "login_sms_send":
 		return sendLoginSMS(ctx, req.PhoneCode, req.PhoneNum, req.Ticket, req.Randstr)
 	case "login_sms":

@@ -103,6 +103,7 @@ enum Signal {
         let action: String
         var cookie: String? = nil
         var room: String? = nil
+        var rooms: [String]? = nil
         var channel: String? = nil
         var session: String? = nil
         var rtc_only: Bool? = nil
@@ -144,8 +145,8 @@ enum Signal {
         try await call(Request(action: "channels", cookie: cookie, room: room), as: [VoiceChannel].self) ?? []
     }
 
-    static func profile(cookie: String, room: String) async throws -> AccountProfile? {
-        try await call(Request(action: "profile", cookie: cookie, room: room), as: AccountProfile.self)
+    static func profile(cookie: String, rooms: [String]) async throws -> AccountProfile? {
+        try await call(Request(action: "profile", cookie: cookie, rooms: rooms), as: AccountProfile.self)
     }
 
     static func sendSMS(phoneCode: String, phoneNum: String, ticket: String = "", randstr: String = "") async throws -> SMSSendResult {

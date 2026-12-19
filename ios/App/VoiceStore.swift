@@ -145,6 +145,7 @@ final class VoiceStore: ObservableObject {
     private var retryTask: Task<Void, Never>?
     private var refreshing = false
     private var lastRefresh = Date.distantPast
+    private var profileFetchingUID: String?
 
     private var favoritesKey: String? {
         let uid = currentUserID
@@ -172,11 +173,36 @@ final class VoiceStore: ObservableObject {
 
     func saveProfile(_ profile: AccountProfile) {
         guard !profile.user_id.isEmpty else { return }
-        if let data = try? JSONEncoder().encode(profile) {
-            UserDefaults.standard.set(data, forKey: profileKey(for: profile.user_id))
+        let existing: AccountProfile?
+        if accountProfile?.user_id == profile.user_id {
+            existing = accountProfile
+        } else if let data = UserDefaults.standard.data(forKey: profileKey(for: profile.user_id)),
+                  let saved = try? JSONDecoder().decode(AccountProfile.self, from: data),
+                  saved.user_id == profile.user_id {
+            existing = saved
+        } else {
+            existing = nil
         }
-        if currentUserID == profile.user_id {
-            accountProfile = profile
+        let cleanName = profile.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAvatar = profile.avatar?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mergedName = cleanName.isEmpty ? (existing?.nickname ?? "") : cleanName
+        let mergedAvatar = (cleanAvatar ?? "").isEmpty ? existing?.avatar : cleanAvatar
+        let merged = AccountProfile(user_id: profile.user_id, nickname: mergedName, avatar: mergedAvatar)
+        if let data = try? JSONEncoder().encode(merged) {
+            UserDefaults.standard.set(data, forKey: profileKey(for: merged.user_id))
+        }
+        if currentUserID == merged.user_id {
+            accountProfile = merged
+        }
+    }
+
+    private func absorbMemberProfile(from members: [VoiceChannel.Member]) {
+        let uid = currentUserID
+        guard !uid.isEmpty, let match = members.first(where: { $0.user_id == uid }) else { return }
+        let name = match.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let avatar = match.avatar?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty || !(avatar ?? "").isEmpty {
+            saveProfile(AccountProfile(user_id: uid, nickname: name, avatar: avatar))
         }
     }
 
@@ -231,22 +257,30 @@ final class VoiceStore: ObservableObject {
         notice = "已退出当前账号"
     }
 
-    private func backfillProfileIfNeeded(firstRoomID: String?) {
+    func refreshProfileIfNeeded() async {
         let uid = currentUserID
         let acc = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !uid.isEmpty, !acc.isEmpty, let roomID = firstRoomID else { return }
+        guard !uid.isEmpty, !acc.isEmpty else { return }
+        absorbMemberProfile(from: rooms.flatMap { $0.members ?? [] })
+        absorbMemberProfile(from: channels.flatMap { $0.members ?? [] })
         let needsName = (accountProfile?.nickname ?? "").isEmpty
         let needsAvatar = (accountProfile?.avatar ?? "").isEmpty
         guard needsName || needsAvatar else { return }
-        Task {
-            guard let prof = try? await Signal.profile(cookie: acc, room: roomID),
-                  self.currentUserID == uid else { return }
-            let mergedName = prof.nickname.isEmpty ? (self.accountProfile?.nickname ?? "") : prof.nickname
-            let mergedAvatar = (prof.avatar ?? "").isEmpty ? self.accountProfile?.avatar : prof.avatar
-            if !mergedName.isEmpty || !(mergedAvatar ?? "").isEmpty {
-                self.saveProfile(AccountProfile(user_id: uid, nickname: mergedName, avatar: mergedAvatar))
-            }
+        guard profileFetchingUID != uid else { return }
+        profileFetchingUID = uid
+        defer { if profileFetchingUID == uid { profileFetchingUID = nil } }
+        let roomIDs = rooms.map(\.id)
+        guard let prof = try? await Signal.profile(cookie: acc, rooms: roomIDs),
+              self.currentUserID == uid else { return }
+        let cleanName = prof.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAvatar = prof.avatar?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanName.isEmpty || !(cleanAvatar ?? "").isEmpty {
+            self.saveProfile(AccountProfile(user_id: uid, nickname: cleanName, avatar: cleanAvatar))
         }
+    }
+
+    private func backfillProfileIfNeeded() {
+        Task { await self.refreshProfileIfNeeded() }
     }
 
     func cacheBadge(roomID: String, channelID: String) -> CacheBadgeInfo? {
@@ -535,7 +569,8 @@ final class VoiceStore: ObservableObject {
             }
             refreshLocalTickets()
             loadSavedProfile()
-            backfillProfileIfNeeded(firstRoomID: rooms.first?.id)
+            absorbMemberProfile(from: rooms.flatMap { $0.members ?? [] })
+            backfillProfileIfNeeded()
             if hasRemoteConfigured {
                 Task { await self.refreshRemoteStatus() }
             }

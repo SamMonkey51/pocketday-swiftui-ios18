@@ -303,7 +303,10 @@ func parseMemberOptions(value any) []memberOption {
 		item := memberOption{Sharing: len(mapValue(member, "screen_share_info")) > 0}
 		for _, profile := range []map[string]any{member, mapValue(member, "user_info"), mapValue(member, "user")} {
 			if item.UserID == "" {
-				item.UserID = stringValue(profile, "user_id")
+				item.UserID = idStringValue(profile, "user_id")
+			}
+			if item.UserID == "" {
+				item.UserID = idStringValue(profile, "userid")
 			}
 			if item.Nickname == "" {
 				item.Nickname = stringValue(profile, "nickname")

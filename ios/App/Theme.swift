@@ -76,7 +76,9 @@ struct VDAvatar: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius ?? size / 2, style: .continuous)
-        AsyncImage(url: address.flatMap(URL.init(string:))) { phase in
+        let trimmed = address?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let imageURL = (trimmed?.isEmpty == false) ? trimmed.flatMap(URL.init(string:)) : nil
+        AsyncImage(url: imageURL) { phase in
             if let image = phase.image {
                 image.resizable().scaledToFill()
             } else {
@@ -92,6 +94,7 @@ struct VDAvatar: View {
                 }
             }
         }
+        .id(trimmed ?? "")
         .frame(width: size, height: size)
         .clipShape(shape)
         .overlay(shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
