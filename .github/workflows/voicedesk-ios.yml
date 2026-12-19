@@ -64,6 +64,8 @@ jobs:
 
           test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app/Info.plist")" = '18.0'
           test "$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist")" = 'iphoneos'
+          test -f "$app/Assets.car"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName' "$app/Info.plist" | grep -qx 'AppIcon'
           test "$(xcrun lipo -archs "$app/VoiceDesk")" = 'arm64'
           test ! -e "$app/embedded.mobileprovision"
 

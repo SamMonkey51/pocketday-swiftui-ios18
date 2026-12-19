@@ -29,6 +29,7 @@ targets:
           NSAllowsArbitraryLoads: true
     settings:
       base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_OBJC_BRIDGING_HEADER: App/VoiceBridge.h
         OTHER_LDFLAGS: ["$(inherited)", "-lresolv"]
     dependencies:
