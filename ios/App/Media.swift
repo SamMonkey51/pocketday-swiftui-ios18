@@ -1,6 +1,38 @@
 import UIKit
 import VolcEngineRTC
 
+enum AnsLevel: Int, CaseIterable, Identifiable {
+    case disable = 0
+    case automatic = 4
+    case low = 1
+    case medium = 2
+    case high = 3
+
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .disable: return "关闭"
+        case .automatic: return "自动"
+        case .low: return "低"
+        case .medium: return "中"
+        case .high: return "高"
+        }
+    }
+}
+
+enum VoiceInputMode: String, CaseIterable, Identifiable {
+    case freeTalk = "free"
+    case pushToTalk = "ptt"
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .freeTalk: return "自由发言"
+        case .pushToTalk: return "按住说话"
+        }
+    }
+}
+
 // All mutations and UI notifications run on the main queue. A callback queued by
 // a previous room must never attach a stream to the next room's canvas.
 final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
@@ -16,8 +48,32 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
     let surface = UIView()
     private var firstFrameTimer: DispatchWorkItem?
     private var freezeTimer: DispatchWorkItem?
+    private var gateCloseTimer: DispatchWorkItem?
+
     private var voiceVolume = UserDefaults.standard.object(forKey: "voiceVolume") as? Double ?? 100
     private var shareVolume = UserDefaults.standard.object(forKey: "shareVolume") as? Double ?? 100
+
+    private(set) var ansLevel: AnsLevel = {
+        let raw = UserDefaults.standard.object(forKey: "ansLevel") as? Int ?? AnsLevel.automatic.rawValue
+        return AnsLevel(rawValue: raw) ?? .automatic
+    }()
+    private(set) var micGain: Double = UserDefaults.standard.object(forKey: "micGain") as? Double ?? 100
+    private(set) var voiceMode: VoiceInputMode = {
+        let raw = UserDefaults.standard.string(forKey: "voiceMode") ?? VoiceInputMode.freeTalk.rawValue
+        return VoiceInputMode(rawValue: raw) ?? .freeTalk
+    }()
+    private(set) var voiceGateEnabled: Bool = UserDefaults.standard.object(forKey: "voiceGateEnabled") as? Bool ?? true
+    private(set) var gateThresholdDB: Double = UserDefaults.standard.object(forKey: "gateThresholdDB") as? Double ?? -42
+    private(set) var gateHoldMs: Double = UserDefaults.standard.object(forKey: "gateHoldMs") as? Double ?? 400
+    private(set) var gateUseVAD: Bool = UserDefaults.standard.object(forKey: "gateUseVAD") as? Bool ?? false
+
+    private(set) var micActive = false
+    private(set) var transmitting = false
+    private(set) var pttPressed = false
+    private(set) var localLevelDB: Int = -100
+    private(set) var localLinearVolume: Int = 0
+    private(set) var localVAD = false
+    private(set) var speakingUsers = Set<String>()
 
     func volume(screen: Bool) -> Double { screen ? shareVolume : voiceVolume }
 
@@ -28,6 +84,93 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
             applyVolume(stream)
         }
         changed()
+    }
+
+    func setAnsLevel(_ level: AnsLevel) {
+        ansLevel = level
+        UserDefaults.standard.set(level.rawValue, forKey: "ansLevel")
+        if let mode = ByteRTCAnsMode(rawValue: level.rawValue) {
+            _ = engine?.setAnsMode(mode)
+        }
+        changed()
+    }
+
+    func setMicGain(_ value: Double) {
+        let clamped = min(max(value, 0), 200)
+        micGain = clamped
+        UserDefaults.standard.set(clamped, forKey: "micGain")
+        _ = engine?.setCaptureVolume(Int32(clamped))
+        changed()
+    }
+
+    func setVoiceMode(_ mode: VoiceInputMode) {
+        guard voiceMode != mode else { return }
+        voiceMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "voiceMode")
+        gateCloseTimer?.cancel()
+        gateCloseTimer = nil
+        pttPressed = false
+        if micActive {
+            switch mode {
+            case .pushToTalk:
+                setTransmitting(false)
+            case .freeTalk:
+                setTransmitting(!voiceGateEnabled)
+            }
+        }
+        changed()
+    }
+
+    func setVoiceGateEnabled(_ enabled: Bool) {
+        voiceGateEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "voiceGateEnabled")
+        gateCloseTimer?.cancel()
+        gateCloseTimer = nil
+        if micActive && voiceMode == .freeTalk {
+            if !enabled {
+                setTransmitting(true)
+            } else {
+                let open = localLevelDB >= Int(gateThresholdDB) && (!gateUseVAD || localVAD)
+                setTransmitting(open)
+            }
+        }
+        changed()
+    }
+
+    func setGateThresholdDB(_ db: Double) {
+        let clamped = min(max(db, -70), -15)
+        gateThresholdDB = clamped
+        UserDefaults.standard.set(clamped, forKey: "gateThresholdDB")
+        changed()
+    }
+
+    func setGateHoldMs(_ ms: Double) {
+        let clamped = min(max(ms, 150), 1000)
+        gateHoldMs = clamped
+        UserDefaults.standard.set(clamped, forKey: "gateHoldMs")
+        changed()
+    }
+
+    func setGateUseVAD(_ enabled: Bool) {
+        gateUseVAD = enabled
+        UserDefaults.standard.set(enabled, forKey: "gateUseVAD")
+        changed()
+    }
+
+    func setPTTPressed(_ pressed: Bool) {
+        guard micActive, voiceMode == .pushToTalk else { return }
+        guard pttPressed != pressed else { return }
+        pttPressed = pressed
+        setTransmitting(pressed)
+        changed()
+    }
+
+    private func setTransmitting(_ enabled: Bool) {
+        guard let room else { return }
+        guard transmitting != enabled else { return }
+        if room.publishStreamAudio(enabled) == 0 {
+            transmitting = enabled
+        }
     }
 
     private func applyVolume(_ stream: String) {
@@ -43,6 +186,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
             self.firstFrameTimer = nil
         }
     }
+
     func rtcEngine(_ engine: ByteRTCEngine, onRemoteVideoStateChanged streamId: String,
                    info: ByteRTCStreamInfo, withVideoState state: ByteRTCRemoteVideoState,
                    withVideoStateReason reason: ByteRTCRemoteVideoStateChangeReason) {
@@ -63,6 +207,76 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
         }
     }
 
+    func rtcEngine(_ engine: ByteRTCEngine, onLocalAudioPropertiesReport audioPropertiesInfos: [ByteRTCLocalAudioPropertiesInfo]) {
+        var maxDB = -100
+        var maxLinear = 0
+        var detectedVAD = false
+        for item in audioPropertiesInfos {
+            let props = item.audioPropertiesInfo
+            if props.nonlinearVolume > maxDB { maxDB = props.nonlinearVolume }
+            if props.linearVolume > maxLinear { maxLinear = props.linearVolume }
+            if props.vad == 1 { detectedVAD = true }
+        }
+        let clampedDB = min(max(maxDB, -100), 0)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.engine === engine else { return }
+            guard self.micActive else {
+                if self.localLevelDB != -100 || self.localLinearVolume != 0 {
+                    self.localLevelDB = -100
+                    self.localLinearVolume = 0
+                    self.localVAD = false
+                    self.changed()
+                }
+                return
+            }
+            self.localLevelDB = clampedDB
+            self.localLinearVolume = maxLinear
+            self.localVAD = detectedVAD
+
+            if self.voiceMode == .freeTalk && self.voiceGateEnabled {
+                let triggered = clampedDB >= Int(self.gateThresholdDB) && (!self.gateUseVAD || detectedVAD)
+                if triggered {
+                    self.gateCloseTimer?.cancel()
+                    self.gateCloseTimer = nil
+                    if !self.transmitting {
+                        self.setTransmitting(true)
+                    }
+                } else if self.transmitting && self.gateCloseTimer == nil {
+                    let hold = self.gateHoldMs / 1000.0
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.gateCloseTimer = nil
+                        guard self.micActive, self.voiceMode == .freeTalk, self.voiceGateEnabled else { return }
+                        self.setTransmitting(false)
+                        self.changed()
+                    }
+                    self.gateCloseTimer = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + hold, execute: work)
+                }
+            }
+            self.changed()
+        }
+    }
+
+    func rtcEngine(_ engine: ByteRTCEngine, onRemoteAudioPropertiesReport audioPropertiesInfos: [ByteRTCRemoteAudioPropertiesInfo],
+                   totalRemoteVolume: Int) {
+        var nextSpeaking = Set<String>()
+        for item in audioPropertiesInfos {
+            let props = item.audioPropertiesInfo
+            if props.linearVolume >= 18 || props.nonlinearVolume >= -48 {
+                let uid = item.streamInfo.userId
+                if !uid.isEmpty { nextSpeaking.insert(uid) }
+            }
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.engine === engine else { return }
+            if self.speakingUsers != nextSpeaking {
+                self.speakingUsers = nextSpeaking
+                self.changed()
+            }
+        }
+    }
+
     var changed: () -> Void = {}
     var joined: () -> Void = {}
     var micStopped: () -> Void = {}
@@ -78,6 +292,18 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
         guard let engine, let target = engine.createRTCRoom(c.channel_id) else {
             throw VoiceError("无法创建 RTC 房间")
         }
+        if let mode = ByteRTCAnsMode(rawValue: ansLevel.rawValue) {
+            _ = engine.setAnsMode(mode)
+        }
+        _ = engine.setCaptureVolume(Int32(micGain))
+        let propConfig = ByteRTCAudioPropertiesConfig()
+        propConfig.interval = 100
+        propConfig.enableVad = true
+        propConfig.enableSpectrum = false
+        propConfig.smooth = 0.35
+        propConfig.localMainReportMode = .normal
+        _ = engine.enableAudioPropertiesReport(propConfig)
+
         room = target
         target.delegate = self
         let user = ByteRTCUserInfo()
@@ -98,17 +324,39 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
 
     func microphone(_ enabled: Bool) throws {
         guard let room, let engine else { throw VoiceError("语音已断开") }
+        gateCloseTimer?.cancel()
+        gateCloseTimer = nil
+        pttPressed = false
         if enabled {
+            if let mode = ByteRTCAnsMode(rawValue: ansLevel.rawValue) {
+                _ = engine.setAnsMode(mode)
+            }
+            _ = engine.setCaptureVolume(Int32(micGain))
             guard engine.startAudioCapture() == 0 else { throw VoiceError("无法启动麦克风") }
-            guard room.publishStreamAudio(true) == 0 else {
-                _ = engine.stopAudioCapture()
-                throw VoiceError("频道未接受语音发布")
+            micActive = true
+            let publishImmediately = (voiceMode == .freeTalk && !voiceGateEnabled)
+            if publishImmediately {
+                guard room.publishStreamAudio(true) == 0 else {
+                    _ = engine.stopAudioCapture()
+                    micActive = false
+                    throw VoiceError("频道未接受语音发布")
+                }
+                transmitting = true
+            } else {
+                _ = room.publishStreamAudio(false)
+                transmitting = false
             }
         } else {
+            micActive = false
+            transmitting = false
+            localLevelDB = -100
+            localLinearVolume = 0
+            localVAD = false
             let published = room.publishStreamAudio(false)
             let stopped = engine.stopAudioCapture()
             guard stopped == 0 || published == 0 else { throw VoiceError("关闭麦克风失败，请退出频道") }
         }
+        changed()
     }
 
     func setMuted(_ muted: Bool) throws {
@@ -181,6 +429,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
     }
 
     func disconnect() {
+        gateCloseTimer?.cancel()
+        gateCloseTimer = nil
         room?.delegate = nil
         select(nil)
         _ = engine?.stopAudioCapture()
@@ -193,8 +443,15 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
         subscribedAudio.removeAll()
         screenAudio.removeAll()
         screens.removeAll()
+        speakingUsers.removeAll()
         sharedSound = true
         fillScreen = false
+        micActive = false
+        transmitting = false
+        pttPressed = false
+        localLevelDB = -100
+        localLinearVolume = 0
+        localVAD = false
     }
 
     private func receive(_ sender: ByteRTCRoom, _ work: @escaping (Media) -> Void) {
@@ -246,6 +503,13 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
                  info: ByteRTCStreamInfo, state: ByteRTCPublishState, reason: ByteRTCPublishStateChangeReason) {
         guard state.rawValue == 1, reason.rawValue >= 2 else { return }
         receive(rtcRoom) { media in
+            media.gateCloseTimer?.cancel()
+            media.gateCloseTimer = nil
+            media.micActive = false
+            media.transmitting = false
+            media.pttPressed = false
+            media.localLevelDB = -100
+            media.localLinearVolume = 0
             _ = media.engine?.stopAudioCapture()
             media.micStopped()
             media.warning("频道停止了麦克风发布（\(reason.rawValue)）")
@@ -276,6 +540,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
             media.voiceTracks = media.voiceTracks.filter { $0.value != uid }
             media.screens = media.screens.filter { $0.value != uid }
             media.screenAudio = media.screenAudio.filter { $0.value != uid }
+            media.speakingUsers.remove(uid)
             if let id = media.selected, media.screens[id] == nil { media.select(nil) }
             media.syncAudio()
             media.changed()

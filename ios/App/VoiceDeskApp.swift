@@ -1128,6 +1128,8 @@ private struct SettingsTab: View {
                         }
                     }
 
+                    AudioProcessingCard(store: store, showLiveMeter: false)
+
                     VDCard(padding: 16) {
                         VStack(alignment: .leading, spacing: 12) {
                             Label("远端 Token 服务", systemImage: "server.rack")
@@ -1174,7 +1176,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.3.3")
+                            Text("v0.4.0")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
@@ -1412,6 +1414,9 @@ private struct VoiceStageView: View {
 
                         HStack(spacing: 14) {
                             micButton
+                            if store.media.voiceMode == .pushToTalk && store.mic {
+                                pttHoldPill
+                            }
                             muteButton
                             Button {
                                 store.media.sharedSound.toggle()
@@ -1624,13 +1629,16 @@ private struct VoiceStageView: View {
                             // Audio mixer card
                             VDCard(padding: 14) {
                                 VStack(alignment: .leading, spacing: 12) {
-                                    Label("混音音量", systemImage: "slider.horizontal.3")
+                                    Label("混音播放音量", systemImage: "speaker.wave.2.fill")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(VDTheme.textPrimary)
                                     volumeSlider(screen: false)
                                     volumeSlider(screen: true)
                                 }
                             }
+
+                            // Mic, ANS noise suppression & voice gate card
+                            AudioProcessingCard(store: store, showLiveMeter: true)
 
                             // Channel Roster
                             if let channel = store.channel {
@@ -1655,12 +1663,21 @@ private struct VoiceStageView: View {
                                                 .foregroundStyle(VDTheme.textSecondary)
                                         } else {
                                             ForEach(members, id: \.user_id) { member in
+                                                let speaking = store.media.speakingUsers.contains(member.user_id)
                                                 HStack(spacing: 10) {
-                                                    VDAvatar(address: member.avatar, name: member.displayName, size: 30)
+                                                    VDAvatar(address: member.avatar, name: member.displayName, size: 32)
+                                                        .overlay(
+                                                            Circle()
+                                                                .strokeBorder(speaking ? VDTheme.mint : Color.clear, lineWidth: 2.5)
+                                                        )
                                                     Text(member.displayName)
-                                                        .font(.subheadline)
-                                                        .foregroundStyle(VDTheme.textPrimary)
+                                                        .font(.subheadline.weight(speaking ? .semibold : .regular))
+                                                        .foregroundStyle(speaking ? VDTheme.mint : VDTheme.textPrimary)
                                                     Spacer()
+                                                    if speaking {
+                                                        VDPill(text: "说话中", icon: "waveform",
+                                                               fg: VDTheme.mint, bg: VDTheme.mintSoft, border: VDTheme.mintBorder)
+                                                    }
                                                     if member.sharing {
                                                         VDPill(text: "共享中", icon: "play.tv",
                                                                fg: VDTheme.accent, bg: VDTheme.accentSoft, border: VDTheme.accent.opacity(0.35))
@@ -1716,8 +1733,11 @@ private struct VoiceStageView: View {
     }
 
     private var callDock: some View {
-        HStack(spacing: 24) {
+        HStack(spacing: store.media.voiceMode == .pushToTalk && store.mic ? 14 : 24) {
             micButton
+            if store.media.voiceMode == .pushToTalk && store.mic {
+                pttHoldPill
+            }
             muteButton
             Button {
                 Task { await store.leave() }
@@ -1731,7 +1751,7 @@ private struct VoiceStageView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("离开频道")
         }
-        .padding(.horizontal, 28)
+        .padding(.horizontal, 22)
         .padding(.vertical, 12)
         .background(VDTheme.cardElevated.opacity(0.95), in: Capsule())
         .overlay(Capsule().strokeBorder(VDTheme.border, lineWidth: 1))
@@ -1739,8 +1759,31 @@ private struct VoiceStageView: View {
         .padding(.bottom, 10)
     }
 
+    private var pttHoldPill: some View {
+        let active = store.media.pttPressed
+        return HStack(spacing: 6) {
+            Image(systemName: active ? "waveform" : "hand.tap.fill")
+                .font(.subheadline.weight(.semibold))
+            Text(active ? "正在发言" : "按住说话")
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(active ? Color.black : VDTheme.textPrimary)
+        .padding(.horizontal, 18)
+        .frame(height: 52)
+        .background(active ? VDTheme.mint : VDTheme.accentSoft, in: Capsule())
+        .overlay(Capsule().strokeBorder(active ? VDTheme.mint : VDTheme.accent.opacity(0.45), lineWidth: 1))
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in store.setPTTPressed(true) }
+                .onEnded { _ in store.setPTTPressed(false) }
+        )
+    }
+
     private var micButton: some View {
-        Button {
+        let isLiveTx = store.mic && store.media.transmitting
+        let isGated = store.mic && !store.media.transmitting
+        return Button {
             if store.invisible && !store.mic {
                 confirmMic = true
             } else {
@@ -1749,9 +1792,15 @@ private struct VoiceStageView: View {
         } label: {
             Image(systemName: store.mic ? "mic.fill" : "mic.slash.fill")
                 .font(.title3.weight(.semibold))
-                .foregroundStyle(store.mic ? Color.black : VDTheme.textPrimary)
+                .foregroundStyle(isLiveTx ? Color.black : (isGated ? VDTheme.amber : VDTheme.textPrimary))
                 .frame(width: 52, height: 52)
-                .background(store.mic ? VDTheme.mint : Color.white.opacity(0.10), in: Circle())
+                .background(
+                    isLiveTx ? VDTheme.mint : (isGated ? VDTheme.amberSoft : Color.white.opacity(0.10)),
+                    in: Circle()
+                )
+                .overlay(
+                    Circle().strokeBorder(isGated ? VDTheme.amber.opacity(0.6) : Color.clear, lineWidth: 1.5)
+                )
         }
         .buttonStyle(.plain)
         .disabled(store.micPending)
@@ -1794,12 +1843,12 @@ private struct VoiceStageView: View {
                 .font(.caption.weight(.medium))
                 .foregroundStyle(VDTheme.textSecondary)
                 .frame(width: 30, alignment: .leading)
-            Slider(value: value, in: 0...100, step: 1)
+            Slider(value: value, in: 0...200, step: 5)
                 .tint(screen ? VDTheme.accent : VDTheme.mint)
             Text("\(Int(value.wrappedValue))%")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(VDTheme.textPrimary)
-                .frame(width: 38, alignment: .trailing)
+                .frame(width: 42, alignment: .trailing)
         }
     }
 
@@ -1809,5 +1858,275 @@ private struct VoiceStageView: View {
             store.media.syncAudio()
             store.objectWillChange.send()
         })
+    }
+}
+
+private struct AudioProcessingCard: View {
+    @ObservedObject var store: VoiceStore
+    let showLiveMeter: Bool
+
+    var body: some View {
+        let media = store.media
+        VDCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Label("降噪与麦克风门限", systemImage: "waveform.badge.mic")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(VDTheme.textPrimary)
+                    Spacer()
+                    if showLiveMeter {
+                        statusBadge
+                    }
+                }
+
+                if showLiveMeter {
+                    MicLevelMeter(
+                        levelDB: store.mic ? media.localLevelDB : -100,
+                        thresholdDB: media.gateThresholdDB,
+                        showGate: media.voiceMode == .freeTalk && media.voiceGateEnabled,
+                        micActive: store.mic,
+                        transmitting: media.transmitting
+                    )
+                }
+
+                // ANS Noise Suppression picker
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("AI 降噪档位（ANS）")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(VDTheme.textSecondary)
+                    HStack(spacing: 6) {
+                        ForEach(AnsLevel.allCases) { level in
+                            let selected = media.ansLevel == level
+                            Button {
+                                media.setAnsLevel(level)
+                            } label: {
+                                Text(level.label)
+                                    .font(.caption.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 7)
+                                    .foregroundStyle(selected ? Color.black : VDTheme.textPrimary)
+                                    .background(selected ? VDTheme.mint : Color.white.opacity(0.06),
+                                                in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .strokeBorder(selected ? VDTheme.mint : VDTheme.border, lineWidth: 0.8)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                // Input mode picker: Free Talk vs Push-to-Talk
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("发言方式")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(VDTheme.textSecondary)
+                    HStack(spacing: 8) {
+                        ForEach(VoiceInputMode.allCases) { mode in
+                            let selected = media.voiceMode == mode
+                            Button {
+                                media.setVoiceMode(mode)
+                            } label: {
+                                Label(mode.label, systemImage: mode == .freeTalk ? "mic.fill" : "hand.tap.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .foregroundStyle(selected ? Color.black : VDTheme.textPrimary)
+                                    .background(selected ? VDTheme.accent : Color.white.opacity(0.06),
+                                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                // Voice Gate controls (Free-talk mode)
+                if media.voiceMode == .freeTalk {
+                    Divider().overlay(VDTheme.border)
+                    Toggle(isOn: Binding(
+                        get: { media.voiceGateEnabled },
+                        set: { media.setVoiceGateEnabled($0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("语音门限（噪音门）")
+                                .font(.subheadline.weight(.medium))
+                            Text("低于门限时自动静音，防止环境声或键盘声漏麦")
+                                .font(.caption2)
+                                .foregroundStyle(VDTheme.textSecondary)
+                        }
+                    }
+
+                    if media.voiceGateEnabled {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 10) {
+                                Text("触发门限")
+                                    .font(.caption)
+                                    .foregroundStyle(VDTheme.textSecondary)
+                                    .frame(width: 56, alignment: .leading)
+                                Slider(
+                                    value: Binding(
+                                        get: { media.gateThresholdDB },
+                                        set: { media.setGateThresholdDB($0) }
+                                    ),
+                                    in: -70...(-15),
+                                    step: 1
+                                )
+                                .tint(VDTheme.amber)
+                                Text("\(Int(media.gateThresholdDB)) dB")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(VDTheme.textPrimary)
+                                    .frame(width: 48, alignment: .trailing)
+                            }
+
+                            HStack(spacing: 10) {
+                                Text("保持延迟")
+                                    .font(.caption)
+                                    .foregroundStyle(VDTheme.textSecondary)
+                                    .frame(width: 56, alignment: .leading)
+                                Slider(
+                                    value: Binding(
+                                        get: { media.gateHoldMs },
+                                        set: { media.setGateHoldMs($0) }
+                                    ),
+                                    in: 150...1000,
+                                    step: 50
+                                )
+                                .tint(VDTheme.mint)
+                                Text("\(Int(media.gateHoldMs)) ms")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(VDTheme.textPrimary)
+                                    .frame(width: 48, alignment: .trailing)
+                            }
+
+                            Toggle(isOn: Binding(
+                                get: { media.gateUseVAD },
+                                set: { media.setGateUseVAD($0) }
+                            )) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("仅人声触发（VAD）")
+                                        .font(.caption.weight(.medium))
+                                    Text("同时检测到人声才打开门限，过滤敲击/碰撞杂音")
+                                        .font(.caption2)
+                                        .foregroundStyle(VDTheme.textSecondary)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text("开启麦克风后，长按底部「按住说话」按钮即可即时发言，松开立即静音。")
+                        .font(.caption)
+                        .foregroundStyle(VDTheme.textSecondary)
+                }
+
+                Divider().overlay(VDTheme.border)
+
+                // Microphone capture gain
+                HStack(spacing: 10) {
+                    Image(systemName: "mic.fill")
+                        .font(.caption)
+                        .foregroundStyle(VDTheme.textSecondary)
+                        .frame(width: 18)
+                    Text("输入增益")
+                        .font(.caption)
+                        .foregroundStyle(VDTheme.textSecondary)
+                        .frame(width: 52, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { media.micGain },
+                            set: { media.setMicGain($0) }
+                        ),
+                        in: 0...200,
+                        step: 5
+                    )
+                    .tint(VDTheme.mint)
+                    Text("\(Int(media.micGain))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(VDTheme.textPrimary)
+                        .frame(width: 42, alignment: .trailing)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusBadge: some View {
+        let media = store.media
+        if !store.mic {
+            VDPill(text: "未开麦", fg: VDTheme.textSecondary, bg: Color.white.opacity(0.06), border: VDTheme.border)
+        } else if media.voiceMode == .pushToTalk {
+            VDPill(
+                text: media.pttPressed ? "按键发言中" : "等待按住",
+                icon: media.pttPressed ? "waveform" : "hand.tap",
+                fg: media.pttPressed ? VDTheme.mint : VDTheme.accent,
+                bg: media.pttPressed ? VDTheme.mintSoft : VDTheme.accentSoft,
+                border: media.pttPressed ? VDTheme.mintBorder : VDTheme.accent.opacity(0.4)
+            )
+        } else if media.voiceGateEnabled {
+            VDPill(
+                text: media.transmitting ? "已触发发送" : "门限静音中",
+                icon: media.transmitting ? "waveform" : "speaker.slash",
+                fg: media.transmitting ? VDTheme.mint : VDTheme.amber,
+                bg: media.transmitting ? VDTheme.mintSoft : VDTheme.amberSoft,
+                border: media.transmitting ? VDTheme.mintBorder : VDTheme.amber.opacity(0.4)
+            )
+        } else {
+            VDPill(text: "自由发言中", icon: "waveform")
+        }
+    }
+}
+
+private struct MicLevelMeter: View {
+    let levelDB: Int
+    let thresholdDB: Double
+    let showGate: Bool
+    let micActive: Bool
+    let transmitting: Bool
+
+    private var normalizedLevel: CGFloat {
+        guard micActive else { return 0 }
+        let clamped = min(max(Double(levelDB), -70), 0)
+        return CGFloat((clamped + 70.0) / 70.0)
+    }
+
+    private var normalizedGate: CGFloat {
+        let clamped = min(max(thresholdDB, -70), 0)
+        return CGFloat((clamped + 70.0) / 70.0)
+    }
+
+    var body: some View {
+        VStack(spacing: 5) {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(VDTheme.input)
+                    Capsule()
+                        .fill(transmitting ? VDTheme.mint : (micActive ? VDTheme.amber : Color.white.opacity(0.15)))
+                        .frame(width: max(0, geo.size.width * normalizedLevel))
+                        .animation(.easeOut(duration: 0.08), value: normalizedLevel)
+                    if showGate {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Color.white)
+                            .frame(width: 2.5, height: 14)
+                            .offset(x: max(0, min(geo.size.width - 2.5, geo.size.width * normalizedGate - 1.25)))
+                    }
+                }
+            }
+            .frame(height: 10)
+
+            HStack {
+                Text("-70 dB")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(VDTheme.textSecondary)
+                Spacer()
+                Text(micActive ? "实时 \(levelDB) dB" : "开启麦克风后显示实时电平")
+                    .font(.caption2.weight(.medium).monospacedDigit())
+                    .foregroundStyle(transmitting ? VDTheme.mint : VDTheme.textSecondary)
+                Spacer()
+                Text("0 dB")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(VDTheme.textSecondary)
+            }
+        }
     }
 }

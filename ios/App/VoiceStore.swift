@@ -699,6 +699,11 @@ final class VoiceStore: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
+    func setPTTPressed(_ pressed: Bool) {
+        guard phase == .listening, mic else { return }
+        media.setPTTPressed(pressed)
+    }
+
     private func startPlaybackControls() {
         playback.begin(title: channel?.name ?? "VoiceDesk") { [weak self] play in
             guard let self, self.phase == .listening, self.muted == play else { return }
