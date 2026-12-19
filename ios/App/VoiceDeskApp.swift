@@ -1,8 +1,43 @@
 import SwiftUI
 import AVKit
 
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    static var orientationMask: UIInterfaceOrientationMask = .portrait
+
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        Self.orientationMask = UIDevice.current.userInterfaceIdiom == .pad ? .all : .portrait
+        return true
+    }
+
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        Self.orientationMask
+    }
+
+    @MainActor
+    static func setOrientation(landscape: Bool, preferred: UIInterfaceOrientationMask? = nil) {
+        guard UIDevice.current.userInterfaceIdiom != .pad else { return }
+        let mask: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
+        let target: UIInterfaceOrientationMask = preferred ?? (landscape ? .landscapeRight : .portrait)
+        orientationMask = mask
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                var vc = window.rootViewController
+                while let current = vc {
+                    current.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    vc = current.presentedViewController
+                }
+            }
+            windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
+        }
+    }
+}
+
 @main
 struct VoiceDeskApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store = VoiceStore()
     @Environment(\.scenePhase) private var scenePhase
 
@@ -105,10 +140,9 @@ private struct MainTabShell: View {
                 }
             }
         }
-        .sheet(isPresented: $store.showVoiceStage) {
+        .fullScreenCover(isPresented: $store.showVoiceStage) {
             VoiceStageView(store: store)
-                .presentationDragIndicator(.visible)
-                .presentationBackground(VDTheme.bg)
+                .preferredColorScheme(.dark)
         }
     }
 }
@@ -1140,7 +1174,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.3.2")
+                            Text("v0.3.3")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
@@ -1171,11 +1205,273 @@ private struct VoiceStageView: View {
     @ObservedObject var store: VoiceStore
 
     @State private var expanded = false
+    @State private var landscapeFullscreen = true
     @State private var controlsVisible = true
+    @State private var hideControlsTask: Task<Void, Never>?
     @State private var confirmMic = false
     @State private var waitExpired = false
 
     var body: some View {
+        ZStack {
+            if expanded && store.phase == .listening && store.media.selected != nil {
+                fullscreenViewer
+            } else {
+                standardStage
+            }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .statusBarHidden(expanded)
+        .persistentSystemOverlays(expanded ? .hidden : .automatic)
+        .alert("VoiceDesk", isPresented: Binding(
+            get: { store.error != nil && store.showVoiceStage },
+            set: { if !$0 { store.error = nil } }
+        ), actions: { Button("好") { store.error = nil } },
+           message: { Text(store.error ?? "") })
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            guard store.phase == .listening, store.media.selected != nil, !expanded else { return }
+            switch UIDevice.current.orientation {
+            case .landscapeLeft:
+                enterFullscreen(preferred: .landscapeRight)
+            case .landscapeRight:
+                enterFullscreen(preferred: .landscapeLeft)
+            default:
+                break
+            }
+        }
+        .onChange(of: store.media.selected) { _, stream in
+            if stream == nil && expanded { exitFullscreen() }
+        }
+        .onChange(of: store.phase) { _, phase in
+            if phase != .listening && expanded { exitFullscreen() }
+        }
+        .onDisappear {
+            hideControlsTask?.cancel()
+            hideControlsTask = nil
+            if expanded {
+                expanded = false
+            }
+            AppDelegate.setOrientation(landscape: false)
+        }
+    }
+
+    private func enterFullscreen(preferred: UIInterfaceOrientationMask = .landscapeRight) {
+        guard store.media.selected != nil else { return }
+        landscapeFullscreen = true
+        controlsVisible = true
+        expanded = true
+        AppDelegate.setOrientation(landscape: true, preferred: preferred)
+        scheduleAutoHideControls()
+    }
+
+    private func exitFullscreen() {
+        hideControlsTask?.cancel()
+        hideControlsTask = nil
+        controlsVisible = true
+        expanded = false
+        AppDelegate.setOrientation(landscape: false, preferred: .portrait)
+    }
+
+    private func toggleFullscreenOrientation() {
+        landscapeFullscreen.toggle()
+        AppDelegate.setOrientation(landscape: landscapeFullscreen)
+        scheduleAutoHideControls()
+    }
+
+    private func toggleFullscreenControls() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            controlsVisible.toggle()
+        }
+        if controlsVisible {
+            scheduleAutoHideControls()
+        } else {
+            hideControlsTask?.cancel()
+            hideControlsTask = nil
+        }
+    }
+
+    private func scheduleAutoHideControls() {
+        hideControlsTask?.cancel()
+        hideControlsTask = Task {
+            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            guard expanded, controlsVisible, !confirmMic else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                controlsVisible = false
+            }
+        }
+    }
+
+    private var fullscreenViewer: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VideoSurface(store: store) { toggleFullscreenControls() }
+                .ignoresSafeArea()
+
+            if controlsVisible {
+                VStack(spacing: 0) {
+                    // Top translucent bar
+                    HStack(spacing: 10) {
+                        Button { exitFullscreen() } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "chevron.backward")
+                                    .font(.subheadline.weight(.bold))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(store.media.selected.map { store.label(for: $0) } ?? "屏幕共享")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    Text("\(store.channel?.name ?? "") · \(store.shortStealthBadge)")
+                                        .font(.caption2)
+                                        .foregroundStyle(VDTheme.mint)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        Button {
+                            store.media.setFillScreen(!store.media.fillScreen)
+                            scheduleAutoHideControls()
+                        } label: {
+                            Label(store.media.fillScreen ? "铺满" : "适应",
+                                  systemImage: store.media.fillScreen ? "rectangle.arrowtriangle.2.inward" : "aspectratio")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        if UIDevice.current.userInterfaceIdiom != .pad {
+                            Button { toggleFullscreenOrientation() } label: {
+                                Image(systemName: "rotate.right")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 36, height: 36)
+                                    .background(.ultraThinMaterial, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("切换横竖屏")
+                        }
+
+                        if AVPictureInPictureController.isPictureInPictureSupported() {
+                            Button {
+                                store.picture.toggle()
+                                scheduleAutoHideControls()
+                            } label: {
+                                Image(systemName: "pip")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 36, height: 36)
+                                    .background(.ultraThinMaterial, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("画中画")
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 16)
+                    .background(
+                        LinearGradient(colors: [Color.black.opacity(0.72), Color.clear],
+                                       startPoint: .top, endPoint: .bottom)
+                            .ignoresSafeArea(edges: .top)
+                    )
+
+                    Spacer()
+
+                    // Bottom controls + optional multi-sharer switcher
+                    VStack(spacing: 10) {
+                        if store.media.screens.count > 1 {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(store.media.screens.keys.sorted(), id: \.self) { id in
+                                        let active = store.media.selected == id
+                                        Button {
+                                            store.selectScreen(id)
+                                            scheduleAutoHideControls()
+                                        } label: {
+                                            Text(store.label(for: id))
+                                                .font(.caption.weight(.semibold))
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 6)
+                                                .foregroundStyle(active ? Color.black : Color.white)
+                                                .background(active ? VDTheme.mint : Color.white.opacity(0.16), in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                            }
+                        }
+
+                        HStack(spacing: 14) {
+                            micButton
+                            muteButton
+                            Button {
+                                store.media.sharedSound.toggle()
+                                store.media.syncAudio()
+                                store.objectWillChange.send()
+                                scheduleAutoHideControls()
+                            } label: {
+                                Image(systemName: store.media.sharedSound ? "hifispeaker.fill" : "hifispeaker")
+                                    .font(.title3)
+                                    .foregroundStyle(store.media.sharedSound ? VDTheme.mint : VDTheme.textSecondary)
+                                    .frame(width: 48, height: 48)
+                                    .background(Color.white.opacity(0.12), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("共享声音")
+
+                            Button {
+                                if let current = store.media.selected {
+                                    store.selectScreen(current)
+                                }
+                                scheduleAutoHideControls()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.title3)
+                                    .foregroundStyle(.white)
+                                    .frame(width: 48, height: 48)
+                                    .background(Color.white.opacity(0.12), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("重连画面")
+
+                            Button { exitFullscreen() } label: {
+                                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                    .font(.title3)
+                                    .foregroundStyle(.white)
+                                    .frame(width: 48, height: 48)
+                                    .background(Color.white.opacity(0.12), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("退出全屏")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .padding(.bottom, 12)
+                    .padding(.top, 18)
+                    .frame(maxWidth: .infinity)
+                    .background(
+                        LinearGradient(colors: [Color.clear, Color.black.opacity(0.72)],
+                                       startPoint: .top, endPoint: .bottom)
+                            .ignoresSafeArea(edges: .bottom)
+                    )
+                }
+                .transition(.opacity)
+            }
+        }
+    }
+
+    private var standardStage: some View {
         NavigationStack {
             ZStack {
                 VDTheme.bg.ignoresSafeArea()
@@ -1225,27 +1521,37 @@ private struct VoiceStageView: View {
                                                 }
                                                 .buttonStyle(.plain)
                                             }
-                                            Button {
-                                                controlsVisible = true
-                                                expanded = true
-                                            } label: {
-                                                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .foregroundStyle(VDTheme.textPrimary)
-                                                    .frame(width: 32, height: 32)
-                                                    .background(Color.white.opacity(0.08), in: Circle())
+                                            Button { enterFullscreen() } label: {
+                                                Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.black)
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 6)
+                                                    .background(VDTheme.mint, in: Capsule())
                                             }
                                             .buttonStyle(.plain)
                                         }
                                     }
 
                                     if let selected = store.media.selected {
-                                        if !expanded {
-                                            VideoSurface(store: store)
+                                        ZStack(alignment: .bottomTrailing) {
+                                            VideoSurface(store: store) { enterFullscreen() }
                                                 .aspectRatio(16 / 9, contentMode: .fit)
                                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+
+                                            Button { enterFullscreen() } label: {
+                                                Label("横屏全屏", systemImage: "arrow.up.left.and.arrow.down.right")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 6)
+                                                    .background(.ultraThinMaterial, in: Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .padding(10)
                                         }
+
                                         HStack {
                                             Toggle("共享声音", isOn: sharedSound)
                                                 .font(.subheadline)
@@ -1405,63 +1711,6 @@ private struct VoiceStageView: View {
                 if store.phase == .listening && !expanded {
                     callDock
                 }
-            }
-            .alert("VoiceDesk", isPresented: Binding(
-                get: { store.error != nil && store.showVoiceStage },
-                set: { if !$0 { store.error = nil } }
-            ), actions: { Button("好") { store.error = nil } },
-               message: { Text(store.error ?? "") })
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
-            guard store.media.selected != nil else { return }
-            if UIDevice.current.orientation.isLandscape {
-                controlsVisible = true
-                expanded = true
-            } else if UIDevice.current.orientation.isPortrait {
-                expanded = false
-            }
-        }
-        .onChange(of: store.media.selected) { _, stream in
-            if stream == nil { expanded = false }
-        }
-        .fullScreenCover(isPresented: $expanded) {
-            ZStack(alignment: .bottom) {
-                Color.black.ignoresSafeArea()
-                VideoSurface(store: store) { controlsVisible.toggle() }.ignoresSafeArea()
-                if controlsVisible {
-                    HStack(spacing: 14) {
-                        micButton
-                        muteButton
-                        Button {
-                            store.media.sharedSound.toggle()
-                            store.media.syncAudio()
-                            store.objectWillChange.send()
-                        } label: {
-                            Image(systemName: store.media.sharedSound ? "hifispeaker.fill" : "hifispeaker")
-                                .font(.title3)
-                                .foregroundStyle(store.media.sharedSound ? VDTheme.mint : VDTheme.textSecondary)
-                                .frame(width: 48, height: 48)
-                                .background(Color.white.opacity(0.12), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        Button { expanded = false } label: {
-                            Image(systemName: "arrow.down.right.and.arrow.up.left")
-                                .font(.title3)
-                                .foregroundStyle(.white)
-                                .frame(width: 48, height: 48)
-                                .background(Color.white.opacity(0.12), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.bottom, 16)
-                }
-            }
-            .preferredColorScheme(.dark)
-            .onChange(of: store.error) { _, message in
-                if message != nil { expanded = false }
             }
         }
     }

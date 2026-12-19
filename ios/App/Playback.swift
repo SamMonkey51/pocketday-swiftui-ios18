@@ -55,11 +55,27 @@ final class SharePicture: NSObject, AVPictureInPictureControllerDelegate {
         controller?.canStartPictureInPictureAutomaticallyFromInline = true
     }
 
+    func ensureAttached(_ view: UIView, host: UIView) {
+        self.host = host
+        surface = view
+        if controller?.isPictureInPictureActive == true { return }
+        if view.superview !== host {
+            prepare(view, host: host)
+        } else {
+            attach(to: host)
+        }
+    }
+
     private func attach(to parent: UIView) {
         guard let surface else { return }
+        if surface.superview !== parent {
+            surface.removeFromSuperview()
+            parent.addSubview(surface)
+        }
         surface.frame = parent.bounds
         surface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        parent.addSubview(surface)
+        surface.setNeedsLayout()
+        surface.layoutIfNeeded()
     }
 
     func toggle() {
@@ -101,8 +117,14 @@ final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
     init() {
         super.init(frame: .zero)
         delegate = self
+        minimumZoomScale = 1
         maximumZoomScale = 5
+        bouncesZoom = true
+        showsHorizontalScrollIndicator = false
+        showsVerticalScrollIndicator = false
+        contentInsetAdjustmentBehavior = .never
         backgroundColor = .black
+        canvas.backgroundColor = .black
         addSubview(canvas)
         let double = UITapGestureRecognizer(target: self, action: #selector(zoomAtPoint))
         double.numberOfTapsRequired = 2
@@ -116,11 +138,19 @@ final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard bounds.size != lastSize else { return }
-        lastSize = bounds.size
-        zoomScale = 1
-        canvas.frame = CGRect(origin: .zero, size: lastSize)
-        contentSize = lastSize
+        let size = bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        if size != lastSize {
+            lastSize = size
+            zoomScale = 1
+            canvas.frame = CGRect(origin: .zero, size: size)
+            contentSize = size
+            contentOffset = .zero
+        }
+        for child in canvas.subviews where child.frame != canvas.bounds {
+            child.frame = canvas.bounds
+            child.setNeedsLayout()
+        }
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { canvas }
@@ -128,7 +158,7 @@ final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
     @objc private func toggleControls() { tapped?() }
 
     @objc private func zoomAtPoint(_ tap: UITapGestureRecognizer) {
-        if zoomScale > 1 { setZoomScale(1, animated: true); return }
+        if zoomScale > 1.01 { setZoomScale(1, animated: true); return }
         let point = tap.location(in: canvas)
         let size = CGSize(width: bounds.width / 2, height: bounds.height / 2)
         zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2,
@@ -147,5 +177,9 @@ struct VideoSurface: UIViewRepresentable {
         return scroll
     }
 
-    func updateUIView(_ uiView: ShareScrollView, context: Context) {}
+    func updateUIView(_ uiView: ShareScrollView, context: Context) {
+        uiView.tapped = tapped
+        store.picture.ensureAttached(store.media.surface, host: uiView.canvas)
+        uiView.setNeedsLayout()
+    }
 }

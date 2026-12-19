@@ -10,6 +10,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
     private var screenAudio: [String: String] = [:]
     private(set) var screens: [String: String] = [:] // video stream ID -> publisher
     private(set) var selected: String?
+    private(set) var fillScreen = false
     private var subscribedAudio = Set<String>()
     var sharedSound = true
     let surface = UIView()
@@ -114,6 +115,18 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
         guard engine?.setPlaybackVolume(muted ? 0 : 100) == 0 else { throw VoiceError("播放音量设置失败") }
     }
 
+    func setFillScreen(_ fill: Bool) {
+        guard fillScreen != fill else { return }
+        fillScreen = fill
+        if let stream = selected, let engine {
+            let canvas = ByteRTCVideoCanvas()
+            canvas.view = surface
+            canvas.renderMode = fill ? .hidden : .fit
+            _ = engine.setRemoteVideoCanvas(stream, withCanvas: canvas)
+        }
+        changed()
+    }
+
     func select(_ stream: String?, retry: Bool = false) {
         firstFrameTimer?.cancel()
         firstFrameTimer = nil
@@ -128,7 +141,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
         if let stream, screens[stream] != nil {
             let canvas = ByteRTCVideoCanvas()
             canvas.view = surface
-            canvas.renderMode = .fit
+            canvas.renderMode = fillScreen ? .hidden : .fit
             if engine.setRemoteVideoCanvas(stream, withCanvas: canvas) == 0 &&
                 room.subscribeStreamVideo(stream, subscribe: true) == 0 {
                 selected = stream
@@ -181,6 +194,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
         screenAudio.removeAll()
         screens.removeAll()
         sharedSound = true
+        fillScreen = false
     }
 
     private func receive(_ sender: ByteRTCRoom, _ work: @escaping (Media) -> Void) {
