@@ -87,6 +87,7 @@ enum TicketStore {
     }
 
     static func clearTickets(user: String) {
+        guard !user.isEmpty else { return }
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -96,11 +97,11 @@ enum TicketStore {
         var result: CFTypeRef?
         guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
               let rows = result as? [[String: Any]] else { return }
-        let prefix = user.isEmpty ? nil : user + ":"
+        let prefix = user + ":"
         for row in rows {
             guard let account = row[kSecAttrAccount as String] as? String,
                   account.contains(":") else { continue }
-            if let prefix, !account.hasPrefix(prefix) { continue }
+            if !account.hasPrefix(prefix) { continue }
             remove(account)
         }
     }
@@ -248,9 +249,11 @@ enum TicketResolver {
         return url.url
     }
 
-    private static func send(_ address: String, key: String, method: String, path: String,
+    private static func send(_ address: String, key: String, user: String, method: String, path: String,
                              query: [URLQueryItem] = [], body: Data? = nil, timeout: TimeInterval = 8) async throws -> (Data, Int) {
-        guard let endpoint = makeEndpoint(address, path: path, query: query) else {
+        guard !user.isEmpty else { throw VoiceError("请先填写包含账号 UID 的 Cookie") }
+        let scoped = [URLQueryItem(name: "user_id", value: user)] + query
+        guard let endpoint = makeEndpoint(address, path: path, query: scoped) else {
             throw VoiceError("远端服务器地址格式无效")
         }
         var req = URLRequest(url: endpoint)
@@ -283,15 +286,12 @@ enum TicketResolver {
     static func fetchRemoteCredentialStrict(address: String, key: String, user: String, room: String, channel: String) async throws -> Ticket? {
         let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        var query = [
+        let query = [
             URLQueryItem(name: "room_id", value: room),
             URLQueryItem(name: "channel_id", value: channel)
         ]
-        if !user.isEmpty {
-            query.insert(URLQueryItem(name: "user_id", value: user), at: 0)
-        }
         struct Reply: Decodable { let found: Bool; let credential: Ticket? }
-        let (data, _) = try await send(trimmed, key: key, method: "GET", path: "api/remote/credential", query: query, timeout: 8)
+        let (data, _) = try await send(trimmed, key: key, user: user, method: "GET", path: "api/remote/credential", query: query, timeout: 8)
         let reply = try JSONDecoder().decode(Reply.self, from: data)
         guard reply.found, let ticket = reply.credential else { return nil }
         guard ticket.expireDate != nil else {
@@ -309,43 +309,53 @@ enum TicketResolver {
 
     static func deleteRemoteCredential(address: String, key: String, user: String, room: String, channel: String) async {
         guard !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        var query = [
+        let query = [
             URLQueryItem(name: "room_id", value: room),
             URLQueryItem(name: "channel_id", value: channel)
         ]
-        if !user.isEmpty {
-            query.insert(URLQueryItem(name: "user_id", value: user), at: 0)
+        _ = try? await send(address, key: key, user: user, method: "DELETE", path: "api/remote/credential", query: query, timeout: 5)
+    }
+
+    static func fetchRemoteStatus(address: String, key: String, user: String) async throws -> RemoteServerStatus {
+        let (data, _) = try await send(address, key: key, user: user, method: "GET", path: "api/remote/status", timeout: 8)
+        let status = try JSONDecoder().decode(RemoteServerStatus.self, from: data)
+        guard status.user_id == user, status.credentials?.allSatisfy({ $0.user_id == user }) != false else {
+            throw VoiceError("远端返回了其他账号的数据，请检查服务端版本")
         }
-        _ = try? await send(address, key: key, method: "DELETE", path: "api/remote/credential", query: query, timeout: 5)
+        return status
     }
 
-    static func fetchRemoteStatus(address: String, key: String) async throws -> RemoteServerStatus {
-        let (data, _) = try await send(address, key: key, method: "GET", path: "api/remote/status", timeout: 8)
-        return try JSONDecoder().decode(RemoteServerStatus.self, from: data)
-    }
-
-    static func syncCookie(address: String, key: String, cookie: String) async throws {
+    static func syncCookie(address: String, key: String, user: String, cookie: String) async throws {
         let body = try JSONEncoder().encode(["cookie": cookie])
-        _ = try await send(address, key: key, method: "POST", path: "api/remote/cookie", body: body, timeout: 8)
+        struct Receipt: Decodable { let saved: Bool; let user_id: String }
+        let (data, _) = try await send(address, key: key, user: user, method: "POST", path: "api/remote/cookie", body: body, timeout: 8)
+        let receipt = try JSONDecoder().decode(Receipt.self, from: data)
+        guard receipt.saved, receipt.user_id == user else { throw VoiceError("远端未确认当前账号的同步结果") }
     }
 
-    static func triggerRemoteRefresh(address: String, key: String) async throws {
-        _ = try await send(address, key: key, method: "POST", path: "api/remote/refresh", body: Data("{}".utf8), timeout: 8)
+    static func triggerRemoteRefresh(address: String, key: String, user: String) async throws {
+        _ = try await send(address, key: key, user: user, method: "POST", path: "api/remote/refresh", body: Data("{}".utf8), timeout: 8)
     }
 
-    static func setRemoteChannel(address: String, key: String, target: RemoteChannelTarget, include: Bool) async throws {
+    static func setRemoteChannel(address: String, key: String, user: String, target: RemoteChannelTarget, include: Bool) async throws {
         struct ConfigBody: Codable {
             var channels: [RemoteChannelTarget]
-            var refresh_before_minutes: Int?
+            let refresh_before_minutes: Int
+
+            init(from decoder: Decoder) throws {
+                let values = try decoder.container(keyedBy: CodingKeys.self)
+                channels = try values.decode([RemoteChannelTarget]?.self, forKey: .channels) ?? []
+                refresh_before_minutes = try values.decode(Int.self, forKey: .refresh_before_minutes)
+            }
         }
-        let (data, _) = try await send(address, key: key, method: "GET", path: "api/remote/config", timeout: 8)
-        var config = (try? JSONDecoder().decode(ConfigBody.self, from: data)) ?? ConfigBody(channels: [], refresh_before_minutes: nil)
+        let (data, _) = try await send(address, key: key, user: user, method: "GET", path: "api/remote/config", timeout: 8)
+        var config = try JSONDecoder().decode(ConfigBody.self, from: data)
         config.channels.removeAll { $0.room_id == target.room_id && $0.channel_id == target.channel_id }
         if include {
             config.channels.append(target)
         }
         let encoded = try JSONEncoder().encode(config)
-        _ = try await send(address, key: key, method: "PUT", path: "api/remote/config", body: encoded, timeout: 8)
+        _ = try await send(address, key: key, user: user, method: "PUT", path: "api/remote/config", body: encoded, timeout: 8)
     }
 
     /// Priority 1: Local Keychain cache (0 signaling).

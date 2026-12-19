@@ -757,7 +757,7 @@ private struct ChannelCard: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(scheduled ? "已加入远端定时刷新" : "加入远端定时刷新")
-                        .disabled(store.remoteBusy)
+                        .disabled(store.remoteBusy || store.currentUserID.isEmpty)
                     }
                 }
             }
@@ -781,7 +781,7 @@ private struct CredentialsTab: View {
                                     Text("凭据与远端状态")
                                         .font(.headline)
                                         .foregroundStyle(VDTheme.textPrimary)
-                                    Text("优先级：本机钥匙串 > 远端服务 > 仅确认后取票")
+                                    Text(store.currentUserID.isEmpty ? "请先在设置中填写账号 Cookie" : "当前账号 · UID \(store.currentUserID)")
                                         .font(.caption)
                                         .foregroundStyle(VDTheme.textSecondary)
                                 }
@@ -802,7 +802,7 @@ private struct CredentialsTab: View {
                             }
 
                             if let err = store.remoteError {
-                                Text("远端连接失败：\(err)")
+                                Text(err)
                                     .font(.caption)
                                     .foregroundStyle(VDTheme.danger)
                             }
@@ -819,7 +819,7 @@ private struct CredentialsTab: View {
                                         Task { await store.triggerRemoteRefresh() }
                                     }
                                 }
-                                .disabled(store.remoteBusy)
+                                .disabled(store.remoteBusy || store.currentUserID.isEmpty)
                             } else {
                                 Button(action: openSettings) {
                                     Label("前往设置配置远端 Token 服务", systemImage: "gearshape.fill")
@@ -837,7 +837,7 @@ private struct CredentialsTab: View {
                     // Remote schedules
                     if let schedules = store.remoteStatus?.schedules, !schedules.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("远端定时刷新列表 · \(schedules.count)")
+                            Text("定时刷新 · UID \(store.currentUserID) · \(schedules.count) 个频道")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(VDTheme.textSecondary)
                                 .padding(.horizontal, 4)
@@ -942,6 +942,7 @@ private struct CredentialsTab: View {
 
     private var remoteValueText: String {
         if !store.hasRemoteConfigured { return "未配置" }
+        if store.currentUserID.isEmpty { return "未登录" }
         if let status = store.remoteStatus {
             let valid = status.credentials?.filter { $0.valid }.count ?? 0
             return "在线 · \(valid)"
@@ -950,6 +951,7 @@ private struct CredentialsTab: View {
     }
 
     private var remoteSubtitleText: String {
+        guard !store.currentUserID.isEmpty else { return "请先填写账号" }
         guard let status = store.remoteStatus else {
             return store.hasRemoteConfigured ? "下拉刷新检测" : "可自动无人续期"
         }
@@ -1048,7 +1050,7 @@ private struct SettingsTab: View {
                                 .padding(12)
                                 .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
-                                .disabled(store.phase != .idle || store.loading)
+                                .disabled(store.phase != .idle || store.loading || store.resolvingChannelID != nil || store.prefetchingChannelID != nil)
 
                             Toggle("用本机钥匙串记住登录", isOn: $store.remember)
                                 .font(.subheadline)
@@ -1098,7 +1100,11 @@ private struct SettingsTab: View {
                                 .font(.headline)
                                 .foregroundStyle(VDTheme.accent)
 
-                            TextField("如 100.117.223.126:18790 或 https://...", text: $store.remoteURL)
+                            Text(store.currentUserID.isEmpty ? "请先填写含 user_heybox_id 的 Cookie" : "同步到 UID \(store.currentUserID) · 同账号更新 Cookie，新账号独立保存")
+                                .font(.caption)
+                                .foregroundStyle(VDTheme.textSecondary)
+
+                            TextField("服务器地址或 IP:端口", text: $store.remoteURL)
                                 .keyboardType(.URL)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
@@ -1124,7 +1130,7 @@ private struct SettingsTab: View {
                                     Task { await store.syncCookieToRemote() }
                                 }
                             }
-                            .disabled(store.remoteBusy || !store.hasRemoteConfigured)
+                            .disabled(store.remoteBusy || !store.hasRemoteConfigured || store.currentUserID.isEmpty)
                         }
                     }
 
@@ -1134,7 +1140,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.3.1")
+                            Text("v0.3.2")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }

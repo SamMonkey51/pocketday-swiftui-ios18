@@ -33,6 +33,8 @@ final class VoiceStore: ObservableObject {
     @Published var cookie = "" {
         didSet {
             guard cookie != oldValue else { return }
+            resetRemoteStatus()
+            pendingStealthJoin = nil
             if remember && !TicketStore.remove("cookie") { error = "无法清除旧登录信息" }
             rooms = []
             channels = []
@@ -65,10 +67,16 @@ final class VoiceStore: ObservableObject {
     @Published var notice: String?
     @Published var pendingStealthJoin: PendingStealthJoin?
     @Published var remoteURL = UserDefaults.standard.string(forKey: "remoteURL") ?? "" {
-        didSet { UserDefaults.standard.set(remoteURL, forKey: "remoteURL") }
+        didSet {
+            if remoteURL != oldValue { resetRemoteStatus() }
+            UserDefaults.standard.set(remoteURL, forKey: "remoteURL")
+        }
     }
     @Published var apiKey = TicketStore.read("remoteKey").flatMap { String(data: $0, encoding: .utf8) } ?? "" {
-        didSet { TicketStore.save(Data(apiKey.utf8), id: "remoteKey") }
+        didSet {
+            if apiKey != oldValue { resetRemoteStatus() }
+            TicketStore.save(Data(apiKey.utf8), id: "remoteKey")
+        }
     }
     @Published private(set) var localTickets = [Ticket]()
     @Published private(set) var remoteStatus: RemoteServerStatus?
@@ -101,7 +109,7 @@ final class VoiceStore: ObservableObject {
         cookie.components(separatedBy: ";")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { $0.hasPrefix("user_heybox_id=") }
-            .map { String($0.dropFirst("user_heybox_id=".count)) } ?? ""
+            .map { String($0.dropFirst("user_heybox_id=".count)).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
     }
     var hasRemoteConfigured: Bool {
         !remoteURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -164,65 +172,73 @@ final class VoiceStore: ObservableObject {
         localTickets = TicketStore.allTickets(user: currentUserID)
     }
 
-    func refreshRemoteStatus() async {
-        refreshLocalTickets()
-        guard hasRemoteConfigured else {
-            remoteStatus = nil
-            remoteError = nil
-            return
-        }
+    private var remoteRevision = UUID()
+
+    private func resetRemoteStatus() {
+        remoteRevision = UUID()
+        remoteBusy = false
+        remoteStatus = nil
+        remoteError = nil
+        notice = nil
+    }
+
+    private func updateRemote(_ operation: ((String, String, String) async throws -> String)? = nil) async {
+        guard !remoteBusy, hasRemoteConfigured, !currentUserID.isEmpty else { return }
+        let revision = remoteRevision
+        let user = currentUserID
+        let address = remoteURL
+        let key = apiKey
         remoteBusy = true
-        defer { remoteBusy = false }
+        defer { if remoteRevision == revision { remoteBusy = false } }
+        if let operation {
+            do {
+                let message = try await operation(address, key, user)
+                guard remoteRevision == revision else { return }
+                notice = message
+            } catch {
+                if remoteRevision == revision { self.error = error.localizedDescription }
+                return
+            }
+        }
         do {
-            remoteStatus = try await TicketResolver.fetchRemoteStatus(address: remoteURL, key: apiKey)
+            let status = try await TicketResolver.fetchRemoteStatus(address: address, key: key, user: user)
+            guard remoteRevision == revision else { return }
+            remoteStatus = status
             remoteError = nil
         } catch {
+            guard remoteRevision == revision else { return }
             remoteStatus = nil
             remoteError = error.localizedDescription
         }
     }
 
+    func refreshRemoteStatus() async {
+        refreshLocalTickets()
+        await updateRemote()
+    }
+
     func syncCookieToRemote() async {
         let trimmed = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard hasRemoteConfigured else { error = "请先填写远端服务器地址"; return }
-        guard !trimmed.isEmpty, !currentUserID.isEmpty else { error = "请先输入包含 user_heybox_id 的 Cookie"; return }
-        remoteBusy = true
-        defer { remoteBusy = false }
-        do {
-            try await TicketResolver.syncCookie(address: remoteURL, key: apiKey, cookie: trimmed)
-            notice = "Cookie 已同步到远端服务"
-            await refreshRemoteStatus()
-        } catch {
-            self.error = "同步 Cookie 失败：" + error.localizedDescription
+        await updateRemote { address, key, user in
+            try await TicketResolver.syncCookie(address: address, key: key, user: user, cookie: trimmed)
+            return "已同步账号 " + user
         }
     }
 
     func triggerRemoteRefresh() async {
-        guard hasRemoteConfigured else { error = "请先填写远端服务器地址"; return }
-        remoteBusy = true
-        defer { remoteBusy = false }
-        do {
-            try await TicketResolver.triggerRemoteRefresh(address: remoteURL, key: apiKey)
-            notice = "已触发远端无人安全检测"
+        await updateRemote { address, key, user in
+            try await TicketResolver.triggerRemoteRefresh(address: address, key: key, user: user)
             try? await Task.sleep(for: .milliseconds(700))
-            await refreshRemoteStatus()
-        } catch {
-            self.error = "触发远端检测失败：" + error.localizedDescription
+            return "已提交当前账号的刷新请求"
         }
     }
 
     func toggleRemoteSchedule(room: VoiceRoom, channel: VoiceChannel) async {
-        guard hasRemoteConfigured else { error = "请先填写远端服务器地址"; return }
         let include = !isRemoteScheduled(roomID: room.id, channelID: channel.id)
-        remoteBusy = true
-        defer { remoteBusy = false }
-        do {
-            let target = RemoteChannelTarget(room_id: room.id, channel_id: channel.id, label: "\(room.name) / \(channel.name)")
-            try await TicketResolver.setRemoteChannel(address: remoteURL, key: apiKey, target: target, include: include)
-            notice = include ? "已加入远端无人定时刷新" : "已从远端定时刷新移除"
-            await refreshRemoteStatus()
-        } catch {
-            self.error = "更新远端定时频道失败：" + error.localizedDescription
+        let target = RemoteChannelTarget(room_id: room.id, channel_id: channel.id, label: "\(room.name) / \(channel.name)")
+        await updateRemote { address, key, user in
+            try await TicketResolver.setRemoteChannel(address: address, key: key, user: user, target: target, include: include)
+            return include ? "已加入当前账号的定时刷新" : "已从当前账号的定时刷新移除"
         }
     }
 
