@@ -1,0 +1,626 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+const (
+	defaultLoginXHHBase  = "https://api.xiaoheihe.cn"
+	qrLoginBaseURL       = "https://api.xiaoheihe.cn/account/chat_qr_login/web?qr="
+	defaultCaptchaAppID  = "2061805035"
+	defaultQRExpire      = 120
+	maxQRTokenLength     = 128
+	maxHeyboxRSABytes    = 117
+	heyboxRSAPublicPEM   = "-----BEGIN PUBLIC KEY-----\n" +
+		"MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDZgjVwAiKTjZ55nG+mW6r3TSU4\n" +
+		"ECvNYqDMIS/bhCj2QaH5GI/KZb2TBp+CBvUj9SLFnmJQ0kzHzHoGZCQ88VevCffF\n" +
+		"7JePGF9cmKQqotlfTKbV4oxV5iLz7JSG6b/Vg7AXtrTolNtWsa8HiB0tI0YClYaQ\n" +
+		"lOXm4UxLeSxQwSFETwIDAQAB\n" +
+		"-----END PUBLIC KEY-----\n"
+)
+
+var (
+	loginXHHBase     = defaultLoginXHHBase
+	heyboxPubKeyOnce sync.Once
+	heyboxPubKey     *rsa.PublicKey
+	heyboxPubKeyErr  error
+)
+
+type smsSendResult struct {
+	Sent            bool   `json:"sent,omitempty"`
+	RemainTime      int    `json:"remain_time,omitempty"`
+	Msg             string `json:"msg,omitempty"`
+	CaptchaRequired bool   `json:"captcha_required,omitempty"`
+	AppID           string `json:"appid,omitempty"`
+}
+
+type accountLoginResult struct {
+	LoggedIn        bool   `json:"logged_in,omitempty"`
+	Cookie          string `json:"cookie,omitempty"`
+	UserID          string `json:"user_id,omitempty"`
+	Nickname        string `json:"nickname,omitempty"`
+	Avatar          string `json:"avatar,omitempty"`
+	CaptchaRequired bool   `json:"captcha_required,omitempty"`
+	AppID           string `json:"appid,omitempty"`
+}
+
+type loginQRResult struct {
+	QR     string `json:"qr"`
+	URL    string `json:"url"`
+	Expire int    `json:"expire"`
+}
+
+type loginQRPollResult struct {
+	State    string `json:"state"`
+	ErrorMsg string `json:"error_msg,omitempty"`
+	Cookie   string `json:"cookie,omitempty"`
+	UserID   string `json:"user_id,omitempty"`
+	Nickname string `json:"nickname,omitempty"`
+	Avatar   string `json:"avatar,omitempty"`
+}
+
+type accountProfile struct {
+	UserID   string `json:"user_id"`
+	Nickname string `json:"nickname"`
+	Avatar   string `json:"avatar,omitempty"`
+}
+
+func encryptHeyboxField(plaintext string) (string, error) {
+	if len(plaintext) > maxHeyboxRSABytes {
+		return "", errors.New("输入长度超出加密限制")
+	}
+	heyboxPubKeyOnce.Do(func() {
+		block, _ := pem.Decode([]byte(heyboxRSAPublicPEM))
+		if block == nil {
+			heyboxPubKeyErr = errors.New("invalid heybox RSA PEM")
+			return
+		}
+		pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+		if err != nil {
+			heyboxPubKeyErr = err
+			return
+		}
+		rsaPub, ok := pub.(*rsa.PublicKey)
+		if !ok {
+			heyboxPubKeyErr = errors.New("unexpected public key type")
+			return
+		}
+		heyboxPubKey = rsaPub
+	})
+	if heyboxPubKeyErr != nil {
+		return "", heyboxPubKeyErr
+	}
+	ciphertext, err := rsa.EncryptPKCS1v15(rand.Reader, heyboxPubKey, []byte(plaintext))
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(ciphertext), nil
+}
+
+func normalizePhoneCode(code string) (string, bool) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return "+86", true
+	}
+	if !strings.HasPrefix(code, "+") {
+		code = "+" + code
+	}
+	if len(code) < 2 || len(code) > 6 {
+		return "", false
+	}
+	for i := 1; i < len(code); i++ {
+		if code[i] < '0' || code[i] > '9' {
+			return "", false
+		}
+	}
+	return code, true
+}
+
+func normalizePhoneNum(num string) (string, bool) {
+	num = strings.TrimSpace(num)
+	if len(num) < 5 || len(num) > 20 {
+		return "", false
+	}
+	for i := 0; i < len(num); i++ {
+		if num[i] < '0' || num[i] > '9' {
+			return "", false
+		}
+	}
+	return num, true
+}
+
+func sanitizeCaptchaAppID(raw any) string {
+	s := ""
+	switch v := raw.(type) {
+	case string:
+		s = strings.TrimSpace(v)
+	case json.Number:
+		s = strings.TrimSpace(v.String())
+	case float64:
+		if v > 0 {
+			s = fmt.Sprintf("%.0f", v)
+		}
+	case int:
+		if v > 0 {
+			s = fmt.Sprintf("%d", v)
+		}
+	case int64:
+		if v > 0 {
+			s = fmt.Sprintf("%d", v)
+		}
+	}
+	if s == "" || s == "0" || len(s) > 32 {
+		return defaultCaptchaAppID
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return defaultCaptchaAppID
+		}
+	}
+	return s
+}
+
+func safeUpstreamLoginMsg(msg, fallback string) string {
+	msg = strings.TrimSpace(msg)
+	if msg == "" || len(msg) > 120 {
+		return fallback
+	}
+	lower := strings.ToLower(msg)
+	for _, bad := range []string{"http://", "https://", "wss://", "pkey", "cookie", "token", "ticket", "randstr", "pwd", "password"} {
+		if strings.Contains(lower, bad) {
+			return fallback
+		}
+	}
+	return msg
+}
+
+func validQRToken(qr string) bool {
+	if len(qr) == 0 || len(qr) > maxQRTokenLength {
+		return false
+	}
+	for i := 0; i < len(qr); i++ {
+		c := qr[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func hasAuthCredential(cookie string) bool {
+	if cookieValue(cookie, "user_heybox_id") == "" || len(cookie) > 32768 {
+		return false
+	}
+	return cookieValue(cookie, "pkey") != "" || cookieValue(cookie, "x_xhh_tokenid") != ""
+}
+
+func idStringValue(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	switch v := m[key].(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case float64:
+		if v >= 0 && math.Trunc(v) == v {
+			return strconv.FormatInt(int64(v), 10)
+		}
+	case int64:
+		if v >= 0 {
+			return strconv.FormatInt(v, 10)
+		}
+	case int:
+		if v >= 0 {
+			return strconv.Itoa(v)
+		}
+	case json.Number:
+		return strings.TrimSpace(v.String())
+	}
+	return ""
+}
+
+func mergeLoginCookies(setCookieHeaders []string, userID, pkey string) string {
+	jar := make(map[string]string)
+	for _, raw := range setCookieHeaders {
+		pair := raw
+		if idx := strings.IndexByte(pair, ';'); idx >= 0 {
+			pair = pair[:idx]
+		}
+		eq := strings.IndexByte(pair, '=')
+		if eq <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(pair[:eq])
+		val := strings.TrimSpace(pair[eq+1:])
+		if name == "" || val == "" || strings.EqualFold(val, "deleted") {
+			continue
+		}
+		jar[name] = val
+	}
+	if userID == "" {
+		if v := jar["user_heybox_id"]; v != "" {
+			userID = v
+		} else if v := jar["heybox_id"]; v != "" {
+			userID = v
+		}
+	}
+	if userID != "" {
+		jar["user_heybox_id"] = userID
+		jar["heybox_id"] = userID
+	}
+	if pkey != "" && jar["pkey"] == "" {
+		jar["pkey"] = pkey
+	}
+	if len(jar) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(jar))
+	for k := range jar {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+jar[k])
+	}
+	return strings.Join(parts, "; ")
+}
+
+func postSignedXHHForm(ctx context.Context, path string, extraQuery map[string]string, form url.Values) (map[string]any, http.Header, error) {
+	q := commonQuery("")
+	for k, v := range extraQuery {
+		if v != "" {
+			q.Set(k, v)
+		}
+	}
+	signQuery(path, q)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, loginXHHBase+path+"?"+q.Encode(), strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
+	req.Header.Set("Referer", baseHTTP+"/")
+	req.Header.Set("User-Agent", userAgent)
+	resp, err := accountHTTP.Do(req)
+	if err != nil {
+		return nil, nil, errors.New("连接小黑盒登录服务失败")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, nil, fmt.Errorf("小黑盒登录接口返回 HTTP %d", resp.StatusCode)
+	}
+	var env map[string]any
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 1<<20))
+	dec.UseNumber()
+	if err := dec.Decode(&env); err != nil {
+		return nil, nil, errors.New("登录响应格式无效")
+	}
+	return env, resp.Header, nil
+}
+
+func extractAccountLoginResult(env map[string]any, headers http.Header) (accountLoginResult, error) {
+	res := mapValue(env, "result")
+	detail := mapValue(res, "account_detail")
+	userID := idStringValue(detail, "userid")
+	pkey := strings.TrimSpace(stringValue(res, "pkey"))
+	cookie := mergeLoginCookies(headers.Values("Set-Cookie"), userID, pkey)
+	if userID == "" {
+		userID = cookieValue(cookie, "user_heybox_id")
+	}
+	if !hasAuthCredential(cookie) {
+		return accountLoginResult{}, errors.New("登录结果缺少账号凭证")
+	}
+	avatar := avatarURL(detail, "avartar", "avatar", "avatar_url")
+	nickname := strings.TrimSpace(stringValue(detail, "username"))
+	if nickname == "" {
+		nickname = strings.TrimSpace(stringValue(detail, "nickname"))
+	}
+	return accountLoginResult{
+		LoggedIn: true,
+		Cookie:   cookie,
+		UserID:   userID,
+		Nickname: nickname,
+		Avatar:   avatar,
+	}, nil
+}
+
+func sendLoginSMS(ctx context.Context, phoneCode, phoneNum, ticket, randstr string) (smsSendResult, error) {
+	code, okCode := normalizePhoneCode(phoneCode)
+	num, okNum := normalizePhoneNum(phoneNum)
+	if !okCode || !okNum {
+		return smsSendResult{}, errors.New("请填写正确的手机号")
+	}
+	encPhone, err := encryptHeyboxField(code + num)
+	if err != nil {
+		return smsSendResult{}, errors.New("加密登录参数失败")
+	}
+	extra := map[string]string{"_notip": "true"}
+	if t, rs := strings.TrimSpace(ticket), strings.TrimSpace(randstr); t != "" && rs != "" {
+		extra["ticket"] = t
+		extra["randstr"] = rs
+		extra["captcha_type"] = "confirm"
+	}
+	form := url.Values{}
+	form.Set("phone_num", encPhone)
+	env, _, err := postSignedXHHForm(ctx, "/account/get_login_code/", extra, form)
+	if err != nil {
+		return smsSendResult{}, err
+	}
+	switch stringValue(env, "status") {
+	case "ok":
+		res := mapValue(env, "result")
+		remain := intValue(res, "remain_time")
+		if remain <= 0 {
+			remain = 60
+		}
+		return smsSendResult{
+			Sent:       true,
+			RemainTime: remain,
+			Msg:        safeUpstreamLoginMsg(stringValue(env, "msg"), ""),
+		}, nil
+	case "show_captcha":
+		res := mapValue(env, "result")
+		return smsSendResult{
+			CaptchaRequired: true,
+			AppID:           sanitizeCaptchaAppID(res["appid"]),
+		}, nil
+	default:
+		return smsSendResult{}, errors.New(safeUpstreamLoginMsg(stringValue(env, "msg"), "发送验证码失败"))
+	}
+}
+
+func loginWithSMS(ctx context.Context, phoneCode, phoneNum, smsCode, ticket, randstr string) (accountLoginResult, error) {
+	pcode, okCode := normalizePhoneCode(phoneCode)
+	num, okNum := normalizePhoneNum(phoneNum)
+	code := strings.TrimSpace(smsCode)
+	if !okCode || !okNum {
+		return accountLoginResult{}, errors.New("请填写正确的手机号")
+	}
+	if code == "" || len(code) > 16 {
+		return accountLoginResult{}, errors.New("请输入有效的短信验证码")
+	}
+	encPhone, err := encryptHeyboxField(pcode + num)
+	if err != nil {
+		return accountLoginResult{}, errors.New("加密登录参数失败")
+	}
+	extra := map[string]string{"code": code}
+	if t, rs := strings.TrimSpace(ticket), strings.TrimSpace(randstr); t != "" && rs != "" {
+		extra["ticket"] = t
+		extra["randstr"] = rs
+		extra["captcha_type"] = "confirm"
+	}
+	form := url.Values{}
+	form.Set("phone_num", encPhone)
+	env, headers, err := postSignedXHHForm(ctx, "/account/login_code/", extra, form)
+	if err != nil {
+		return accountLoginResult{}, err
+	}
+	switch stringValue(env, "status") {
+	case "ok":
+		return extractAccountLoginResult(env, headers)
+	case "show_captcha":
+		res := mapValue(env, "result")
+		return accountLoginResult{
+			CaptchaRequired: true,
+			AppID:           sanitizeCaptchaAppID(res["appid"]),
+		}, nil
+	default:
+		return accountLoginResult{}, errors.New(safeUpstreamLoginMsg(stringValue(env, "msg"), "验证码登录失败"))
+	}
+}
+
+func loginWithPassword(ctx context.Context, phoneCode, phoneNum, password, ticket, randstr string) (accountLoginResult, error) {
+	pcode, okCode := normalizePhoneCode(phoneCode)
+	num, okNum := normalizePhoneNum(phoneNum)
+	if !okCode || !okNum {
+		return accountLoginResult{}, errors.New("请填写正确的手机号")
+	}
+	if password == "" {
+		return accountLoginResult{}, errors.New("请输入小黑盒密码")
+	}
+	if len(password) > maxHeyboxRSABytes {
+		return accountLoginResult{}, errors.New("密码长度超出限制")
+	}
+	encPhone, err := encryptHeyboxField(pcode + num)
+	if err != nil {
+		return accountLoginResult{}, errors.New("加密登录参数失败")
+	}
+	encPwd, err := encryptHeyboxField(password)
+	if err != nil {
+		return accountLoginResult{}, errors.New("加密登录参数失败")
+	}
+	extra := map[string]string{}
+	if t, rs := strings.TrimSpace(ticket), strings.TrimSpace(randstr); t != "" && rs != "" {
+		extra["ticket"] = t
+		extra["randstr"] = rs
+		extra["captcha_type"] = "confirm"
+	}
+	form := url.Values{}
+	form.Set("phone_num", encPhone)
+	form.Set("pwd", encPwd)
+	env, headers, err := postSignedXHHForm(ctx, "/account/login/", extra, form)
+	if err != nil {
+		return accountLoginResult{}, err
+	}
+	switch stringValue(env, "status") {
+	case "ok":
+		return extractAccountLoginResult(env, headers)
+	case "show_captcha":
+		res := mapValue(env, "result")
+		return accountLoginResult{
+			CaptchaRequired: true,
+			AppID:           sanitizeCaptchaAppID(res["appid"]),
+		}, nil
+	default:
+		return accountLoginResult{}, errors.New(safeUpstreamLoginMsg(stringValue(env, "msg"), "密码登录失败"))
+	}
+}
+
+func fetchLoginQR(ctx context.Context) (loginQRResult, error) {
+	const path = "/account/heychat/get_qr/"
+	q := commonQuery("")
+	q.Set("app", "web")
+	signQuery(path, q)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, loginXHHBase+path+"?"+q.Encode(), nil)
+	if err != nil {
+		return loginQRResult{}, err
+	}
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Referer", baseHTTP+"/")
+	req.Header.Set("User-Agent", userAgent)
+	resp, err := accountHTTP.Do(req)
+	if err != nil {
+		return loginQRResult{}, errors.New("连接小黑盒登录服务失败")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return loginQRResult{}, fmt.Errorf("获取登录二维码失败（HTTP %d）", resp.StatusCode)
+	}
+	var env map[string]any
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 1<<20))
+	dec.UseNumber()
+	if err := dec.Decode(&env); err != nil {
+		return loginQRResult{}, errors.New("登录二维码响应格式无效")
+	}
+	if stringValue(env, "status") != "ok" {
+		return loginQRResult{}, errors.New(safeUpstreamLoginMsg(stringValue(env, "msg"), "获取登录二维码失败"))
+	}
+	res := mapValue(env, "result")
+	qr := strings.TrimSpace(stringValue(res, "qr"))
+	if !validQRToken(qr) {
+		return loginQRResult{}, errors.New("未返回有效的登录二维码标识")
+	}
+	expire := intValue(res, "expire")
+	if expire <= 0 {
+		expire = defaultQRExpire
+	}
+	return loginQRResult{
+		QR:     qr,
+		URL:    qrLoginBaseURL + qr,
+		Expire: expire,
+	}, nil
+}
+
+func pollLoginQR(ctx context.Context, qr string) (loginQRPollResult, error) {
+	qr = strings.TrimSpace(qr)
+	if !validQRToken(qr) {
+		return loginQRPollResult{}, errors.New("二维码标识无效")
+	}
+	const path = "/account/qr_state/"
+	q := commonQuery("")
+	q.Set("app", "web")
+	q.Set("qr", qr)
+	signQuery(path, q)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, loginXHHBase+path+"?"+q.Encode(), nil)
+	if err != nil {
+		return loginQRPollResult{}, err
+	}
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Referer", baseHTTP+"/")
+	req.Header.Set("User-Agent", userAgent)
+	resp, err := accountHTTP.Do(req)
+	if err != nil {
+		return loginQRPollResult{}, errors.New("查询扫码状态失败")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return loginQRPollResult{}, fmt.Errorf("查询扫码状态失败（HTTP %d）", resp.StatusCode)
+	}
+	var env map[string]any
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 1<<20))
+	dec.UseNumber()
+	if err := dec.Decode(&env); err != nil {
+		return loginQRPollResult{}, errors.New("扫码状态响应格式无效")
+	}
+	if stringValue(env, "status") != "ok" {
+		return loginQRPollResult{}, errors.New(safeUpstreamLoginMsg(stringValue(env, "msg"), "查询扫码状态失败"))
+	}
+	res := mapValue(env, "result")
+	state := safeUpstreamLoginMsg(stringValue(res, "error"), "error")
+	out := loginQRPollResult{
+		State:    state,
+		ErrorMsg: safeUpstreamLoginMsg(stringValue(res, "error_msg"), ""),
+	}
+	if state != "ok" {
+		return out, nil
+	}
+	detail := mapValue(res, "account_detail")
+	userID := idStringValue(detail, "userid")
+	pkey := strings.TrimSpace(stringValue(res, "pkey"))
+	out.Cookie = mergeLoginCookies(resp.Header.Values("Set-Cookie"), userID, pkey)
+	if userID == "" {
+		userID = cookieValue(out.Cookie, "user_heybox_id")
+	}
+	if !hasAuthCredential(out.Cookie) {
+		return loginQRPollResult{}, errors.New("登录结果缺少账号凭证")
+	}
+	out.UserID = userID
+	out.Nickname = strings.TrimSpace(stringValue(detail, "username"))
+	if out.Nickname == "" {
+		out.Nickname = strings.TrimSpace(stringValue(detail, "nickname"))
+	}
+	out.Avatar = avatarURL(detail, "avartar", "avatar", "avatar_url")
+	return out, nil
+}
+
+// fetchAccountProfile resolves the signed-in user's nickname & avatar for Cookie-only logins.
+func fetchAccountProfile(ctx context.Context, cookie, roomID string) (accountProfile, error) {
+	userID := cookieValue(cookie, "user_heybox_id")
+	if userID == "" {
+		return accountProfile{}, errors.New("Cookie 中缺少 user_heybox_id")
+	}
+	prof := accountProfile{UserID: userID}
+	if validRoomID(roomID) {
+		ws, _, snap, err := openRoomWithSnapshot(ctx, cookie, roomID)
+		if err == nil {
+			_ = ws.Close()
+			view := mapValue(snap, "view")
+			candidates := []map[string]any{mapValue(view, "my_room_info")}
+			for _, m := range parseMemberOptions(view["members"]) {
+				if m.UserID == userID {
+					if prof.Nickname == "" {
+						prof.Nickname = m.Nickname
+					}
+					if prof.Avatar == "" {
+						prof.Avatar = m.Avatar
+					}
+				}
+			}
+			for _, c := range candidates {
+				if c == nil {
+					continue
+				}
+				for _, src := range []map[string]any{c, mapValue(c, "user_info"), mapValue(c, "user")} {
+					if prof.Nickname == "" {
+						prof.Nickname = strings.TrimSpace(stringValue(src, "nickname"))
+					}
+					if prof.Nickname == "" {
+						prof.Nickname = strings.TrimSpace(stringValue(src, "username"))
+					}
+					if prof.Avatar == "" {
+						prof.Avatar = avatarURL(src, "avatar", "avartar", "avatar_url", "avatar_thumb")
+					}
+				}
+			}
+		}
+	}
+	return prof, nil
+}

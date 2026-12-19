@@ -55,6 +55,49 @@ struct Credentials: Decodable, Sendable {
     }
 }
 
+struct SMSSendResult: Decodable, Sendable {
+    let sent: Bool?
+    let remain_time: Int?
+    let msg: String?
+    let captcha_required: Bool?
+    let appid: String?
+}
+
+struct AccountLoginResult: Decodable, Sendable {
+    let logged_in: Bool?
+    let cookie: String?
+    let user_id: String?
+    let nickname: String?
+    let avatar: String?
+    let captcha_required: Bool?
+    let appid: String?
+}
+
+struct QRLoginInfo: Decodable, Sendable {
+    let qr: String
+    let url: String
+    let expire: Int
+}
+
+struct QRPollResult: Decodable, Sendable {
+    let state: String
+    let error_msg: String?
+    let cookie: String?
+    let user_id: String?
+    let nickname: String?
+    let avatar: String?
+}
+
+struct AccountProfile: Codable, Sendable, Equatable {
+    let user_id: String
+    let nickname: String
+    let avatar: String?
+
+    var displayName: String {
+        nickname.isEmpty ? "小黑盒用户" : nickname
+    }
+}
+
 enum Signal {
     private struct Request: Encodable, Sendable {
         let action: String
@@ -64,6 +107,13 @@ enum Signal {
         var session: String? = nil
         var rtc_only: Bool? = nil
         var require_empty: Bool? = nil
+        var phone_code: String? = nil
+        var phone_num: String? = nil
+        var code: String? = nil
+        var password: String? = nil
+        var ticket: String? = nil
+        var randstr: String? = nil
+        var qr: String? = nil
     }
 
     private struct Reply<T: Decodable>: Decodable {
@@ -92,6 +142,51 @@ enum Signal {
 
     static func channels(in room: String, cookie: String) async throws -> [VoiceChannel] {
         try await call(Request(action: "channels", cookie: cookie, room: room), as: [VoiceChannel].self) ?? []
+    }
+
+    static func profile(cookie: String, room: String) async throws -> AccountProfile? {
+        try await call(Request(action: "profile", cookie: cookie, room: room), as: AccountProfile.self)
+    }
+
+    static func sendSMS(phoneCode: String, phoneNum: String, ticket: String = "", randstr: String = "") async throws -> SMSSendResult {
+        guard let value = try await call(
+            Request(action: "login_sms_send", phone_code: phoneCode, phone_num: phoneNum,
+                    ticket: ticket.isEmpty ? nil : ticket, randstr: randstr.isEmpty ? nil : randstr),
+            as: SMSSendResult.self
+        ) else { throw VoiceError("发送验证码无响应") }
+        return value
+    }
+
+    static func loginSMS(phoneCode: String, phoneNum: String, code: String, ticket: String = "", randstr: String = "") async throws -> AccountLoginResult {
+        guard let value = try await call(
+            Request(action: "login_sms", phone_code: phoneCode, phone_num: phoneNum, code: code,
+                    ticket: ticket.isEmpty ? nil : ticket, randstr: randstr.isEmpty ? nil : randstr),
+            as: AccountLoginResult.self
+        ) else { throw VoiceError("短信登录无响应") }
+        return value
+    }
+
+    static func loginPassword(phoneCode: String, phoneNum: String, password: String, ticket: String = "", randstr: String = "") async throws -> AccountLoginResult {
+        guard let value = try await call(
+            Request(action: "login_password", phone_code: phoneCode, phone_num: phoneNum, password: password,
+                    ticket: ticket.isEmpty ? nil : ticket, randstr: randstr.isEmpty ? nil : randstr),
+            as: AccountLoginResult.self
+        ) else { throw VoiceError("密码登录无响应") }
+        return value
+    }
+
+    static func fetchLoginQR() async throws -> QRLoginInfo {
+        guard let value = try await call(Request(action: "login_qr"), as: QRLoginInfo.self) else {
+            throw VoiceError("未获取到登录二维码")
+        }
+        return value
+    }
+
+    static func pollLoginQR(_ qr: String) async throws -> QRPollResult {
+        guard let value = try await call(Request(action: "login_qr_poll", qr: qr), as: QRPollResult.self) else {
+            throw VoiceError("查询扫码状态无响应")
+        }
+        return value
     }
 
     static func join(room: String, channel: String, cookie: String, rtcOnly: Bool = false) async throws -> Credentials {

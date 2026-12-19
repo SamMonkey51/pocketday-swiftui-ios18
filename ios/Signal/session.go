@@ -229,37 +229,43 @@ func (s *voiceSession) close() {
 }
 
 func openRoom(ctx context.Context, cookie, roomID string) (*channelSocket, []channelOption, error) {
+	ws, channels, _, err := openRoomWithSnapshot(ctx, cookie, roomID)
+	return ws, channels, err
+}
+
+func openRoomWithSnapshot(ctx context.Context, cookie, roomID string) (*channelSocket, []channelOption, map[string]any, error) {
 	if !validRoomID(roomID) {
-		return nil, nil, errors.New("invalid room ID")
+		return nil, nil, nil, errors.New("invalid room ID")
 	}
 	userID := cookieValue(cookie, "user_heybox_id")
 	if userID == "" {
-		return nil, nil, errors.New("Cookie 中缺少 user_heybox_id")
+		return nil, nil, nil, errors.New("Cookie 中缺少 user_heybox_id")
 	}
 	wsID, err := fetchWSID(ctx, cookie, userID, roomID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("获取 ws_id 失败: %w", err)
+		return nil, nil, nil, fmt.Errorf("获取 ws_id 失败: %w", err)
 	}
 	ws, err := dialWebSocket(ctx, signedWebSocketURL(wsID), cookie)
 	if err != nil {
-		return nil, nil, fmt.Errorf("连接信令失败: %w", err)
+		return nil, nil, nil, fmt.Errorf("连接信令失败: %w", err)
 	}
 	stopOnCancel := context.AfterFunc(ctx, func() { _ = ws.Close() })
 	defer stopOnCancel()
 	if err := ws.WriteJSON(map[string]any{"id": 0, "method": "chatroom/channel/enter_channel", "params": map[string]any{"room_id": roomID, "ws_id": wsID}}); err != nil {
 		_ = ws.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	rpc, err := waitRPC(ws, 0, 15*time.Second)
 	if err != nil {
 		_ = ws.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if stringValue(rpc, "status") != "ok" {
 		_ = ws.Close()
-		return nil, nil, errors.New("检测房间失败: " + stringValue(rpc, "msg"))
+		return nil, nil, nil, errors.New("检测房间失败: " + stringValue(rpc, "msg"))
 	}
-	return &channelSocket{webSocket: ws, roomID: roomID, wsID: wsID}, audioChannelOptions(mapValue(rpc, "result")), nil
+	result := mapValue(rpc, "result")
+	return &channelSocket{webSocket: ws, roomID: roomID, wsID: wsID}, audioChannelOptions(result), result, nil
 }
 
 func validRoomID(roomID string) bool {

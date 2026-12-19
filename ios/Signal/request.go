@@ -17,6 +17,13 @@ type mobileRequest struct {
 	Session      string `json:"session"`
 	RTCOnly      bool   `json:"rtc_only"`
 	RequireEmpty bool   `json:"require_empty"`
+	PhoneCode    string `json:"phone_code"`
+	PhoneNum     string `json:"phone_num"`
+	Code         string `json:"code"`
+	Password     string `json:"password"`
+	Ticket       string `json:"ticket"`
+	Randstr      string `json:"randstr"`
+	QR           string `json:"qr"`
 }
 
 func mobileCall(req mobileRequest) (any, error) {
@@ -27,6 +34,18 @@ func mobileCall(req mobileRequest) (any, error) {
 		return fetchAccountRooms(ctx, req.Cookie)
 	case "channels":
 		return discoverRoom(ctx, req.Cookie, req.Room)
+	case "profile":
+		return fetchAccountProfile(ctx, req.Cookie, req.Room)
+	case "login_sms_send":
+		return sendLoginSMS(ctx, req.PhoneCode, req.PhoneNum, req.Ticket, req.Randstr)
+	case "login_sms":
+		return loginWithSMS(ctx, req.PhoneCode, req.PhoneNum, req.Code, req.Ticket, req.Randstr)
+	case "login_password":
+		return loginWithPassword(ctx, req.PhoneCode, req.PhoneNum, req.Password, req.Ticket, req.Randstr)
+	case "login_qr":
+		return fetchLoginQR(ctx)
+	case "login_qr_poll":
+		return pollLoginQR(ctx, req.QR)
 	case "acquire":
 		if req.Cookie == "" || req.Room == "" || req.Channel == "" {
 			return nil, errors.New("账号或频道信息缺失")

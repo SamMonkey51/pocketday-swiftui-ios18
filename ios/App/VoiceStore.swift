@@ -41,9 +41,13 @@ final class VoiceStore: ObservableObject {
             room = nil
             favorites = []
             didLoadRooms = false
+            loadSavedProfile()
             refreshLocalTickets()
         }
     }
+    @Published private(set) var accountProfile: AccountProfile?
+    @Published var activeCaptcha: CaptchaChallenge?
+    @Published var showLoginSheet = false
     @Published private(set) var didLoadRooms = false
     @Published private(set) var rooms = [VoiceRoom]()
     @Published private(set) var channels = [VoiceChannel]()
@@ -145,6 +149,104 @@ final class VoiceStore: ObservableObject {
     private var favoritesKey: String? {
         let uid = currentUserID
         return uid.isEmpty ? nil : "favorites.user_heybox_id=" + uid
+    }
+
+    private func profileKey(for uid: String) -> String {
+        "profile.user_heybox_id=" + uid
+    }
+
+    func loadSavedProfile() {
+        let uid = currentUserID
+        guard !uid.isEmpty else {
+            accountProfile = nil
+            return
+        }
+        if let data = UserDefaults.standard.data(forKey: profileKey(for: uid)),
+           let saved = try? JSONDecoder().decode(AccountProfile.self, from: data),
+           saved.user_id == uid {
+            accountProfile = saved
+        } else {
+            accountProfile = AccountProfile(user_id: uid, nickname: "", avatar: nil)
+        }
+    }
+
+    func saveProfile(_ profile: AccountProfile) {
+        guard !profile.user_id.isEmpty else { return }
+        if let data = try? JSONEncoder().encode(profile) {
+            UserDefaults.standard.set(data, forKey: profileKey(for: profile.user_id))
+        }
+        if currentUserID == profile.user_id {
+            accountProfile = profile
+        }
+    }
+
+    func requestCaptcha(appID: String) async -> CaptchaTicket? {
+        if let existing = activeCaptcha {
+            activeCaptcha = nil
+            existing.finish(nil)
+        }
+        return await withCheckedContinuation { continuation in
+            activeCaptcha = CaptchaChallenge(appID: appID) { [weak self] ticket in
+                self?.activeCaptcha = nil
+                continuation.resume(returning: ticket)
+            }
+        }
+    }
+
+    func applyNativeLogin(cookie newCookie: String, userID: String, nickname: String, avatar: String?, rememberLogin: Bool = true) async {
+        let uid = userID.isEmpty ? (newCookie.components(separatedBy: ";")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { $0.hasPrefix("user_heybox_id=") }
+            .map { String($0.dropFirst("user_heybox_id=".count)).trimmingCharacters(in: .whitespacesAndNewlines) } ?? "") : userID
+        if !uid.isEmpty {
+            saveProfile(AccountProfile(user_id: uid, nickname: nickname, avatar: avatar))
+        }
+        cookie = newCookie
+        remember = rememberLogin
+        if rememberLogin {
+            _ = TicketStore.save(Data(newCookie.utf8), id: "cookie")
+        }
+        await discover()
+        if didLoadRooms {
+            notice = nickname.isEmpty ? "登录成功" : "登录成功：\(nickname)"
+        }
+    }
+
+    func logoutAccount() {
+        guard phase == .idle, !loading else { return }
+        if let existing = activeCaptcha {
+            activeCaptcha = nil
+            existing.finish(nil)
+        }
+        showLoginSheet = false
+        _ = TicketStore.remove("cookie")
+        remember = false
+        cookie = ""
+        accountProfile = nil
+        rooms = []
+        channels = []
+        room = nil
+        favorites = []
+        didLoadRooms = false
+        notice = "已退出当前账号"
+    }
+
+    private func backfillProfileIfNeeded(firstRoomID: String?) {
+        let uid = currentUserID
+        let acc = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !uid.isEmpty, !acc.isEmpty, let roomID = firstRoomID else { return }
+        let needsName = (accountProfile?.nickname ?? "").isEmpty
+        let needsAvatar = (accountProfile?.avatar ?? "").isEmpty
+        guard needsName || needsAvatar else { return }
+        Task {
+            guard let prof = try? await Signal.profile(cookie: acc, room: roomID),
+                  self.currentUserID == uid else { return }
+            let mergedName = prof.nickname.isEmpty ? (self.accountProfile?.nickname ?? "") : prof.nickname
+            let mergedAvatar = (prof.avatar ?? "").isEmpty ? self.accountProfile?.avatar : prof.avatar
+            if !mergedName.isEmpty || !(mergedAvatar ?? "").isEmpty {
+                self.saveProfile(AccountProfile(user_id: uid, nickname: mergedName, avatar: mergedAvatar))
+            }
+        }
     }
 
     func cacheBadge(roomID: String, channelID: String) -> CacheBadgeInfo? {
@@ -432,6 +534,8 @@ final class VoiceStore: ObservableObject {
                 favorites = (try? JSONDecoder().decode([Favorite].self, from: data)) ?? []
             }
             refreshLocalTickets()
+            loadSavedProfile()
+            backfillProfileIfNeeded(firstRoomID: rooms.first?.id)
             if hasRemoteConfigured {
                 Task { await self.refreshRemoteStatus() }
             }

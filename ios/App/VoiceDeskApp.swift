@@ -60,7 +60,7 @@ struct VoiceDeskApp: App {
                     UIApplication.shared.isIdleTimerDisabled = watching
                 }
                 .alert("VoiceDesk", isPresented: Binding(
-                    get: { store.error != nil && !store.showVoiceStage },
+                    get: { store.error != nil && !store.showVoiceStage && !store.showLoginSheet },
                     set: { if !$0 { store.error = nil } }
                 ), actions: { Button("好") { store.error = nil } },
                    message: { Text(store.error ?? "") })
@@ -142,6 +142,13 @@ private struct MainTabShell: View {
         }
         .fullScreenCover(isPresented: $store.showVoiceStage) {
             VoiceStageView(store: store)
+                .preferredColorScheme(.dark)
+        }
+        .sheet(item: Binding(
+            get: { store.showLoginSheet ? nil : store.activeCaptcha },
+            set: { if $0 == nil { store.activeCaptcha = nil } }
+        )) { challenge in
+            TencentCaptchaSheet(challenge: challenge)
                 .preferredColorScheme(.dark)
         }
     }
@@ -320,6 +327,575 @@ private struct RoomsTab: View {
     }
 }
 
+private enum LoginMethod: String, CaseIterable, Identifiable {
+    case sms = "短信"
+    case password = "密码"
+    case qr = "扫码"
+    case cookie = "Cookie"
+    var id: String { rawValue }
+}
+
+private struct LoginPanelView: View {
+    @ObservedObject var store: VoiceStore
+    var onLoggedIn: (() -> Void)? = nil
+
+    private static let areaCodes: [(code: String, label: String)] = [
+        ("+86", "+86 中国大陆"),
+        ("+852", "+852 中国香港"),
+        ("+853", "+853 中国澳门"),
+        ("+886", "+886 中国台湾"),
+        ("+1", "+1 美国/加拿大"),
+        ("+81", "+81 日本"),
+        ("+82", "+82 韩国")
+    ]
+
+    @State private var method: LoginMethod = .sms
+    @State private var phoneCode = "+86"
+    @State private var phoneNum = ""
+    @State private var smsCode = ""
+    @State private var password = ""
+    @State private var cookieInput = ""
+    @State private var rememberLogin = true
+
+    @State private var sendingSMS = false
+    @State private var submitting = false
+    @State private var smsCooldown = 0
+    @State private var cooldownTask: Task<Void, Never>?
+
+    @State private var qrInfo: QRLoginInfo?
+    @State private var qrLoading = false
+    @State private var qrStatusText = "正在获取登录二维码..."
+    @State private var qrScanned = false
+    @State private var qrExpired = false
+    @State private var qrTask: Task<Void, Never>?
+
+    @State private var localError: String?
+    @State private var infoMessage: String?
+
+    private var busy: Bool {
+        submitting || store.loading || store.phase != .idle
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 4) {
+                ForEach(LoginMethod.allCases) { item in
+                    let active = method == item
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            method = item
+                        }
+                    } label: {
+                        Text(item.rawValue)
+                            .font(.subheadline.weight(active ? .semibold : .medium))
+                            .foregroundStyle(active ? .black : VDTheme.textSecondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                active ? VDTheme.mint : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(submitting || store.loading)
+                }
+            }
+            .padding(4)
+            .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+
+            switch method {
+            case .sms:
+                smsForm
+            case .password:
+                passwordForm
+            case .qr:
+                qrForm
+            case .cookie:
+                cookieForm
+            }
+
+            if method != .qr {
+                Toggle("用本机钥匙串记住登录", isOn: $rememberLogin)
+                    .font(.subheadline)
+                    .disabled(busy)
+            }
+
+            if let info = infoMessage, !info.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(VDTheme.mint)
+                    Text(info)
+                        .font(.caption)
+                        .foregroundStyle(VDTheme.mint)
+                }
+            }
+
+            if let err = localError, !err.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(VDTheme.danger)
+                        .padding(.top, 1)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(VDTheme.danger)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(VDTheme.dangerSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VDTheme.danger.opacity(0.35)))
+            }
+        }
+        .onChange(of: method) { _, newValue in
+            localError = nil
+            infoMessage = nil
+            if newValue == .qr {
+                startQRLogin()
+            } else {
+                stopQRPolling()
+            }
+        }
+        .onDisappear {
+            stopQRPolling()
+            cooldownTask?.cancel()
+            cooldownTask = nil
+        }
+    }
+
+    private var phoneInputRow: some View {
+        HStack(spacing: 8) {
+            Menu {
+                ForEach(Self.areaCodes, id: \.code) { item in
+                    Button(item.label) { phoneCode = item.code }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(phoneCode)
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(VDTheme.textPrimary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+                .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+            }
+            .disabled(busy)
+
+            TextField("请输入手机号", text: $phoneNum)
+                .keyboardType(.numberPad)
+                .textContentType(.telephoneNumber)
+                .autocorrectionDisabled()
+                .padding(12)
+                .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+                .disabled(busy)
+        }
+    }
+
+    private var smsForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            phoneInputRow
+
+            HStack(spacing: 8) {
+                TextField("短信验证码", text: $smsCode)
+                    .keyboardType(.numberPad)
+                    .textContentType(.oneTimeCode)
+                    .autocorrectionDisabled()
+                    .padding(12)
+                    .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+                    .disabled(busy)
+
+                Button {
+                    Task { await sendSMSCode() }
+                } label: {
+                    Group {
+                        if sendingSMS {
+                            ProgressView().controlSize(.small).tint(VDTheme.mint)
+                        } else if smsCooldown > 0 {
+                            Text("\(smsCooldown)s 后重发")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(VDTheme.textSecondary)
+                        } else {
+                            Text("获取验证码")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VDTheme.mint)
+                        }
+                    }
+                    .frame(minWidth: 92)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 12)
+                    .background(VDTheme.mintSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.mintBorder))
+                }
+                .buttonStyle(.plain)
+                .disabled(sendingSMS || smsCooldown > 0 || phoneNum.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+                .opacity((smsCooldown > 0 || phoneNum.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? 0.55 : 1)
+            }
+
+            primarySubmitButton(
+                title: submitting || store.loading ? "正在登录..." : "手机号登录",
+                icon: "arrow.right.circle.fill",
+                disabled: phoneNum.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                    smsCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy
+            ) {
+                Task { await submitSMSLogin() }
+            }
+        }
+    }
+
+    private var passwordForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            phoneInputRow
+
+            SecureField("请输入账号密码", text: $password)
+                .textContentType(.password)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(12)
+                .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+                .disabled(busy)
+
+            primarySubmitButton(
+                title: submitting || store.loading ? "正在登录..." : "密码登录",
+                icon: "lock.open.fill",
+                disabled: phoneNum.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                    password.isEmpty || busy
+            ) {
+                Task { await submitPasswordLogin() }
+            }
+        }
+    }
+
+    private var qrForm: some View {
+        VStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(.white)
+                    .frame(width: 196, height: 196)
+                if let qrInfo, !qrLoading {
+                    QRCodeView(content: qrInfo.url)
+                        .padding(12)
+                        .frame(width: 196, height: 196)
+                        .opacity(qrExpired ? 0.25 : 1)
+                } else {
+                    ProgressView().tint(.black)
+                }
+
+                if qrExpired {
+                    Button {
+                        startQRLogin()
+                    } label: {
+                        VStack(spacing: 6) {
+                            Image(systemName: "arrow.clockwise.circle.fill")
+                                .font(.title2)
+                            Text("点击刷新")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.black)
+                        .padding(14)
+                        .background(.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(maxWidth: .infinity)
+
+            HStack(spacing: 6) {
+                Image(systemName: qrScanned ? "checkmark.circle.fill" : (qrExpired ? "clock.badge.exclamationmark" : "qrcode.viewfinder"))
+                    .font(.caption)
+                    .foregroundStyle(qrScanned ? VDTheme.mint : (qrExpired ? VDTheme.amber : VDTheme.accent))
+                Text(qrStatusText)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(qrScanned ? VDTheme.mint : VDTheme.textSecondary)
+            }
+
+            Toggle("用本机钥匙串记住登录", isOn: $rememberLogin)
+                .font(.subheadline)
+                .disabled(busy)
+
+            ActionChip(title: qrLoading ? "获取中..." : "刷新二维码", icon: "arrow.clockwise", tint: VDTheme.accent) {
+                startQRLogin()
+            }
+            .disabled(qrLoading || busy)
+        }
+    }
+
+    private var cookieForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SecureField("粘贴包含 user_heybox_id 的 Cookie", text: $cookieInput)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .padding(12)
+                .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+                .disabled(busy)
+
+            primarySubmitButton(
+                title: submitting || store.loading ? "正在加载房间..." : "使用 Cookie 登录",
+                icon: "key.fill",
+                disabled: cookieInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy
+            ) {
+                Task { await submitCookieLogin() }
+            }
+        }
+    }
+
+    private func primarySubmitButton(title: String, icon: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if submitting || store.loading {
+                    ProgressView().tint(.black)
+                } else {
+                    Image(systemName: icon)
+                }
+                Text(title).fontWeight(.semibold)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .foregroundStyle(.black)
+            .background(VDTheme.mint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.45 : 1)
+    }
+
+    private func startCooldown(_ seconds: Int) {
+        cooldownTask?.cancel()
+        smsCooldown = max(seconds, 15)
+        cooldownTask = Task {
+            while !Task.isCancelled && smsCooldown > 0 {
+                try? await Task.sleep(for: .seconds(1))
+                if Task.isCancelled { return }
+                if smsCooldown > 0 { smsCooldown -= 1 }
+            }
+        }
+    }
+
+    private func sendSMSCode() async {
+        let trimmedPhone = phoneNum.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPhone.isEmpty, !sendingSMS else { return }
+        localError = nil
+        infoMessage = nil
+        sendingSMS = true
+        defer { sendingSMS = false }
+        do {
+            var res = try await Signal.sendSMS(phoneCode: phoneCode, phoneNum: trimmedPhone)
+            if res.captcha_required == true {
+                guard let ticket = await store.requestCaptcha(appID: res.appid ?? "") else {
+                    localError = "已取消安全验证"
+                    return
+                }
+                res = try await Signal.sendSMS(phoneCode: phoneCode, phoneNum: trimmedPhone,
+                                               ticket: ticket.ticket, randstr: ticket.randstr)
+            }
+            if res.sent == true {
+                startCooldown(res.remain_time ?? 60)
+                infoMessage = (res.msg?.isEmpty == false ? res.msg : nil) ?? "验证码已发送，请查收短信"
+            } else {
+                localError = (res.msg?.isEmpty == false ? res.msg : nil) ?? "发送验证码失败"
+            }
+        } catch {
+            localError = error.localizedDescription
+        }
+    }
+
+    private func submitSMSLogin() async {
+        let trimmedPhone = phoneNum.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCode = smsCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPhone.isEmpty, !trimmedCode.isEmpty, !busy else { return }
+        localError = nil
+        infoMessage = nil
+        submitting = true
+        defer { submitting = false }
+        do {
+            var res = try await Signal.loginSMS(phoneCode: phoneCode, phoneNum: trimmedPhone, code: trimmedCode)
+            if res.captcha_required == true {
+                guard let ticket = await store.requestCaptcha(appID: res.appid ?? "") else {
+                    localError = "已取消安全验证"
+                    return
+                }
+                res = try await Signal.loginSMS(phoneCode: phoneCode, phoneNum: trimmedPhone, code: trimmedCode,
+                                                ticket: ticket.ticket, randstr: ticket.randstr)
+            }
+            guard res.logged_in == true, let cookie = res.cookie, !cookie.isEmpty else {
+                localError = "登录失败，请检查验证码后重试"
+                return
+            }
+            await store.applyNativeLogin(cookie: cookie, userID: res.user_id ?? "",
+                                         nickname: res.nickname ?? "", avatar: res.avatar,
+                                         rememberLogin: rememberLogin)
+            onLoggedIn?()
+        } catch {
+            localError = error.localizedDescription
+        }
+    }
+
+    private func submitPasswordLogin() async {
+        let trimmedPhone = phoneNum.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPhone.isEmpty, !password.isEmpty, !busy else { return }
+        localError = nil
+        infoMessage = nil
+        submitting = true
+        defer { submitting = false }
+        do {
+            var res = try await Signal.loginPassword(phoneCode: phoneCode, phoneNum: trimmedPhone, password: password)
+            if res.captcha_required == true {
+                guard let ticket = await store.requestCaptcha(appID: res.appid ?? "") else {
+                    localError = "已取消安全验证"
+                    return
+                }
+                res = try await Signal.loginPassword(phoneCode: phoneCode, phoneNum: trimmedPhone, password: password,
+                                                     ticket: ticket.ticket, randstr: ticket.randstr)
+            }
+            guard res.logged_in == true, let cookie = res.cookie, !cookie.isEmpty else {
+                localError = "登录失败，请检查账号和密码"
+                return
+            }
+            await store.applyNativeLogin(cookie: cookie, userID: res.user_id ?? "",
+                                         nickname: res.nickname ?? "", avatar: res.avatar,
+                                         rememberLogin: rememberLogin)
+            onLoggedIn?()
+        } catch {
+            localError = error.localizedDescription
+        }
+    }
+
+    private func submitCookieLogin() async {
+        let trimmed = cookieInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !busy else { return }
+        localError = nil
+        infoMessage = nil
+        submitting = true
+        defer { submitting = false }
+        store.cookie = trimmed
+        store.remember = rememberLogin
+        if rememberLogin {
+            _ = TicketStore.save(Data(trimmed.utf8), id: "cookie")
+        }
+        await store.discover()
+        if store.didLoadRooms {
+            store.notice = "Cookie 登录成功"
+            onLoggedIn?()
+        } else if let err = store.error {
+            localError = err
+            if store.showLoginSheet { store.error = nil }
+        }
+    }
+
+    private func stopQRPolling() {
+        qrTask?.cancel()
+        qrTask = nil
+    }
+
+    private func startQRLogin() {
+        stopQRPolling()
+        localError = nil
+        infoMessage = nil
+        qrLoading = true
+        qrScanned = false
+        qrExpired = false
+        qrStatusText = "正在获取登录二维码..."
+        qrTask = Task {
+            do {
+                let info = try await Signal.fetchLoginQR()
+                if Task.isCancelled { return }
+                qrInfo = info
+                qrLoading = false
+                qrStatusText = "请使用小黑盒或微信扫一扫登录"
+                while !Task.isCancelled {
+                    try await Task.sleep(for: .seconds(1.5))
+                    if Task.isCancelled { return }
+                    let poll = try await Signal.pollLoginQR(info.qr)
+                    if Task.isCancelled { return }
+                    switch poll.state {
+                    case "ok":
+                        guard let cookie = poll.cookie, !cookie.isEmpty else {
+                            qrExpired = true
+                            localError = "登录结果缺少账号凭证"
+                            return
+                        }
+                        submitting = true
+                        await store.applyNativeLogin(cookie: cookie, userID: poll.user_id ?? "",
+                                                     nickname: poll.nickname ?? "", avatar: poll.avatar,
+                                                     rememberLogin: rememberLogin)
+                        submitting = false
+                        onLoggedIn?()
+                        return
+                    case "scan":
+                        qrScanned = true
+                        qrStatusText = "已扫码，请在小黑盒中确认登录"
+                    case "wait":
+                        qrScanned = false
+                        qrStatusText = "请使用小黑盒或微信扫一扫登录"
+                    case "expire":
+                        qrExpired = true
+                        qrStatusText = "二维码已过期，请点击刷新"
+                        return
+                    default:
+                        qrExpired = true
+                        qrStatusText = "扫码未完成，请刷新重试"
+                        if let msg = poll.error_msg, !msg.isEmpty {
+                            localError = msg
+                        }
+                        return
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                qrLoading = false
+                qrExpired = true
+                qrStatusText = "获取二维码失败，请重试"
+                localError = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct LoginSheet: View {
+    @ObservedObject var store: VoiceStore
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    VDCard(padding: 16) {
+                        LoginPanelView(store: store) {
+                            store.showLoginSheet = false
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .background(VDTheme.bg.ignoresSafeArea())
+            .navigationTitle("登录 / 切换账号")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { store.showLoginSheet = false }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .tint(VDTheme.mint)
+        .sheet(item: $store.activeCaptcha) { challenge in
+            TencentCaptchaSheet(challenge: challenge)
+                .preferredColorScheme(.dark)
+        }
+        .alert("VoiceDesk", isPresented: Binding(
+            get: { store.error != nil },
+            set: { if !$0 { store.error = nil } }
+        ), actions: { Button("好") { store.error = nil } },
+           message: { Text(store.error ?? "") })
+    }
+}
+
 private struct WelcomeSignInView: View {
     @ObservedObject var store: VoiceStore
     let openSettings: () -> Void
@@ -343,44 +919,10 @@ private struct WelcomeSignInView: View {
                         .font(.subheadline)
                         .foregroundStyle(VDTheme.textSecondary)
                 }
-                .padding(.top, 28)
+                .padding(.top, 20)
 
                 VDCard(padding: 16) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text("黑盒账号 Cookie")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(VDTheme.textPrimary)
-
-                        SecureField("粘贴包含 user_heybox_id 的 Cookie", text: $store.cookie)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .padding(12)
-                            .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
-
-                        Toggle("用本机钥匙串记住登录", isOn: $store.remember)
-                            .font(.subheadline)
-
-                        Button {
-                            Task { await store.discover() }
-                        } label: {
-                            HStack {
-                                if store.loading {
-                                    ProgressView().tint(.black)
-                                } else {
-                                    Image(systemName: "arrow.right.circle.fill")
-                                }
-                                Text(store.loading ? "正在加载房间..." : "加载我的房间")
-                                    .fontWeight(.semibold)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .foregroundStyle(.black)
-                            .background(VDTheme.mint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-                        .disabled(store.cookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.loading)
-                        .opacity(store.cookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1)
-                    }
+                    LoginPanelView(store: store)
                 }
 
                 Button(action: openSettings) {
@@ -1062,46 +1604,116 @@ private struct ScheduleStatusPill: View {
 
 private struct SettingsTab: View {
     @ObservedObject var store: VoiceStore
+    @State private var showAdvancedCookie = false
+
+    private var accountLocked: Bool {
+        store.phase != .idle || store.loading || store.resolvingChannelID != nil || store.prefetchingChannelID != nil
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
                     VDCard(padding: 16) {
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 14) {
                             HStack {
                                 Label("账号与登录", systemImage: "person.crop.circle.fill")
                                     .font(.headline)
                                     .foregroundStyle(VDTheme.textPrimary)
                                 Spacer()
                                 if !store.currentUserID.isEmpty {
-                                    VDPill(text: "ID \(store.currentUserID)", fg: VDTheme.accent, bg: VDTheme.accentSoft, border: VDTheme.accent.opacity(0.35))
+                                    VDPill(
+                                        text: store.didLoadRooms ? "已登录" : (store.loading ? "加载中" : "未加载"),
+                                        icon: store.didLoadRooms ? "checkmark.circle.fill" : nil,
+                                        fg: store.didLoadRooms ? VDTheme.mint : VDTheme.amber,
+                                        bg: store.didLoadRooms ? VDTheme.mintSoft : VDTheme.amberSoft,
+                                        border: store.didLoadRooms ? VDTheme.mintBorder : VDTheme.amber.opacity(0.35)
+                                    )
                                 }
                             }
-                            SecureField("黑盒账号 Cookie", text: $store.cookie)
-                                .autocorrectionDisabled()
-                                .textInputAutocapitalization(.never)
+
+                            if !store.currentUserID.isEmpty {
+                                let displayName = store.accountProfile?.displayName ?? "小黑盒用户"
+                                HStack(spacing: 12) {
+                                    VDAvatar(
+                                        address: store.accountProfile?.avatar,
+                                        name: displayName,
+                                        size: 54
+                                    )
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(displayName)
+                                            .font(.headline)
+                                            .foregroundStyle(VDTheme.textPrimary)
+                                            .lineLimit(1)
+                                        HStack(spacing: 6) {
+                                            Text("UID \(store.currentUserID)")
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(VDTheme.textSecondary)
+                                                .lineLimit(1)
+                                            Button {
+                                                UIPasteboard.general.string = store.currentUserID
+                                                store.notice = "已复制 UID"
+                                            } label: {
+                                                Image(systemName: "doc.on.doc")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(VDTheme.accent)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    Spacer(minLength: 0)
+                                }
                                 .padding(12)
-                                .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
-                                .disabled(store.phase != .idle || store.loading || store.resolvingChannelID != nil || store.prefetchingChannelID != nil)
+                                .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VDTheme.border))
 
-                            Toggle("用本机钥匙串记住登录", isOn: $store.remember)
-                                .font(.subheadline)
-                                .disabled(store.loading || store.phase != .idle)
+                                Toggle("用本机钥匙串记住登录", isOn: $store.remember)
+                                    .font(.subheadline)
+                                    .disabled(store.loading || store.phase != .idle)
 
-                            Button {
-                                Task { await store.discover() }
-                            } label: {
-                                Label(store.loading ? "加载中..." : "重新加载房间列表", systemImage: "arrow.clockwise")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 10)
-                                    .foregroundStyle(.black)
-                                    .background(VDTheme.mint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                HStack(spacing: 8) {
+                                    ActionChip(
+                                        title: store.loading ? "加载中" : "刷新房间",
+                                        icon: "arrow.clockwise",
+                                        tint: VDTheme.mint
+                                    ) {
+                                        Task { await store.discover() }
+                                    }
+                                    ActionChip(
+                                        title: "切换账号",
+                                        icon: "person.2.fill",
+                                        tint: VDTheme.accent
+                                    ) {
+                                        store.showLoginSheet = true
+                                    }
+                                    ActionChip(
+                                        title: "退出登录",
+                                        icon: "rectangle.portrait.and.arrow.right",
+                                        tint: VDTheme.danger
+                                    ) {
+                                        store.logoutAccount()
+                                    }
+                                }
+                                .disabled(accountLocked)
+                                .opacity(accountLocked ? 0.5 : 1)
+
+                                DisclosureGroup("手动 Cookie（高级）", isExpanded: $showAdvancedCookie) {
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        SecureField("黑盒账号 Cookie", text: $store.cookie)
+                                            .autocorrectionDisabled()
+                                            .textInputAutocapitalization(.never)
+                                            .padding(12)
+                                            .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+                                            .disabled(accountLocked)
+                                    }
+                                    .padding(.top, 8)
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(VDTheme.textSecondary)
+                            } else {
+                                LoginPanelView(store: store)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(store.cookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.loading || store.phase != .idle)
                         }
                     }
 
@@ -1176,7 +1788,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.4.0")
+                            Text("v0.5.0")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
@@ -1188,6 +1800,9 @@ private struct SettingsTab: View {
             }
             .background(VDTheme.bg.ignoresSafeArea())
             .navigationTitle("设置")
+            .sheet(isPresented: $store.showLoginSheet) {
+                LoginSheet(store: store)
+            }
         }
     }
 }
