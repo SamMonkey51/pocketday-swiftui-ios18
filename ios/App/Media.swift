@@ -67,7 +67,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
     var changed: () -> Void = {}
     var joined: () -> Void = {}
     var micStopped: () -> Void = {}
-    var failed: (String) -> Void = { _ in }
+    var failed: (Int, String) -> Void = { _, _ in }
     var warning: (String) -> Void = { _ in }
 
     func connect(_ c: Credentials, invisible: Bool) throws {
@@ -195,7 +195,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
                  state: Int, extraInfo: String) {
         receive(rtcRoom) { media in
             if state == 0 { media.joined() }
-            else if state < 0 { media.failed("RTC 连接已结束（\(state)）") }
+            else if state < 0 { media.failed(state, "RTC 连接已结束（\(state)）") }
             else { media.warning("RTC 状态 \(state)") }
         }
     }

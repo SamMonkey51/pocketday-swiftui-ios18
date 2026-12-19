@@ -10,11 +10,13 @@ import (
 var mobileSessions sync.Map
 
 type mobileRequest struct {
-	Action  string
-	Cookie  string
-	Room    string
-	Channel string
-	Session string
+	Action       string `json:"action"`
+	Cookie       string `json:"cookie"`
+	Room         string `json:"room"`
+	Channel      string `json:"channel"`
+	Session      string `json:"session"`
+	RTCOnly      bool   `json:"rtc_only"`
+	RequireEmpty bool   `json:"require_empty"`
 }
 
 func mobileCall(req mobileRequest) (any, error) {
@@ -25,11 +27,16 @@ func mobileCall(req mobileRequest) (any, error) {
 		return fetchAccountRooms(ctx, req.Cookie)
 	case "channels":
 		return discoverRoom(ctx, req.Cookie, req.Room)
+	case "acquire":
+		if req.Cookie == "" || req.Room == "" || req.Channel == "" {
+			return nil, errors.New("账号或频道信息缺失")
+		}
+		return acquireCredential(ctx, req.Cookie, req.Room, req.Channel, req.RequireEmpty)
 	case "join":
 		if req.Cookie == "" || req.Room == "" || req.Channel == "" {
 			return nil, errors.New("账号或频道信息缺失")
 		}
-		session, credentials, err := joinVoice(ctx, req.Cookie, req.Room, req.Channel)
+		session, credentials, err := joinVoice(ctx, req.Cookie, req.Room, req.Channel, req.RTCOnly)
 		if err != nil {
 			return nil, err
 		}

@@ -27,6 +27,15 @@ struct VoiceDeskApp: App {
                     set: { if !$0 { store.error = nil } }
                 ), actions: { Button("好") { store.error = nil } },
                    message: { Text(store.error ?? "") })
+                .alert("当前频道暂无缓存凭据", isPresented: Binding(
+                    get: { store.pendingStealthJoin != nil },
+                    set: { if !$0 { store.pendingStealthJoin = nil } }
+                ), presenting: store.pendingStealthJoin, actions: { _ in
+                    Button("短暂获取并隐身进入") { Task { await store.confirmPendingStealthJoin() } }
+                    Button("取消", role: .cancel) { store.pendingStealthJoin = nil }
+                }, message: { pending in
+                    Text("「\(pending.channel.name)」当前有 \(pending.channel.count) 人。首次获取凭据会短暂进入黑盒频道并立即退出信令（约 1 秒），之后 11.5 小时内可完全隐身零痕迹进入。")
+                })
                 .onReceive(NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)) { _ in
                     Task { await store.leave() }
                 }
@@ -38,6 +47,7 @@ private struct RoomBrowser: View {
     @ObservedObject var store: VoiceStore
     @State private var visibility: NavigationSplitViewVisibility = .all
     @State private var column: NavigationSplitViewColumn = .sidebar
+    @State private var showCredentials = false
 
     var body: some View {
         NavigationSplitView(columnVisibility: $visibility, preferredCompactColumn: $column) {
@@ -57,11 +67,22 @@ private struct RoomBrowser: View {
                         Label(channel.name, systemImage: "headphones")
                     }
                 }
-                Section("远端 RTC 凭据") {
-                    TextField("HTTPS 服务器地址（选填）", text: $store.remoteURL)
+                Section("隐身凭据与远端服务") {
+                    TextField("服务器地址（HTTP/HTTPS 或 IP:端口）", text: $store.remoteURL)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     SecureField("API Key", text: $store.apiKey)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    HStack {
+                        Text(credentialSummary)
+                            .font(.caption)
+                            .foregroundStyle(store.remoteError != nil ? Color.red : Color.secondary)
+                        Spacer()
+                        if store.remoteBusy { ProgressView().controlSize(.small) }
+                    }
+                    Button("凭据与远端管理", systemImage: "key.horizontal") {
+                        showCredentials = true
+                        Task { await store.refreshRemoteStatus() }
+                    }
                 }.disabled(store.phase != .idle)
                 if !store.favorites.isEmpty {
                     Section("收藏 · 点击加入收听") {
@@ -71,7 +92,15 @@ private struct RoomBrowser: View {
                                     column = .detail
                                     Task { await store.openFavorite(favorite) }
                                 } label: {
-                                    Label(favorite.name + " · " + room.name, systemImage: "star.fill")
+                                    HStack {
+                                        Label(favorite.name + " · " + room.name, systemImage: "star.fill")
+                                        Spacer()
+                                        if store.hasCachedCredential(roomID: favorite.roomID, channelID: favorite.channelID) {
+                                            Image(systemName: "checkmark.shield.fill")
+                                                .foregroundStyle(.teal)
+                                                .accessibilityLabel("已有缓存凭据")
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -121,15 +150,19 @@ private struct RoomBrowser: View {
             } else if let room = store.room {
                 List {
                     Section {
-                        Toggle("在 RTC 中隐藏身份", isOn: $store.joinInvisible)
+                        Toggle("完全隐身进入", isOn: $store.joinInvisible)
                     } footer: {
-                        Text("浏览名单无需加入语音。加入收听或观看共享后，黑盒频道成员仍能看到你。开启麦克风会同时公开 RTC 身份。")
+                        Text(store.joinInvisible
+                             ? "优先使用本机或远端缓存凭据（0 痕迹跳过黑盒信令，RTC 隐藏身份）。无缓存时获取凭据后立即退出黑盒信令并缓存 11.5 小时；可在频道无人时预取凭据。"
+                             : "普通模式：保持黑盒语音频道在线，黑盒成员名单与 RTC 均可见。")
                     }
                     Section("语音频道") {
                         if store.rosterStale { Text("刷新失败，显示上次名单").foregroundStyle(.secondary) }
                         if store.loading { ProgressView() }
                         else if store.channels.isEmpty { Text("暂无语音频道").foregroundStyle(.secondary) }
                         ForEach(store.channels) { channel in
+                            let cachedRem = store.cachedRemainingSeconds(roomID: room.id, channelID: channel.id)
+                            let scheduled = store.isRemoteScheduled(roomID: room.id, channelID: channel.id)
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack {
                                     Text(channel.name).font(.headline)
@@ -140,12 +173,51 @@ private struct RoomBrowser: View {
                                         store.toggleFavorite(channel)
                                     }.buttonStyle(.borderless).labelStyle(.iconOnly)
                                 }
-                                MemberList(channel: channel) { member in
+                                if let cachedRem {
+                                    Label("零痕迹已缓存 · 剩 \(TicketResolver.formatRemaining(cachedRem))", systemImage: "checkmark.shield.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.teal)
+                                } else if channel.count == 0 {
+                                    Label("当前无人 · 可直接零痕迹获取凭据", systemImage: "shield")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else if store.joinInvisible {
+                                    Label("暂无缓存 · 首次进入会短暂进出信令", systemImage: "exclamationmark.shield")
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
+                                }
+                                MemberList(channel: channel, watchLabel: store.joinInvisible ? "隐身观看" : "加入观看") { member in
                                     Task { await store.join(channel, watching: member.user_id) }
                                 }
-                                Button("加入收听", systemImage: "headphones") {
-                                    Task { await store.join(channel) }
-                                }.buttonStyle(.bordered)
+                                HStack(spacing: 10) {
+                                    Button(store.joinInvisible ? "隐身收听" : "加入收听",
+                                           systemImage: store.joinInvisible ? "eye.slash" : "headphones") {
+                                        Task { await store.join(channel) }
+                                    }.buttonStyle(.borderedProminent)
+                                    if channel.count == 0 && cachedRem == nil {
+                                        Button {
+                                            Task { await store.prefetchCredential(for: channel) }
+                                        } label: {
+                                            if store.prefetchingChannelID == channel.id {
+                                                ProgressView().controlSize(.small)
+                                            } else {
+                                                Label("预取凭据", systemImage: "key.fill")
+                                            }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .disabled(store.prefetchingChannelID != nil)
+                                    }
+                                    if store.hasRemoteConfigured {
+                                        Button(scheduled ? "已定时" : "远端定时",
+                                               systemImage: scheduled ? "clock.badge.checkmark" : "clock") {
+                                            Task { await store.toggleRemoteSchedule(room: room, channel: channel) }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .tint(scheduled ? Color.teal : Color.secondary)
+                                        .disabled(store.remoteBusy)
+                                    }
+                                }
+                                .controlSize(.small)
                             }.padding(.vertical, 5)
                         }
                     }
@@ -153,6 +225,11 @@ private struct RoomBrowser: View {
                 .refreshable { await store.open(room) }
                 .navigationTitle(room.name)
                 .toolbar {
+                    if store.channels.contains(where: { $0.count == 0 && !store.hasCachedCredential(roomID: room.id, channelID: $0.id) }) {
+                        Button("预取无人频道", systemImage: "key.fill") {
+                            Task { await store.prefetchEmptyChannels() }
+                        }.disabled(store.loading || store.prefetchingChannelID != nil)
+                    }
                     Button("刷新", systemImage: "arrow.clockwise") { Task { await store.open(room) } }
                         .disabled(store.loading)
                 }
@@ -160,6 +237,132 @@ private struct RoomBrowser: View {
                 ContentUnavailableView("选择房间", systemImage: "headphones",
                                        description: Text("输入账号 Cookie 并加载房间。"))
             }
+        }
+        .overlay(alignment: .top) {
+            if let notice = store.notice {
+                Text(notice)
+                    .font(.subheadline)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    .shadow(radius: 4)
+                    .padding(.top, 8)
+                    .onTapGesture { store.notice = nil }
+                    .task(id: notice) {
+                        try? await Task.sleep(for: .seconds(4))
+                        if store.notice == notice { store.notice = nil }
+                    }
+            }
+        }
+        .sheet(isPresented: $showCredentials) {
+            CredentialManagerSheet(store: store)
+        }
+    }
+
+    private var credentialSummary: String {
+        var parts = ["本机 \(store.localTickets.count) 条"]
+        if !store.hasRemoteConfigured {
+            parts.append("未配置远端")
+        } else if let remote = store.remoteStatus {
+            let count = remote.credentials?.filter { $0.valid }.count ?? 0
+            parts.append("远端在线（\(count) 条）")
+        } else if let err = store.remoteError {
+            parts.append("远端失败：\(err)")
+        } else {
+            parts.append("远端未检测")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+private struct CredentialManagerSheet: View {
+    @ObservedObject var store: VoiceStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("远端 Token 服务") {
+                    if !store.hasRemoteConfigured {
+                        Text("在侧栏填写远端服务器地址（如 100.x.y.z:18790 或 HTTPS 地址）和 API Key 后，可自动在无人时段维护 11.5 小时隐身凭据。")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    } else {
+                        if let status = store.remoteStatus {
+                            LabeledContent("连接状态", value: "在线")
+                            LabeledContent("远端 Cookie", value: status.cookie_saved ? "已同步" : "未同步")
+                            if let mins = status.refresh_before_minutes, mins > 0 {
+                                LabeledContent("提前刷新阈值", value: String(format: "%.1f 小时", Double(mins) / 60.0))
+                            }
+                        } else if let err = store.remoteError {
+                            Label("连接失败：\(err)", systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                        }
+                        Button("刷新远端与本机状态", systemImage: "arrow.clockwise") {
+                            Task { await store.refreshRemoteStatus() }
+                        }.disabled(store.remoteBusy)
+                        Button("同步当前 Cookie 到远端", systemImage: "arrow.up.circle") {
+                            Task { await store.syncCookieToRemote() }
+                        }.disabled(store.remoteBusy || store.currentUserID.isEmpty)
+                        Button("触发远端无人安全刷新", systemImage: "bolt.shield") {
+                            Task { await store.triggerRemoteRefresh() }
+                        }.disabled(store.remoteBusy)
+                    }
+                }
+                if let schedules = store.remoteStatus?.schedules, !schedules.isEmpty {
+                    Section("远端定时刷新列表") {
+                        ForEach(schedules) { item in
+                            let title = (item.label ?? "").isEmpty ? "房间 \(item.room_id) · 频道 \(item.channel_id)" : (item.label ?? "")
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(title)
+                                    .font(.subheadline.weight(.medium))
+                                HStack {
+                                    Text(item.message)
+                                    if let rem = item.remaining_seconds, rem > 0 {
+                                        Text("· 剩 \(TicketResolver.formatRemaining(rem))")
+                                    }
+                                }
+                                .font(.caption)
+                                .foregroundStyle(scheduleColor(item.status))
+                            }
+                        }
+                    }
+                }
+                Section("本机钥匙串凭据缓存（11.5 小时）") {
+                    if store.localTickets.isEmpty {
+                        Text("暂无本机缓存凭据").foregroundStyle(.secondary)
+                    } else {
+                        ForEach(store.localTickets) { ticket in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("房间 \(ticket.room_id)").font(.subheadline)
+                                    Text("频道 \(ticket.channel_id)").font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text("剩 \(TicketResolver.formatRemaining(ticket.remainingSeconds))")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.teal)
+                            }
+                        }
+                        Button("清空本机凭据缓存", role: .destructive) {
+                            store.clearLocalTickets()
+                        }
+                    }
+                }
+            }
+            .navigationTitle("隐身凭据管理")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func scheduleColor(_ status: String) -> Color {
+        switch status {
+        case "valid": return .teal
+        case "deferred_occupied": return .orange
+        case "error", "no_cookie": return .red
+        default: return .secondary
         }
     }
 }
@@ -195,6 +398,7 @@ private struct Occupancy: View {
 
 private struct MemberList: View {
     let channel: VoiceChannel
+    var watchLabel: String = "加入观看"
     var watch: ((VoiceChannel.Member) -> Void)? = nil
 
     var body: some View {
@@ -206,7 +410,7 @@ private struct MemberList: View {
                     .font(.subheadline)
                 Spacer()
                 if member.sharing, let watch {
-                    Button("加入观看", systemImage: "rectangle.on.rectangle") { watch(member) }
+                    Button(watchLabel, systemImage: "rectangle.on.rectangle") { watch(member) }
                         .buttonStyle(.borderedProminent).controlSize(.small)
                 }
             }
@@ -244,8 +448,9 @@ private struct SessionView: View {
                         Spacer()
                         AudioOutputPicker().frame(width: 44, height: 44).accessibilityLabel("音频输出")
                     }
-                    Label(store.invisible ? "黑盒可见 · RTC 隐藏" : "黑盒和 RTC 均可见", systemImage: "person.wave.2")
-                        .foregroundStyle(.secondary)
+                    Label(store.visibilitySummary,
+                          systemImage: !store.signalingInChannel && store.invisible ? "eye.slash.fill" : "person.wave.2")
+                        .foregroundStyle(!store.signalingInChannel && store.invisible ? Color.teal : Color.secondary)
                     if let selected = store.media.selected {
                         if AVPictureInPictureController.isPictureInPictureSupported() {
                             Button("画中画", systemImage: "pip") { store.picture.toggle() }
@@ -311,7 +516,8 @@ private struct SessionView: View {
                         }
                     }
                     if let source = store.tokenSource {
-                        Text("RTC 凭据 · " + source).font(.caption).foregroundStyle(.secondary)
+                        let expiry = store.credentialRemainingText.map { " · 剩余 \($0)" } ?? ""
+                        Text("RTC 凭据 · \(source)\(expiry)").font(.caption).foregroundStyle(.secondary)
                     }
                 } else {
                     ProgressView(store.reconnecting ? "正在重新连接" : store.phase == .leaving ? "正在离开频道" : "正在连接频道")
@@ -398,9 +604,13 @@ private struct SessionView: View {
             Label(store.mic ? "关闭麦克风" : (store.invisible ? "转为可见并开麦" : "打开麦克风"),
                   systemImage: store.mic ? "mic.fill" : "mic.slash")
         }.buttonStyle(.borderedProminent).disabled(store.micPending)
-        .confirmationDialog("开麦后，RTC 其他成员也能看到你", isPresented: $confirmMic, titleVisibility: .visible) {
-            Button("转为可见并开麦") { Task { await store.toggleMic() } }
+        .confirmationDialog("开麦将公开 RTC 身份", isPresented: $confirmMic, titleVisibility: .visible) {
+            Button("转为 RTC 可见并开麦") { Task { await store.toggleMic() } }
             Button("取消", role: .cancel) {}
+        } message: {
+            Text(store.signalingInChannel
+                 ? "开麦后，RTC 其他成员也能看到你并听到声音。"
+                 : "频道内成员将能听到你的声音并在 RTC 中看到你；黑盒频道成员列表仍不会显示你。")
         }
         Button {
             store.togglePlayback()

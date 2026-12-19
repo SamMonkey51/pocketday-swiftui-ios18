@@ -41,6 +41,7 @@ type channelSocket struct {
 
 type voiceSession struct {
 	changed       atomic.Bool
+	channelExited atomic.Bool
 	id, channelID string
 	*channelSocket
 	active atomic.Bool
@@ -63,15 +64,78 @@ func discoverRoom(ctx context.Context, cookie, roomID string) ([]channelOption, 
 	return channels, nil
 }
 
-func joinVoice(ctx context.Context, cookie, roomID, channelID string) (*voiceSession, credentials, error) {
+func joinVoice(ctx context.Context, cookie, roomID, channelID string, rtcOnly bool) (*voiceSession, credentials, error) {
 	ws, channels, err := openRoom(ctx, cookie, roomID)
 	if err != nil {
 		return nil, credentials{}, err
 	}
-	return joinChannel(ctx, ws, channels, channelID, cookieValue(cookie, "user_heybox_id"))
+	return joinChannel(ctx, ws, channels, channelID, cookieValue(cookie, "user_heybox_id"), rtcOnly)
 }
 
-func joinChannel(ctx context.Context, ws *channelSocket, channels []channelOption, channelID, userID string) (*voiceSession, credentials, error) {
+func acquireCredential(ctx context.Context, cookie, roomID, channelID string, requireEmpty bool) (credentials, error) {
+	ws, channels, err := openRoom(ctx, cookie, roomID)
+	if err != nil {
+		return credentials{}, err
+	}
+	return acquireChannel(ctx, ws, channels, channelID, cookieValue(cookie, "user_heybox_id"), requireEmpty)
+}
+
+func findChannel(channels []channelOption, channelID string) (channelOption, bool) {
+	for _, channel := range channels {
+		if channel.ChannelID == channelID {
+			return channel, true
+		}
+	}
+	return channelOption{}, false
+}
+
+func writeExitChannel(ws *channelSocket, channelID string) error {
+	return ws.WriteJSON(map[string]any{
+		"id":     2,
+		"method": "chatroom/channel/exit_channel",
+		"params": map[string]string{"room_id": ws.roomID, "channel_id": channelID, "ws_id": ws.wsID},
+	})
+}
+
+func acquireChannel(ctx context.Context, ws *channelSocket, channels []channelOption, channelID, userID string, requireEmpty bool) (credentials, error) {
+	defer ws.Close()
+	stop := context.AfterFunc(ctx, func() { ws.Close() })
+	defer stop()
+	target, ok := findChannel(channels, channelID)
+	if !ok {
+		return credentials{}, errors.New("房间没有此语音频道")
+	}
+	if requireEmpty && (target.Count > 0 || len(target.Members) > 0) {
+		return credentials{}, errors.New("频道当前有人，已取消预取凭据")
+	}
+	params := map[string]any{"room_id": ws.roomID, "channel_id": channelID, "ws_id": ws.wsID, "use_audio": 1}
+	if err := ws.WriteJSON(map[string]any{"id": 1, "method": "chatroom/channel/enter_channel", "params": params}); err != nil {
+		return credentials{}, err
+	}
+	rpc, err := waitRPC(ws.webSocket, 1, 15*time.Second)
+	if err != nil {
+		return credentials{}, err
+	}
+	if stringValue(rpc, "status") != "ok" {
+		return credentials{}, errors.New("服务器拒绝进入语音频道")
+	}
+	result := mapValue(rpc, "result")
+	c := credentials{Channel: channelID, User: userID, App: stringValue(result, "app_id"), Token: stringValue(result, "token")}
+	if stringValue(result, "api_type") != "volc" || c.App == "" || c.Token == "" {
+		return credentials{}, errors.New("频道未返回可用的火山 RTC 凭据")
+	}
+	if err := writeExitChannel(ws, channelID); err != nil {
+		return credentials{}, fmt.Errorf("发送频道退出信令失败: %w", err)
+	}
+	// Briefly wait for the exit_channel ack so the exit frame is processed before closing TCP.
+	_, _ = waitRPC(ws.webSocket, 2, 350*time.Millisecond)
+	if !stop() {
+		return credentials{}, ctx.Err()
+	}
+	return c, nil
+}
+
+func joinChannel(ctx context.Context, ws *channelSocket, channels []channelOption, channelID, userID string, rtcOnly bool) (*voiceSession, credentials, error) {
 	roomID := ws.roomID
 	joined := false
 	defer func() {
@@ -81,14 +145,7 @@ func joinChannel(ctx context.Context, ws *channelSocket, channels []channelOptio
 	}()
 	stop := context.AfterFunc(ctx, func() { ws.Close() })
 	defer stop()
-	allowed := false
-	for _, channel := range channels {
-		if channel.ChannelID == channelID {
-			allowed = true
-			break
-		}
-	}
-	if !allowed {
+	if _, ok := findChannel(channels, channelID); !ok {
 		return nil, credentials{}, errors.New("房间没有此语音频道")
 	}
 	params := map[string]any{"room_id": roomID, "channel_id": channelID, "ws_id": ws.wsID, "use_audio": 1}
@@ -107,10 +164,18 @@ func joinChannel(ctx context.Context, ws *channelSocket, channels []channelOptio
 	if stringValue(result, "api_type") != "volc" || c.App == "" || c.Token == "" {
 		return nil, credentials{}, errors.New("频道未返回可用的火山 RTC 凭据")
 	}
+	if rtcOnly {
+		if err := writeExitChannel(ws, channelID); err != nil {
+			return nil, credentials{}, fmt.Errorf("发送频道退出信令失败: %w", err)
+		}
+	}
 	if !stop() {
 		return nil, credentials{}, ctx.Err()
 	}
 	sess := &voiceSession{id: c.Session, channelID: channelID, channelSocket: ws}
+	if rtcOnly {
+		sess.channelExited.Store(true)
+	}
 	sess.active.Store(true)
 	joined = true
 	go sess.maintain()
@@ -157,8 +222,8 @@ func (s *voiceSession) maintain() {
 }
 
 func (s *voiceSession) close() {
-	if s.active.Swap(false) {
-		_ = s.WriteJSON(map[string]any{"id": 2, "method": "chatroom/channel/exit_channel", "params": map[string]string{"room_id": s.roomID, "channel_id": s.channelID, "ws_id": s.wsID}})
+	if s.active.Swap(false) && !s.channelExited.Swap(true) {
+		_ = writeExitChannel(s.channelSocket, s.channelID)
 	}
 	_ = s.Close()
 }

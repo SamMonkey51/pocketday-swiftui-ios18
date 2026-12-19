@@ -31,21 +31,47 @@ struct VoiceChannel: Decodable, Sendable, Identifiable {
 }
 
 struct Credentials: Decodable, Sendable {
-    let session_id: String
+    var session_id: String
     let channel_id: String
     let user_id: String
     let app_id: String
     let token: String
     var source: String? = nil
+    var expireAt: Date? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case session_id, channel_id, user_id, app_id, token
+    }
+
+    init(session_id: String, channel_id: String, user_id: String, app_id: String, token: String,
+         source: String? = nil, expireAt: Date? = nil) {
+        self.session_id = session_id
+        self.channel_id = channel_id
+        self.user_id = user_id
+        self.app_id = app_id
+        self.token = token
+        self.source = source
+        self.expireAt = expireAt
+    }
 }
 
 enum Signal {
+    private struct Request: Encodable, Sendable {
+        let action: String
+        var cookie: String? = nil
+        var room: String? = nil
+        var channel: String? = nil
+        var session: String? = nil
+        var rtc_only: Bool? = nil
+        var require_empty: Bool? = nil
+    }
+
     private struct Reply<T: Decodable>: Decodable {
         let data: T?
         let error: String?
     }
 
-    private static func call<T: Decodable & Sendable>(_ input: [String: String], as type: T.Type) async throws -> T? {
+    private static func call<T: Decodable & Sendable>(_ input: Request, as type: T.Type) async throws -> T? {
         try await Task.detached(priority: .userInitiated) {
             let data = try JSONEncoder().encode(input)
             let json = String(decoding: data, as: UTF8.self)
@@ -61,28 +87,41 @@ enum Signal {
     }
 
     static func rooms(cookie: String) async throws -> [VoiceRoom] {
-        try await call(["action": "rooms", "cookie": cookie], as: [VoiceRoom].self) ?? []
+        try await call(Request(action: "rooms", cookie: cookie), as: [VoiceRoom].self) ?? []
     }
 
     static func channels(in room: String, cookie: String) async throws -> [VoiceChannel] {
-        try await call(["action": "channels", "room": room, "cookie": cookie], as: [VoiceChannel].self) ?? []
+        try await call(Request(action: "channels", cookie: cookie, room: room), as: [VoiceChannel].self) ?? []
     }
 
-    static func join(room: String, channel: String, cookie: String) async throws -> Credentials {
-        guard let value = try await call(["action": "join", "room": room, "channel": channel, "cookie": cookie],
-                                         as: Credentials.self) else { throw VoiceError("频道未返回语音凭据") }
+    static func join(room: String, channel: String, cookie: String, rtcOnly: Bool = false) async throws -> Credentials {
+        guard let value = try await call(
+            Request(action: "join", cookie: cookie, room: room, channel: channel, rtc_only: rtcOnly),
+            as: Credentials.self
+        ) else { throw VoiceError("频道未返回语音凭据") }
+        return value
+    }
+
+    static func acquire(room: String, channel: String, cookie: String, requireEmpty: Bool = true) async throws -> Credentials {
+        guard let value = try await call(
+            Request(action: "acquire", cookie: cookie, room: room, channel: channel, require_empty: requireEmpty),
+            as: Credentials.self
+        ) else { throw VoiceError("频道未返回语音凭据") }
         return value
     }
 
     static func rosterChanged(_ session: String) async -> Bool {
-        (try? await call(["action": "changed", "session": session], as: Bool.self)) == true
+        guard !session.isEmpty else { return false }
+        return (try? await call(Request(action: "changed", session: session), as: Bool.self)) == true
     }
 
     static func active(_ session: String) async -> Bool {
-        (try? await call(["action": "status", "session": session], as: Bool.self)) == true
+        guard !session.isEmpty else { return false }
+        return (try? await call(Request(action: "status", session: session), as: Bool.self)) == true
     }
 
     static func leave(_ session: String) async {
-        _ = try? await call(["action": "leave", "session": session], as: Bool.self)
+        guard !session.isEmpty else { return }
+        _ = try? await call(Request(action: "leave", session: session), as: Bool.self)
     }
 }
