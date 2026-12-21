@@ -1,5 +1,21 @@
+import AgoraRtcKit
+import TXLiteAVSDK_TRTC
 import UIKit
 import VolcEngineRTC
+
+enum RTCProvider: String, Codable, Sendable {
+    case volc
+    case agora
+    case trtc
+
+    var badgeText: String {
+        switch self {
+        case .volc: return "Volc"
+        case .agora: return "Agora"
+        case .trtc: return "TRTC"
+        }
+    }
+}
 
 enum AnsLevel: Int, CaseIterable, Identifiable {
     case disable = 0
@@ -33,22 +49,72 @@ enum VoiceInputMode: String, CaseIterable, Identifiable {
     }
 }
 
+private final class AgoraWatchProxy: NSObject, AgoraRtcEngineDelegate {
+    var onRemoteVideoState: ((UInt, AgoraVideoRemoteState, AgoraVideoRemoteReason) -> Void)?
+    var onUserJoined: ((UInt) -> Void)?
+    var onConnectionChanged: ((AgoraConnectionState, AgoraConnectionChangedReason) -> Void)?
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, didJoinedOfUid uid: UInt, elapsed: Int) {
+        onUserJoined?(uid)
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, remoteVideoStateChangedOfUid uid: UInt,
+                   state: AgoraVideoRemoteState, reason: AgoraVideoRemoteReason, elapsed: Int) {
+        onRemoteVideoState?(uid, state, reason)
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, connectionChangedTo state: AgoraConnectionState,
+                   reason: AgoraConnectionChangedReason) {
+        onConnectionChanged?(state, reason)
+    }
+}
+
 // All mutations and UI notifications run on the main queue. A callback queued by
 // a previous room must never attach a stream to the next room's canvas.
-final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
+final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRtcEngineDelegate, TRTCCloudDelegate {
+    private(set) var activeProvider: RTCProvider = .volc
+    private var sessionToken = UUID()
+
+    // VolcEngine RTC (Heybox)
     private var engine: ByteRTCEngine?
     private var room: ByteRTCRoom?
     private var voiceTracks: [String: String] = [:]
     private var screenAudio: [String: String] = [:]
-    private(set) var screens: [String: String] = [:] // video stream ID -> publisher
-    private(set) var selected: String?
-    private(set) var fillScreen = false
     private var subscribedAudio = Set<String>()
+
+    // Agora RTC (OOPZ)
+    private var agoraEngine: AgoraRtcEngineKit?
+    private var agoraMainChannel = ""
+    private var agoraLocalAccount = ""
+    private var agoraUIDToAccount: [UInt: String] = [:]
+    private var agoraAccountToUID: [String: UInt] = [:]
+    private var agoraWatchConn: AgoraRtcConnection?
+    private var agoraWatchProxy: AgoraWatchProxy?
+    private var agoraWatchRemoteUID: UInt = 0
+    private var agoraWatchExJoined = false
+    private var agoraMainWatchUID: UInt = 0
+
+    // TRTC (OOPZ)
+    private var trtcCloud: TRTCCloud?
+    private var trtcLocalUser = ""
+    private var trtcActiveSubWatchUser: String?
+
+    // Unified media state
+    private(set) var screens: [String: String] = [:] // stream ID -> publisher userID
+    private(set) var selected: String?
+    private(set) var videoStatusText: String?
+    private(set) var fillScreen = false
     var sharedSound = true
     let surface = UIView()
+
+    private var selectGeneration: UInt64 = 0
     private var firstFrameTimer: DispatchWorkItem?
     private var freezeTimer: DispatchWorkItem?
+    private var pendingSubscribeWork: DispatchWorkItem?
+    private var gracePublisher: String?
+    private var graceTimer: DispatchWorkItem?
     private var gateCloseTimer: DispatchWorkItem?
+    private var isMutedPlayback = false
 
     private var voiceVolume = UserDefaults.standard.object(forKey: "voiceVolume") as? Double ?? 100
     private var shareVolume = UserDefaults.standard.object(forKey: "shareVolume") as? Double ?? 100
@@ -75,13 +141,55 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
     private(set) var localVAD = false
     private(set) var speakingUsers = Set<String>()
 
+    var changed: () -> Void = {}
+    var joined: () -> Void = {}
+    var micStopped: () -> Void = {}
+    var failed: (Int, String) -> Void = { _, _ in }
+    var warning: (String) -> Void = { _ in }
+
+    func registerAlias(commonID: String, userID: String) {
+        let cid = commonID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let uid = userID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cid.isEmpty, !uid.isEmpty, let num = UInt(cid), num > 0 else { return }
+        agoraUIDToAccount[num] = uid
+        agoraAccountToUID[uid] = num
+    }
+
+    func resolveAgoraUID(for accountOrUID: String) -> UInt {
+        let trimmed = accountOrUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let num = UInt(trimmed), num > 0 { return num }
+        if let cached = agoraAccountToUID[trimmed], cached > 0 { return cached }
+        if let info = agoraEngine?.getUserInfo(byUserAccount: trimmed, withError: nil), info.uid > 0 {
+            agoraUIDToAccount[info.uid] = trimmed
+            agoraAccountToUID[trimmed] = info.uid
+            return info.uid
+        }
+        return 0
+    }
+
     func volume(screen: Bool) -> Double { screen ? shareVolume : voiceVolume }
 
     func changeVolume(screen: Bool, value: Double) {
         if screen { shareVolume = value } else { voiceVolume = value }
         UserDefaults.standard.set(value, forKey: screen ? "shareVolume" : "voiceVolume")
-        for stream in subscribedAudio where (screenAudio[stream] != nil) == screen {
-            applyVolume(stream)
+        switch activeProvider {
+        case .volc:
+            for stream in subscribedAudio where (screenAudio[stream] != nil) == screen {
+                applyVolume(stream)
+            }
+        case .agora:
+            if !screen {
+                if !isMutedPlayback {
+                    agoraEngine?.adjustPlaybackSignalVolume(Int(min(max(voiceVolume, 0), 400)))
+                }
+            } else if agoraWatchExJoined, let conn = agoraWatchConn, conn.channelId != agoraMainChannel, agoraWatchRemoteUID > 0 {
+                let vol = sharedSound ? Int(min(max(shareVolume, 0), 400)) : 0
+                agoraEngine?.adjustUserPlaybackSignalVolumeEx(agoraWatchRemoteUID, volume: Int32(vol), connection: conn)
+            }
+        case .trtc:
+            if !screen && !isMutedPlayback {
+                trtcCloud?.setAudioPlayoutVolume(Int(min(max(voiceVolume, 0), 100)))
+            }
         }
         changed()
     }
@@ -89,17 +197,40 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
     func setAnsLevel(_ level: AnsLevel) {
         ansLevel = level
         UserDefaults.standard.set(level.rawValue, forKey: "ansLevel")
-        if let mode = ByteRTCAnsMode(rawValue: level.rawValue) {
-            _ = engine?.setAnsMode(mode)
+        switch activeProvider {
+        case .volc:
+            if let mode = ByteRTCAnsMode(rawValue: level.rawValue) {
+                _ = engine?.setAnsMode(mode)
+            }
+        case .agora:
+            applyAgoraAINS()
+        case .trtc:
+            break
         }
         changed()
+    }
+
+    private func applyAgoraAINS() {
+        guard let agoraEngine else { return }
+        let enabled = ansLevel != .disable
+        let rawMode: UInt = (ansLevel == .high) ? 1 : 0
+        if let mode = AUDIO_AINS_MODE(rawValue: rawMode) {
+            agoraEngine.setAINSMode(enabled, mode: mode)
+        }
     }
 
     func setMicGain(_ value: Double) {
         let clamped = min(max(value, 0), 200)
         micGain = clamped
         UserDefaults.standard.set(clamped, forKey: "micGain")
-        _ = engine?.setCaptureVolume(Int32(clamped))
+        switch activeProvider {
+        case .volc:
+            _ = engine?.setCaptureVolume(Int32(clamped))
+        case .agora:
+            agoraEngine?.adjustRecordingSignalVolume(Int(clamped))
+        case .trtc:
+            trtcCloud?.setAudioCaptureVolume(Int(min(clamped, 100)))
+        }
         changed()
     }
 
@@ -166,11 +297,63 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
     }
 
     private func setTransmitting(_ enabled: Bool) {
-        guard let room else { return }
         guard transmitting != enabled else { return }
-        if room.publishStreamAudio(enabled) == 0 {
+        switch activeProvider {
+        case .volc:
+            guard let room else { return }
+            if room.publishStreamAudio(enabled) == 0 {
+                transmitting = enabled
+            }
+        case .agora:
+            guard let agoraEngine else { return }
+            let opts = AgoraRtcChannelMediaOptions()
+            opts.publishMicrophoneTrack = enabled
+            _ = agoraEngine.muteLocalAudioStream(!enabled)
+            _ = agoraEngine.updateChannel(with: opts)
+            transmitting = enabled
+        case .trtc:
+            guard let trtcCloud else { return }
+            trtcCloud.muteLocalAudio(!enabled)
             transmitting = enabled
         }
+    }
+
+    private func updateLocalGate(clampedDB: Int, linear: Int, vad: Bool) {
+        guard micActive else {
+            if localLevelDB != -100 || localLinearVolume != 0 {
+                localLevelDB = -100
+                localLinearVolume = 0
+                localVAD = false
+                changed()
+            }
+            return
+        }
+        localLevelDB = clampedDB
+        localLinearVolume = linear
+        localVAD = vad
+
+        if voiceMode == .freeTalk && voiceGateEnabled {
+            let triggered = clampedDB >= Int(gateThresholdDB) && (!gateUseVAD || vad)
+            if triggered {
+                gateCloseTimer?.cancel()
+                gateCloseTimer = nil
+                if !transmitting {
+                    setTransmitting(true)
+                }
+            } else if transmitting && gateCloseTimer == nil {
+                let hold = gateHoldMs / 1000.0
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.gateCloseTimer = nil
+                    guard self.micActive, self.voiceMode == .freeTalk, self.voiceGateEnabled else { return }
+                    self.setTransmitting(false)
+                    self.changed()
+                }
+                gateCloseTimer = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + hold, execute: work)
+            }
+        }
+        changed()
     }
 
     private func applyVolume(_ stream: String) {
@@ -178,113 +361,30 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
         _ = engine?.setRemoteAudioPlaybackVolume(stream, volume: Int32(level))
     }
 
-    func rtcEngine(_ engine: ByteRTCEngine, onFirstRemoteVideoFrameRendered streamId: String,
-                   info: ByteRTCStreamInfo, withFrameInfo frameInfo: ByteRTCVideoFrameInfo) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.engine === engine, self.selected == streamId else { return }
-            self.firstFrameTimer?.cancel()
-            self.firstFrameTimer = nil
-        }
-    }
-
-    func rtcEngine(_ engine: ByteRTCEngine, onRemoteVideoStateChanged streamId: String,
-                   info: ByteRTCStreamInfo, withVideoState state: ByteRTCRemoteVideoState,
-                   withVideoStateReason reason: ByteRTCRemoteVideoStateChangeReason) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.engine === engine, self.selected == streamId else { return }
-            if state.rawValue == 2 {
-                self.freezeTimer?.cancel()
-                self.freezeTimer = nil
-            } else if (state.rawValue == 3 || state.rawValue == 4),
-                      self.freezeTimer == nil, self.firstFrameTimer == nil {
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self, self.selected == streamId else { return }
-                    self.select(streamId, retry: true)
-                }
-                self.freezeTimer = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: work)
-            }
-        }
-    }
-
-    func rtcEngine(_ engine: ByteRTCEngine, onLocalAudioPropertiesReport audioPropertiesInfos: [ByteRTCLocalAudioPropertiesInfo]) {
-        var maxDB = -100
-        var maxLinear = 0
-        var detectedVAD = false
-        for item in audioPropertiesInfos {
-            let props = item.audioPropertiesInfo
-            if props.nonlinearVolume > maxDB { maxDB = props.nonlinearVolume }
-            if props.linearVolume > maxLinear { maxLinear = props.linearVolume }
-            if props.vad == 1 { detectedVAD = true }
-        }
-        let clampedDB = min(max(maxDB, -100), 0)
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.engine === engine else { return }
-            guard self.micActive else {
-                if self.localLevelDB != -100 || self.localLinearVolume != 0 {
-                    self.localLevelDB = -100
-                    self.localLinearVolume = 0
-                    self.localVAD = false
-                    self.changed()
-                }
-                return
-            }
-            self.localLevelDB = clampedDB
-            self.localLinearVolume = maxLinear
-            self.localVAD = detectedVAD
-
-            if self.voiceMode == .freeTalk && self.voiceGateEnabled {
-                let triggered = clampedDB >= Int(self.gateThresholdDB) && (!self.gateUseVAD || detectedVAD)
-                if triggered {
-                    self.gateCloseTimer?.cancel()
-                    self.gateCloseTimer = nil
-                    if !self.transmitting {
-                        self.setTransmitting(true)
-                    }
-                } else if self.transmitting && self.gateCloseTimer == nil {
-                    let hold = self.gateHoldMs / 1000.0
-                    let work = DispatchWorkItem { [weak self] in
-                        guard let self else { return }
-                        self.gateCloseTimer = nil
-                        guard self.micActive, self.voiceMode == .freeTalk, self.voiceGateEnabled else { return }
-                        self.setTransmitting(false)
-                        self.changed()
-                    }
-                    self.gateCloseTimer = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + hold, execute: work)
-                }
-            }
-            self.changed()
-        }
-    }
-
-    func rtcEngine(_ engine: ByteRTCEngine, onRemoteAudioPropertiesReport audioPropertiesInfos: [ByteRTCRemoteAudioPropertiesInfo],
-                   totalRemoteVolume: Int) {
-        var nextSpeaking = Set<String>()
-        for item in audioPropertiesInfos {
-            let props = item.audioPropertiesInfo
-            if props.linearVolume >= 18 || props.nonlinearVolume >= -48 {
-                let uid = item.streamInfo.userId
-                if !uid.isEmpty { nextSpeaking.insert(uid) }
-            }
-        }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.engine === engine else { return }
-            if self.speakingUsers != nextSpeaking {
-                self.speakingUsers = nextSpeaking
-                self.changed()
-            }
-        }
-    }
-
-    var changed: () -> Void = {}
-    var joined: () -> Void = {}
-    var micStopped: () -> Void = {}
-    var failed: (Int, String) -> Void = { _, _ in }
-    var warning: (String) -> Void = { _ in }
+    // MARK: - Connect / Disconnect
 
     func connect(_ c: Credentials, invisible: Bool) throws {
-        if engine != nil || room != nil { disconnect() }
+        if engine != nil || room != nil || agoraEngine != nil || trtcCloud != nil {
+            disconnect()
+        }
+        sessionToken = UUID()
+        isMutedPlayback = false
+        surface.backgroundColor = .black
+
+        let provider = c.rtcProvider
+        activeProvider = provider
+
+        switch provider {
+        case .volc:
+            try connectVolc(c, invisible: invisible)
+        case .agora:
+            try connectAgora(c)
+        case .trtc:
+            try connectTRTC(c)
+        }
+    }
+
+    private func connectVolc(_ c: Credentials, invisible: Bool) throws {
         let config = ByteRTCEngineConfig()
         config.appID = c.app_id
         config.parameters = [:]
@@ -313,145 +413,714 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
         settings.isPublishVideo = false
         settings.isAutoSubscribeAudio = false
         settings.isAutoSubscribeVideo = false
-        surface.backgroundColor = .black
         let status = target.joinRoom(c.token, userInfo: user, userVisibility: !invisible, roomConfig: settings)
         guard status == 0 else { throw VoiceError("RTC 入房失败（\(status)）") }
     }
 
+    private func connectAgora(_ c: Credentials) throws {
+        let config = AgoraRtcEngineConfig()
+        config.appId = c.app_id
+        config.channelProfile = .liveBroadcasting
+        config.audioScenario = .gameStreaming
+        let kit = AgoraRtcEngineKit.sharedEngine(with: config, delegate: self)
+        agoraEngine = kit
+        agoraMainChannel = c.channel_id
+        agoraLocalAccount = c.user_id
+
+        kit.enableAudio()
+        kit.setChannelProfile(.liveBroadcasting)
+        kit.setClientRole(.broadcaster)
+        kit.setAudioProfile(.musicStandard)
+        kit.setAudioScenario(.gameStreaming)
+        kit.enableAudioVolumeIndication(200, smooth: 3, reportVad: true)
+        kit.muteLocalAudioStream(true)
+        kit.enableLocalAudio(false)
+        kit.adjustRecordingSignalVolume(Int(micGain))
+        kit.adjustPlaybackSignalVolume(Int(min(max(voiceVolume, 0), 400)))
+        applyAgoraAINS()
+
+        let opts = AgoraRtcChannelMediaOptions()
+        opts.channelProfile = .liveBroadcasting
+        opts.clientRoleType = .broadcaster
+        opts.autoSubscribeAudio = true
+        opts.autoSubscribeVideo = true
+        opts.publishMicrophoneTrack = false
+        opts.publishCameraTrack = false
+
+        let rc: Int32
+        if let numericUID = UInt(c.user_id), numericUID > 0 {
+            rc = kit.joinChannel(byToken: c.token, channelId: c.channel_id, uid: numericUID, mediaOptions: opts, joinSuccess: nil)
+        } else {
+            rc = kit.joinChannel(byToken: c.token, channelId: c.channel_id, userAccount: c.user_id, mediaOptions: opts, joinSuccess: nil)
+        }
+        guard rc == 0 else {
+            AgoraRtcEngineKit.destroy()
+            agoraEngine = nil
+            throw VoiceError("Oopz Agora 入房失败（\(rc)）")
+        }
+    }
+
+    private func connectTRTC(_ c: Credentials) throws {
+        guard let sdkAppID = UInt32(c.app_id), sdkAppID > 0 else {
+            throw VoiceError("Oopz TRTC AppID 无效")
+        }
+        let cloud = TRTCCloud.sharedInstance()
+        trtcCloud = cloud
+        trtcLocalUser = c.user_id
+        cloud.addDelegate(self)
+
+        let params = TRTCParams()
+        params.sdkAppId = sdkAppID
+        params.userId = c.user_id
+        params.userSig = c.token
+        params.role = .anchor
+        if let numRoom = UInt32(c.channel_id), numRoom > 0, String(numRoom) == c.channel_id {
+            params.roomId = numRoom
+        } else {
+            params.roomId = 0
+            params.strRoomId = c.channel_id
+        }
+
+        cloud.enableAudioVolumeEvaluation(200)
+        cloud.muteLocalAudio(true)
+        cloud.setAudioCaptureVolume(Int(min(micGain, 100)))
+        cloud.setAudioPlayoutVolume(Int(min(voiceVolume, 100)))
+        cloud.enterRoom(params, appScene: .audioCall)
+    }
+
     func becomeVisible() throws {
-        guard room?.setUserVisibility(true) == 0 else { throw VoiceError("频道未允许切换到发言状态") }
+        if activeProvider == .volc {
+            guard room?.setUserVisibility(true) == 0 else { throw VoiceError("频道未允许切换到发言状态") }
+        }
     }
 
     func microphone(_ enabled: Bool) throws {
-        guard let room, let engine else { throw VoiceError("语音已断开") }
         gateCloseTimer?.cancel()
         gateCloseTimer = nil
         pttPressed = false
-        if enabled {
-            if let mode = ByteRTCAnsMode(rawValue: ansLevel.rawValue) {
-                _ = engine.setAnsMode(mode)
-            }
-            _ = engine.setCaptureVolume(Int32(micGain))
-            guard engine.startAudioCapture() == 0 else { throw VoiceError("无法启动麦克风") }
-            micActive = true
-            let publishImmediately = (voiceMode == .freeTalk && !voiceGateEnabled)
-            if publishImmediately {
-                guard room.publishStreamAudio(true) == 0 else {
-                    _ = engine.stopAudioCapture()
-                    micActive = false
-                    throw VoiceError("频道未接受语音发布")
+
+        switch activeProvider {
+        case .volc:
+            guard let room, let engine else { throw VoiceError("语音已断开") }
+            if enabled {
+                if let mode = ByteRTCAnsMode(rawValue: ansLevel.rawValue) {
+                    _ = engine.setAnsMode(mode)
                 }
-                transmitting = true
+                _ = engine.setCaptureVolume(Int32(micGain))
+                guard engine.startAudioCapture() == 0 else { throw VoiceError("无法启动麦克风") }
+                micActive = true
+                let publishImmediately = (voiceMode == .freeTalk && !voiceGateEnabled)
+                if publishImmediately {
+                    guard room.publishStreamAudio(true) == 0 else {
+                        _ = engine.stopAudioCapture()
+                        micActive = false
+                        throw VoiceError("频道未接受语音发布")
+                    }
+                    transmitting = true
+                } else {
+                    _ = room.publishStreamAudio(false)
+                    transmitting = false
+                }
             } else {
-                _ = room.publishStreamAudio(false)
+                micActive = false
                 transmitting = false
+                localLevelDB = -100
+                localLinearVolume = 0
+                localVAD = false
+                let published = room.publishStreamAudio(false)
+                let stopped = engine.stopAudioCapture()
+                guard stopped == 0 || published == 0 else { throw VoiceError("关闭麦克风失败，请退出频道") }
             }
-        } else {
-            micActive = false
-            transmitting = false
-            localLevelDB = -100
-            localLinearVolume = 0
-            localVAD = false
-            let published = room.publishStreamAudio(false)
-            let stopped = engine.stopAudioCapture()
-            guard stopped == 0 || published == 0 else { throw VoiceError("关闭麦克风失败，请退出频道") }
+
+        case .agora:
+            guard let agoraEngine else { throw VoiceError("语音已断开") }
+            if enabled {
+                applyAgoraAINS()
+                agoraEngine.adjustRecordingSignalVolume(Int(micGain))
+                agoraEngine.enableLocalAudio(true)
+                micActive = true
+                let publishImmediately = (voiceMode == .freeTalk && !voiceGateEnabled)
+                let opts = AgoraRtcChannelMediaOptions()
+                opts.publishMicrophoneTrack = publishImmediately
+                agoraEngine.muteLocalAudioStream(!publishImmediately)
+                _ = agoraEngine.updateChannel(with: opts)
+                transmitting = publishImmediately
+            } else {
+                micActive = false
+                transmitting = false
+                localLevelDB = -100
+                localLinearVolume = 0
+                localVAD = false
+                let opts = AgoraRtcChannelMediaOptions()
+                opts.publishMicrophoneTrack = false
+                agoraEngine.muteLocalAudioStream(true)
+                _ = agoraEngine.updateChannel(with: opts)
+                agoraEngine.enableLocalAudio(false)
+            }
+
+        case .trtc:
+            guard let trtcCloud else { throw VoiceError("语音已断开") }
+            if enabled {
+                trtcCloud.setAudioCaptureVolume(Int(min(micGain, 100)))
+                trtcCloud.startLocalAudio(.default)
+                micActive = true
+                let publishImmediately = (voiceMode == .freeTalk && !voiceGateEnabled)
+                trtcCloud.muteLocalAudio(!publishImmediately)
+                transmitting = publishImmediately
+            } else {
+                micActive = false
+                transmitting = false
+                localLevelDB = -100
+                localLinearVolume = 0
+                localVAD = false
+                trtcCloud.muteLocalAudio(true)
+                trtcCloud.stopLocalAudio()
+            }
         }
         changed()
     }
 
     func setMuted(_ muted: Bool) throws {
-        guard engine?.setPlaybackVolume(muted ? 0 : 100) == 0 else { throw VoiceError("播放音量设置失败") }
+        isMutedPlayback = muted
+        switch activeProvider {
+        case .volc:
+            guard engine?.setPlaybackVolume(muted ? 0 : 100) == 0 else { throw VoiceError("播放音量设置失败") }
+        case .agora:
+            guard let agoraEngine else { throw VoiceError("语音已断开") }
+            agoraEngine.muteAllRemoteAudioStreams(muted)
+            if !muted {
+                agoraEngine.adjustPlaybackSignalVolume(Int(min(max(voiceVolume, 0), 400)))
+            }
+        case .trtc:
+            guard let trtcCloud else { throw VoiceError("语音已断开") }
+            trtcCloud.muteAllRemoteAudio(muted)
+            if !muted {
+                trtcCloud.setAudioPlayoutVolume(Int(min(max(voiceVolume, 0), 100)))
+            }
+        }
     }
 
     func setFillScreen(_ fill: Bool) {
         guard fillScreen != fill else { return }
         fillScreen = fill
-        if let stream = selected, let engine {
-            let canvas = ByteRTCVideoCanvas()
-            canvas.view = surface
-            canvas.renderMode = fill ? .hidden : .fit
-            _ = engine.setRemoteVideoCanvas(stream, withCanvas: canvas)
-        }
+        rebindVideoCanvas()
         changed()
     }
 
-    func select(_ stream: String?, retry: Bool = false) {
+    // Re-binds the active video renderer to `surface` once it is mounted in a UIWindow with valid bounds,
+    // or after inline <-> fullscreen transitions / foreground recovery.
+    func rebindVideoCanvas() {
+        guard let stream = selected else { return }
+        guard surface.window != nil, surface.bounds.width > 1, surface.bounds.height > 1 else { return }
+        switch activeProvider {
+        case .volc:
+            guard let engine else { return }
+            let canvas = ByteRTCVideoCanvas()
+            canvas.view = surface
+            canvas.renderMode = fillScreen ? .hidden : .fit
+            _ = engine.setRemoteVideoCanvas(stream, withCanvas: canvas)
+        case .agora:
+            guard let agoraEngine else { return }
+            if agoraWatchExJoined, let conn = agoraWatchConn, agoraWatchRemoteUID > 0 {
+                let canvas = AgoraRtcVideoCanvas()
+                canvas.uid = agoraWatchRemoteUID
+                canvas.view = surface
+                canvas.renderMode = fillScreen ? .hidden : .fit
+                agoraEngine.setupRemoteVideoEx(canvas, connection: conn)
+            } else if agoraMainWatchUID > 0 {
+                let canvas = AgoraRtcVideoCanvas()
+                canvas.uid = agoraMainWatchUID
+                canvas.view = surface
+                canvas.renderMode = fillScreen ? .hidden : .fit
+                agoraEngine.setupRemoteVideo(canvas)
+            }
+        case .trtc:
+            guard let trtcCloud, let targetUID = trtcActiveSubWatchUser else { return }
+            let rp = TRTCRenderParams()
+            rp.fillMode = fillScreen ? .fill : .fit
+            rp.rotation = ._0
+            trtcCloud.setRemoteRenderParams(targetUID, streamType: .sub, params: rp)
+            trtcCloud.startRemoteView(targetUID, streamType: .sub, view: surface)
+        }
+    }
+
+    func handleForegroundResume() {
+        guard selected != nil else { return }
+        rebindVideoCanvas()
+        if activeProvider == .volc, let stream = selected, screens[stream] != nil {
+            // If video had stalled in background, rebind and ensure subscription stays healthy.
+            if videoStatusText != nil {
+                select(stream, retry: true)
+            }
+        }
+    }
+
+    // MARK: - Unified Screen Share Selection
+
+    private func cancelVideoTimers() {
         firstFrameTimer?.cancel()
         firstFrameTimer = nil
         freezeTimer?.cancel()
         freezeTimer = nil
+        pendingSubscribeWork?.cancel()
+        pendingSubscribeWork = nil
+    }
+
+    private func clearGracePublisher() {
+        graceTimer?.cancel()
+        graceTimer = nil
+        gracePublisher = nil
+    }
+
+    func select(_ stream: String?, retry: Bool = false, attempt: Int = 0) {
+        cancelVideoTimers()
+        if stream == nil {
+            clearGracePublisher()
+        }
+        selectGeneration &+= 1
+        let gen = selectGeneration
+
+        switch activeProvider {
+        case .volc:
+            selectVolc(stream, retry: retry, attempt: attempt, gen: gen)
+        case .agora:
+            selectAgoraMain(stream, gen: gen)
+        case .trtc:
+            selectTRTC(stream, gen: gen)
+        }
+    }
+
+    private func selectVolc(_ stream: String?, retry: Bool, attempt: Int, gen: UInt64) {
         guard let room, let engine else { return }
-        if let old = selected {
+        let previous = selected
+        if let old = previous {
             _ = engine.setRemoteVideoCanvas(old, withCanvas: nil)
             _ = room.subscribeStreamVideo(old, subscribe: false)
         }
         selected = nil
-        if let stream, screens[stream] != nil {
+        videoStatusText = nil
+
+        guard let stream, screens[stream] != nil else {
+            syncAudio()
+            changed()
+            return
+        }
+
+        selected = stream
+        videoStatusText = attempt > 0 ? "正在重连共享画面（第 \(attempt) 次）..." : "正在接收共享画面..."
+        syncAudio()
+        changed()
+
+        let performSubscribe: () -> Void = { [weak self] in
+            guard let self, self.selectGeneration == gen,
+                  self.activeProvider == .volc,
+                  let room = self.room, let engine = self.engine,
+                  self.screens[stream] != nil else { return }
             let canvas = ByteRTCVideoCanvas()
-            canvas.view = surface
-            canvas.renderMode = fillScreen ? .hidden : .fit
+            canvas.view = self.surface
+            canvas.renderMode = self.fillScreen ? .hidden : .fit
             if engine.setRemoteVideoCanvas(stream, withCanvas: canvas) == 0 &&
                 room.subscribeStreamVideo(stream, subscribe: true) == 0 {
-                selected = stream
+                let waitSeconds: Double = attempt == 0 ? 6 : (attempt == 1 ? 8 : 10)
                 let timer = DispatchWorkItem { [weak self] in
-                    guard let self, self.selected == stream else { return }
-                    if retry {
-                        self.warning("尚未收到共享画面，请检查网络或重新订阅")
-                    } else { self.select(stream, retry: true) }
+                    guard let self, self.selectGeneration == gen, self.selected == stream else { return }
+                    if attempt < 3 {
+                        self.select(stream, retry: true, attempt: attempt + 1)
+                    } else {
+                        self.videoStatusText = "暂未收到画面，可点击「重连画面」重试"
+                        self.warning("尚未收到共享画面，请检查网络或点击重连画面")
+                        self.changed()
+                    }
                 }
-                firstFrameTimer = timer
-                DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timer)
+                self.firstFrameTimer = timer
+                DispatchQueue.main.asyncAfter(deadline: .now() + waitSeconds, execute: timer)
             } else {
                 _ = engine.setRemoteVideoCanvas(stream, withCanvas: nil)
-                warning("共享画面订阅失败，请重新选择")
+                self.selected = nil
+                self.videoStatusText = nil
+                self.warning("共享画面订阅失败，请重新选择")
+                self.syncAudio()
+                self.changed()
             }
         }
-        syncAudio()
+
+        // When re-subscribing the same stream (retry/reconnect), give VolcEngineRTC a brief
+        // 180ms gap between unsubscribe and subscribe so it never coalesces/drops the resubscribe.
+        if previous == stream || retry {
+            let work = DispatchWorkItem(block: performSubscribe)
+            pendingSubscribeWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+        } else {
+            performSubscribe()
+        }
+    }
+
+    private func stopAgoraWatchInternal() {
+        if let conn = agoraWatchConn, let agoraEngine {
+            if agoraWatchRemoteUID > 0 {
+                let clear = AgoraRtcVideoCanvas()
+                clear.uid = agoraWatchRemoteUID
+                clear.view = nil
+                agoraEngine.setupRemoteVideoEx(clear, connection: conn)
+            }
+            agoraEngine.leaveChannelEx(conn, leaveChannelBlock: nil)
+        }
+        if agoraMainWatchUID > 0, let agoraEngine {
+            let clear = AgoraRtcVideoCanvas()
+            clear.uid = agoraMainWatchUID
+            clear.view = nil
+            agoraEngine.setupRemoteVideo(clear)
+        }
+        agoraWatchConn = nil
+        agoraWatchProxy = nil
+        agoraWatchRemoteUID = 0
+        agoraWatchExJoined = false
+        agoraMainWatchUID = 0
+    }
+
+    private func selectAgoraMain(_ stream: String?, gen: UInt64) {
+        stopAgoraWatchInternal()
+        selected = nil
+        videoStatusText = nil
+        guard let stream, let agoraEngine else {
+            changed()
+            return
+        }
+        let targetUID = resolveAgoraUID(for: stream)
+        guard targetUID > 0 else {
+            warning("未能解析 Oopz 主播视频 UID")
+            changed()
+            return
+        }
+        agoraEngine.enableVideo()
+        agoraEngine.muteRemoteVideoStream(targetUID, mute: false)
+        agoraMainWatchUID = targetUID
+        selected = stream
+        videoStatusText = "正在接收 Oopz 共享画面..."
+        let canvas = AgoraRtcVideoCanvas()
+        canvas.uid = targetUID
+        canvas.view = surface
+        canvas.renderMode = fillScreen ? .hidden : .fit
+        agoraEngine.setupRemoteVideo(canvas)
+
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self, self.selectGeneration == gen, self.selected == stream else { return }
+            self.videoStatusText = "暂未收到画面，可点击「重连画面」重试"
+            self.changed()
+        }
+        firstFrameTimer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timer)
+        changed()
+    }
+
+    func selectOopzAgoraWatchEx(streamID: String, publisher: String, token: String, roomID: String,
+                                localUID: UInt, anchorUID: UInt) {
+        guard activeProvider == .agora, let agoraEngine else { return }
+        cancelVideoTimers()
+        stopAgoraWatchInternal()
+        selectGeneration &+= 1
+        let gen = selectGeneration
+
+        screens[streamID] = publisher
+        selected = streamID
+        videoStatusText = "正在连接 Oopz 共享通道..."
+        agoraEngine.enableVideo()
+
+        let conn = AgoraRtcConnection()
+        conn.channelId = roomID
+        conn.localUid = localUID
+
+        let proxy = AgoraWatchProxy()
+        proxy.onUserJoined = { [weak self] uid in
+            DispatchQueue.main.async {
+                guard let self, self.selectGeneration == gen, self.agoraWatchExJoined else { return }
+                if self.agoraWatchRemoteUID == 0 && uid != localUID && roomID != self.agoraMainChannel {
+                    self.bindAgoraExRemoteVideo(uid: uid, conn: conn)
+                }
+            }
+        }
+        proxy.onRemoteVideoState = { [weak self] uid, state, _ in
+            DispatchQueue.main.async {
+                guard let self, self.selectGeneration == gen, self.agoraWatchExJoined else { return }
+                guard uid != localUID else { return }
+                if state == .starting || state == .decoding {
+                    if self.agoraWatchRemoteUID == 0 || self.agoraWatchRemoteUID == uid || roomID != self.agoraMainChannel {
+                        self.bindAgoraExRemoteVideo(uid: uid, conn: conn)
+                    }
+                    if state == .decoding {
+                        self.firstFrameTimer?.cancel()
+                        self.firstFrameTimer = nil
+                        self.videoStatusText = nil
+                        self.changed()
+                    }
+                } else if state == .failed && (self.agoraWatchRemoteUID == 0 || self.agoraWatchRemoteUID == uid) {
+                    self.videoStatusText = "Oopz 共享画面接收异常，可点击重连"
+                    self.changed()
+                }
+            }
+        }
+        proxy.onConnectionChanged = { [weak self] state, _ in
+            DispatchQueue.main.async {
+                guard let self, self.selectGeneration == gen, self.agoraWatchExJoined else { return }
+                if state == .failed {
+                    self.videoStatusText = "Oopz 共享通道连接失败，请重连"
+                    self.changed()
+                }
+            }
+        }
+
+        let opts = AgoraRtcChannelMediaOptions()
+        opts.channelProfile = .liveBroadcasting
+        opts.clientRoleType = .audience
+        opts.autoSubscribeVideo = true
+        opts.autoSubscribeAudio = sharedSound && (roomID != agoraMainChannel)
+        opts.publishMicrophoneTrack = false
+        opts.publishCameraTrack = false
+
+        let rc = agoraEngine.joinChannelEx(byToken: token, connection: conn, delegate: proxy, mediaOptions: opts, joinSuccess: nil)
+        if rc == 0 {
+            agoraWatchConn = conn
+            agoraWatchProxy = proxy
+            agoraWatchExJoined = true
+            if anchorUID > 0 {
+                bindAgoraExRemoteVideo(uid: anchorUID, conn: conn)
+            }
+            let timer = DispatchWorkItem { [weak self] in
+                guard let self, self.selectGeneration == gen, self.selected == streamID else { return }
+                if self.videoStatusText != nil {
+                    self.videoStatusText = "尚未收到画面，可点击「重连画面」重试"
+                    self.changed()
+                }
+            }
+            firstFrameTimer = timer
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: timer)
+        } else {
+            selected = nil
+            videoStatusText = nil
+            warning("连接 Oopz 屏幕共享失败（Agora \(rc)）")
+        }
+        changed()
+    }
+
+    private func bindAgoraExRemoteVideo(uid: UInt, conn: AgoraRtcConnection) {
+        guard let agoraEngine else { return }
+        agoraWatchRemoteUID = uid
+        let canvas = AgoraRtcVideoCanvas()
+        canvas.uid = uid
+        canvas.view = surface
+        canvas.renderMode = fillScreen ? .hidden : .fit
+        agoraEngine.setupRemoteVideoEx(canvas, connection: conn)
+        if conn.channelId != agoraMainChannel {
+            let vol = sharedSound ? Int32(min(max(shareVolume, 0), 400)) : 0
+            agoraEngine.adjustUserPlaybackSignalVolumeEx(uid, volume: vol, connection: conn)
+        }
+    }
+
+    private func selectTRTC(_ stream: String?, gen: UInt64) {
+        if let prev = trtcActiveSubWatchUser {
+            trtcCloud?.stopRemoteView(prev, streamType: .sub)
+            trtcActiveSubWatchUser = nil
+        }
+        selected = nil
+        videoStatusText = nil
+        guard let stream, let trtcCloud else {
+            changed()
+            return
+        }
+        let targetUID = stream.hasPrefix("oopz-watch:") ? String(stream.dropFirst("oopz-watch:".count)) : stream
+        selected = stream
+        trtcActiveSubWatchUser = targetUID
+        videoStatusText = "正在接收 Oopz 共享画面..."
+        let rp = TRTCRenderParams()
+        rp.fillMode = fillScreen ? .fill : .fit
+        rp.rotation = ._0
+        trtcCloud.setRemoteRenderParams(targetUID, streamType: .sub, params: rp)
+        trtcCloud.startRemoteView(targetUID, streamType: .sub, view: surface)
+
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self, self.selectGeneration == gen, self.selected == stream else { return }
+            self.videoStatusText = nil
+            self.changed()
+        }
+        firstFrameTimer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: timer)
         changed()
     }
 
     func syncAudio() {
-        guard let room else { return }
-        var wanted = Set(voiceTracks.keys)
-        if sharedSound, let selected, let publisher = screens[selected] {
-            wanted.formUnion(screenAudio.compactMap { $0.value == publisher ? $0.key : nil })
-        }
-        for id in subscribedAudio.subtracting(wanted) {
-            _ = room.subscribeStreamAudio(id, subscribe: false)
-            subscribedAudio.remove(id)
-        }
-        for id in wanted.subtracting(subscribedAudio) {
-            if room.subscribeStreamAudio(id, subscribe: true) == 0 {
-                subscribedAudio.insert(id)
-                applyVolume(id)
+        switch activeProvider {
+        case .volc:
+            guard let room else { return }
+            var wanted = Set(voiceTracks.keys)
+            if sharedSound, let selected, let publisher = screens[selected] {
+                wanted.formUnion(screenAudio.compactMap { $0.value == publisher ? $0.key : nil })
             }
+            for id in subscribedAudio.subtracting(wanted) {
+                _ = room.subscribeStreamAudio(id, subscribe: false)
+                subscribedAudio.remove(id)
+            }
+            for id in wanted.subtracting(subscribedAudio) {
+                if room.subscribeStreamAudio(id, subscribe: true) == 0 {
+                    subscribedAudio.insert(id)
+                    applyVolume(id)
+                }
+            }
+        case .agora:
+            guard agoraWatchExJoined, let conn = agoraWatchConn, conn.channelId != agoraMainChannel, let agoraEngine else { return }
+            let opts = AgoraRtcChannelMediaOptions()
+            opts.autoSubscribeAudio = sharedSound
+            agoraEngine.updateChannelEx(with: opts, connection: conn)
+            if agoraWatchRemoteUID > 0 {
+                let vol = sharedSound ? Int32(min(max(shareVolume, 0), 400)) : 0
+                agoraEngine.adjustUserPlaybackSignalVolumeEx(agoraWatchRemoteUID, volume: vol, connection: conn)
+            }
+        case .trtc:
+            break
         }
     }
 
     func disconnect() {
+        sessionToken = UUID()
+        cancelVideoTimers()
+        clearGracePublisher()
         gateCloseTimer?.cancel()
         gateCloseTimer = nil
+
+        // Volc teardown
         room?.delegate = nil
-        select(nil)
+        if let old = selected, activeProvider == .volc {
+            _ = engine?.setRemoteVideoCanvas(old, withCanvas: nil)
+            _ = room?.subscribeStreamVideo(old, subscribe: false)
+        }
         _ = engine?.stopAudioCapture()
         _ = room?.leave()
         room?.destroy()
         room = nil
         if engine != nil { ByteRTCEngine.destroyRTCEngine() }
         engine = nil
+
+        // Agora teardown
+        stopAgoraWatchInternal()
+        if let agoraEngine {
+            agoraEngine.leaveChannel(nil)
+            AgoraRtcEngineKit.destroy()
+            self.agoraEngine = nil
+        }
+        agoraMainChannel = ""
+        agoraLocalAccount = ""
+        agoraUIDToAccount.removeAll()
+        agoraAccountToUID.removeAll()
+
+        // TRTC teardown
+        if let trtcCloud {
+            if let prev = trtcActiveSubWatchUser {
+                trtcCloud.stopRemoteView(prev, streamType: .sub)
+                trtcActiveSubWatchUser = nil
+            }
+            trtcCloud.stopLocalAudio()
+            trtcCloud.exitRoom()
+            trtcCloud.removeDelegate(self)
+            self.trtcCloud = nil
+        }
+        trtcLocalUser = ""
+
         voiceTracks.removeAll()
         subscribedAudio.removeAll()
         screenAudio.removeAll()
         screens.removeAll()
         speakingUsers.removeAll()
+        selected = nil
+        videoStatusText = nil
         sharedSound = true
         fillScreen = false
         micActive = false
         transmitting = false
         pttPressed = false
+        isMutedPlayback = false
         localLevelDB = -100
         localLinearVolume = 0
         localVAD = false
+    }
+
+    // MARK: - VolcEngineRTC Delegates
+
+    func rtcEngine(_ engine: ByteRTCEngine, onFirstRemoteVideoFrameRendered streamId: String,
+                   info: ByteRTCStreamInfo, withFrameInfo frameInfo: ByteRTCVideoFrameInfo) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.engine === engine, self.selected == streamId else { return }
+            self.firstFrameTimer?.cancel()
+            self.firstFrameTimer = nil
+            self.freezeTimer?.cancel()
+            self.freezeTimer = nil
+            if self.videoStatusText != nil {
+                self.videoStatusText = nil
+                self.changed()
+            }
+        }
+    }
+
+    func rtcEngine(_ engine: ByteRTCEngine, onRemoteVideoStateChanged streamId: String,
+                   info: ByteRTCStreamInfo, withVideoState state: ByteRTCRemoteVideoState,
+                   withVideoStateReason reason: ByteRTCRemoteVideoStateChangeReason) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.engine === engine, self.selected == streamId else { return }
+            if state.rawValue == 2 { // Decoding
+                self.firstFrameTimer?.cancel()
+                self.firstFrameTimer = nil
+                self.freezeTimer?.cancel()
+                self.freezeTimer = nil
+                if self.videoStatusText != nil {
+                    self.videoStatusText = nil
+                    self.changed()
+                }
+            } else if (state.rawValue == 3 || state.rawValue == 4), // Frozen or Failed
+                      self.freezeTimer == nil, self.firstFrameTimer == nil {
+                self.videoStatusText = "画面卡顿，正在自动恢复..."
+                self.changed()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.selected == streamId else { return }
+                    self.select(streamId, retry: true, attempt: 1)
+                }
+                self.freezeTimer = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
+            }
+        }
+    }
+
+    func rtcEngine(_ engine: ByteRTCEngine, onLocalAudioPropertiesReport audioPropertiesInfos: [ByteRTCLocalAudioPropertiesInfo]) {
+        var maxDB = -100
+        var maxLinear = 0
+        var detectedVAD = false
+        for item in audioPropertiesInfos {
+            let props = item.audioPropertiesInfo
+            if props.nonlinearVolume > maxDB { maxDB = props.nonlinearVolume }
+            if props.linearVolume > maxLinear { maxLinear = props.linearVolume }
+            if props.vad == 1 { detectedVAD = true }
+        }
+        let clampedDB = min(max(maxDB, -100), 0)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.engine === engine else { return }
+            self.updateLocalGate(clampedDB: clampedDB, linear: maxLinear, vad: detectedVAD)
+        }
+    }
+
+    func rtcEngine(_ engine: ByteRTCEngine, onRemoteAudioPropertiesReport audioPropertiesInfos: [ByteRTCRemoteAudioPropertiesInfo],
+                   totalRemoteVolume: Int) {
+        var nextSpeaking = Set<String>()
+        for item in audioPropertiesInfos {
+            let props = item.audioPropertiesInfo
+            if props.linearVolume >= 18 || props.nonlinearVolume >= -48 {
+                let uid = item.streamInfo.userId
+                if !uid.isEmpty { nextSpeaking.insert(uid) }
+            }
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.engine === engine else { return }
+            if self.speakingUsers != nextSpeaking {
+                self.speakingUsers = nextSpeaking
+                self.changed()
+            }
+        }
     }
 
     private func receive(_ sender: ByteRTCRoom, _ work: @escaping (Media) -> Void) {
@@ -466,6 +1135,10 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
         receive(rtcRoom) { media in
             if state == 0 {
                 media.syncAudio()
+                // On silent reconnect, re-subscribe active screen video if still available.
+                if let active = media.selected, media.screens[active] != nil {
+                    media.select(active, retry: true)
+                }
                 media.joined()
             } else if state < 0 {
                 media.failed(state, "RTC 连接已结束（\(state)）")
@@ -478,11 +1151,31 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
         guard info.isScreen || info.streamIndex == 1 else { return }
         let publisher = info.userId
         receive(rtcRoom) { media in
-            if isPublish { media.screens[id] = publisher }
-            else {
+            if isPublish {
+                let wasSelected = (media.selected == id)
+                media.screens[id] = publisher
+                if wasSelected {
+                    // Sharer restarted on the same stream ID; re-subscribe cleanly.
+                    media.select(id, retry: true)
+                } else if media.selected == nil, media.gracePublisher == publisher {
+                    media.clearGracePublisher()
+                    media.select(id)
+                }
+            } else {
                 media.screens.removeValue(forKey: id)
-                if media.selected == id { media.select(nil) }
+                if media.selected == id {
+                    // Keep a 6s grace window so if the sharer switches window / restarts, viewing resumes automatically.
+                    media.select(nil)
+                    media.gracePublisher = publisher
+                    let work = DispatchWorkItem { [weak media] in
+                        media?.gracePublisher = nil
+                        media?.graceTimer = nil
+                    }
+                    media.graceTimer = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: work)
+                }
             }
+            media.syncAudio()
             media.changed()
         }
     }
@@ -518,17 +1211,39 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
 
     func rtcRoom(_ rtcRoom: ByteRTCRoom, onVideoSubscribeStateChanged streamId: String,
                  info: ByteRTCStreamInfo, state: ByteRTCSubscribeState, reason: ByteRTCSubscribeStateChangeReason) {
-        guard state.rawValue == 1, reason.rawValue >= 4 else { return }
         receive(rtcRoom) { media in
             guard media.selected == streamId else { return }
-            media.select(nil)
-            media.warning("共享画面订阅失败（\(reason.rawValue)）")
+            if state.rawValue == 0 { // Subscribed
+                return
+            }
+            // Reason 4 (StreamFailed5xx) and 5 (StreamFailed404) are transient: SDK auto-retries.
+            // Do NOT tear down `selected` immediately; let our recovery timer handle persistent stalls.
+            if reason.rawValue == 4 || reason.rawValue == 5 {
+                if media.videoStatusText == nil {
+                    media.videoStatusText = "共享流波动，正在恢复..."
+                    media.changed()
+                }
+                if media.firstFrameTimer == nil && media.freezeTimer == nil {
+                    let work = DispatchWorkItem { [weak media] in
+                        guard let media, media.selected == streamId else { return }
+                        media.select(streamId, retry: true, attempt: 1)
+                    }
+                    media.freezeTimer = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
+                }
+                return
+            }
+            // Permanent errors (6 = OverStreamSubscribeLimit, 7 = NoSubscribePermission)
+            if reason.rawValue >= 6 {
+                media.select(nil)
+                media.warning("共享画面订阅失败（\(reason.rawValue)）")
+            }
         }
     }
 
     func rtcRoom(_ rtcRoom: ByteRTCRoom, onAudioSubscribeStateChanged streamId: String,
                  info: ByteRTCStreamInfo, state: ByteRTCSubscribeState, reason: ByteRTCSubscribeStateChangeReason) {
-        guard state.rawValue == 1, reason.rawValue >= 4 else { return }
+        guard state.rawValue == 1, reason.rawValue >= 6 else { return }
         receive(rtcRoom) { media in
             guard media.subscribedAudio.remove(streamId) != nil else { return }
             media.warning("音轨订阅失败（\(reason.rawValue)）")
@@ -544,6 +1259,238 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate {
             if let id = media.selected, media.screens[id] == nil { media.select(nil) }
             media.syncAudio()
             media.changed()
+        }
+    }
+
+    // MARK: - AgoraRtcEngineDelegate (OOPZ Agora)
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, didJoinChannel channel: String, withUid uid: UInt, elapsed: Int) {
+        let token = sessionToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
+            if !self.agoraLocalAccount.isEmpty {
+                self.agoraUIDToAccount[uid] = self.agoraLocalAccount
+                self.agoraAccountToUID[self.agoraLocalAccount] = uid
+            }
+            self.joined()
+        }
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, didOccurError errorCode: AgoraErrorCode) {
+        let token = sessionToken
+        let code = errorCode.rawValue
+        guard code != 0 else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
+            if code == 109 || code == 110 {
+                self.failed(-1000 - abs(code), "Oopz 语音凭据已失效（Agora \(code)）")
+            }
+        }
+    }
+
+    func rtcEngineRequestToken(_ engine: AgoraRtcEngineKit) {
+        let token = sessionToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
+            self.failed(-1109, "Oopz 语音凭据已过期，请重新加入")
+        }
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, connectionChangedTo state: AgoraConnectionState,
+                   reason: AgoraConnectionChangedReason) {
+        let token = sessionToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
+            if state == .connected {
+                self.joined()
+            } else if state == .failed {
+                let failCode: Int
+                if reason == .reasonTokenExpired { failCode = -1109 }
+                else if reason == .reasonInvalidToken { failCode = -1110 }
+                else { failCode = -1005 }
+                self.failed(failCode, "Oopz Agora 连接断开（\(reason.rawValue)）")
+            }
+        }
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, didUpdatedUserInfo userInfo: AgoraUserInfo, withUid uid: UInt) {
+        let token = sessionToken
+        let account = userInfo.userAccount ?? ""
+        guard !account.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
+            self.agoraUIDToAccount[uid] = account
+            self.agoraAccountToUID[account] = uid
+            let numKey = String(uid)
+            if self.screens[numKey] == numKey {
+                self.screens[numKey] = account
+                self.changed()
+            }
+        }
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, didOfflineOfUid uid: UInt, reason: AgoraUserOfflineReason) {
+        let token = sessionToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
+            let numKey = String(uid)
+            let acct = self.agoraUIDToAccount[uid]
+            self.speakingUsers.remove(numKey)
+            if let acct { self.speakingUsers.remove(acct) }
+            self.screens.removeValue(forKey: numKey)
+            if let acct { self.screens.removeValue(forKey: acct) }
+            if self.agoraMainWatchUID == uid {
+                self.select(nil)
+            }
+            self.changed()
+        }
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, remoteVideoStateChangedOfUid uid: UInt,
+                   state: AgoraVideoRemoteState, reason: AgoraVideoRemoteReason, elapsed: Int) {
+        let token = sessionToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
+            let numKey = String(uid)
+            var publisher = self.agoraUIDToAccount[uid] ?? numKey
+            if publisher == numKey, let info = engine.getUserInfo(byUid: uid, withError: nil),
+               let acct = info.userAccount, !acct.isEmpty {
+                self.agoraUIDToAccount[uid] = acct
+                self.agoraAccountToUID[acct] = uid
+                publisher = acct
+            }
+            if state == .starting || state == .decoding {
+                self.screens[numKey] = publisher
+                if self.agoraMainWatchUID == uid && state == .decoding {
+                    self.firstFrameTimer?.cancel()
+                    self.firstFrameTimer = nil
+                    self.videoStatusText = nil
+                }
+                self.changed()
+            } else if state == .stopped {
+                self.screens.removeValue(forKey: numKey)
+                if self.agoraMainWatchUID == uid {
+                    self.select(nil)
+                }
+                self.changed()
+            }
+        }
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, reportAudioVolumeIndicationOfSpeakers speakers: [AgoraRtcAudioVolumeInfo],
+                   totalVolume: Int) {
+        let token = sessionToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
+            var nextSpeaking = Set<String>()
+            var localVol = 0
+            var localVad = false
+            for sp in speakers {
+                let vol = Int(sp.volume)
+                if sp.uid == 0 {
+                    localVol = vol
+                    localVad = sp.vad != 0
+                } else if vol >= 15 {
+                    let key = self.agoraUIDToAccount[sp.uid] ?? String(sp.uid)
+                    nextSpeaking.insert(key)
+                    nextSpeaking.insert(String(sp.uid))
+                }
+            }
+            let db = localVol <= 0 ? -100 : max(-70, min(0, Int(20.0 * log10(Double(localVol) / 255.0))))
+            self.updateLocalGate(clampedDB: db, linear: localVol, vad: localVad)
+            if self.speakingUsers != nextSpeaking {
+                self.speakingUsers = nextSpeaking
+                self.changed()
+            }
+        }
+    }
+
+    // MARK: - TRTCCloudDelegate (OOPZ TRTC)
+
+    func onEnterRoom(_ result: Int) {
+        let token = sessionToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
+            if result > 0 {
+                self.joined()
+            } else {
+                self.failed(result < 0 ? result : -1000, "Oopz TRTC 入房失败（\(result)）")
+            }
+        }
+    }
+
+    func onError(_ errCode: TXLiteAVError, errMsg: String?, extInfo: [AnyHashable: Any]?) {
+        let token = sessionToken
+        let code = Int(errCode.rawValue)
+        guard code != 0 else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
+            if code == -3320 || code == -100018 || code < -3000 {
+                self.failed(code, errMsg ?? "Oopz TRTC 错误（\(code)）")
+            }
+        }
+    }
+
+    func onExitRoom(_ reason: Int) {
+        let token = sessionToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
+            if reason != 0 {
+                self.failed(-1001, "Oopz TRTC 房间已退出（\(reason)）")
+            }
+        }
+    }
+
+    func onUserSubStreamAvailable(_ userId: String, available: Bool) {
+        let token = sessionToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
+            if available {
+                self.screens[userId] = userId
+            } else {
+                self.screens.removeValue(forKey: userId)
+                if self.trtcActiveSubWatchUser == userId {
+                    self.select(nil)
+                }
+            }
+            self.changed()
+        }
+    }
+
+    func onRemoteUserLeaveRoom(_ userId: String, reason: Int) {
+        let token = sessionToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
+            self.speakingUsers.remove(userId)
+            self.screens.removeValue(forKey: userId)
+            if self.trtcActiveSubWatchUser == userId {
+                self.select(nil)
+            }
+            self.changed()
+        }
+    }
+
+    func onUserVoiceVolume(_ userVolumes: [TRTCVolumeInfo], totalVolume: Int) {
+        let token = sessionToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
+            var nextSpeaking = Set<String>()
+            var localVol = 0
+            for item in userVolumes {
+                let uid = item.userId ?? ""
+                let vol = Int(item.volume)
+                if uid.isEmpty || uid == self.trtcLocalUser {
+                    localVol = vol
+                } else if vol >= 10 {
+                    nextSpeaking.insert(uid)
+                }
+            }
+            let db = localVol <= 0 ? -100 : max(-70, min(0, Int(20.0 * log10(Double(localVol) / 100.0))))
+            self.updateLocalGate(clampedDB: db, linear: localVol * 255 / 100, vad: localVol >= 8)
+            if self.speakingUsers != nextSpeaking {
+                self.speakingUsers = nextSpeaking
+                self.changed()
+            }
         }
     }
 }

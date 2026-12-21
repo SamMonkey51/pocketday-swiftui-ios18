@@ -22,9 +22,17 @@ type mobileRequest struct {
 	PhoneNum     string `json:"phone_num"`
 	Code         string `json:"code"`
 	Password     string `json:"password"`
-	Ticket       string `json:"ticket"`
-	Randstr      string `json:"randstr"`
-	QR           string `json:"qr"`
+	Ticket       string   `json:"ticket"`
+	Randstr      string   `json:"randstr"`
+	QR           string   `json:"qr"`
+	UID          string   `json:"uid"`
+	Signature    string   `json:"signature"`
+	DeviceID     string   `json:"device_id"`
+	Stealth      bool     `json:"stealth"`
+	IsInvite     bool     `json:"is_invite"`
+	Anchor       string   `json:"anchor"`
+	OptType      string   `json:"opt_type"`
+	UIDs         []string `json:"uids"`
 }
 
 func mobileCall(req mobileRequest) (any, error) {
@@ -77,6 +85,34 @@ func mobileCall(req mobileRequest) (any, error) {
 			value.(*voiceSession).close()
 		}
 		return true, nil
+	case "oopz_sms_send":
+		return sendOopzSMS(ctx, req.PhoneCode, req.PhoneNum, req.Ticket, req.Randstr, req.DeviceID)
+	case "oopz_sms_login":
+		return loginOopzSMS(ctx, req.PhoneCode, req.PhoneNum, req.Code, req.DeviceID)
+	case "oopz_password_login":
+		return loginOopzPassword(ctx, req.PhoneCode, req.PhoneNum, req.Password, req.DeviceID)
+	case "oopz_qr_create":
+		return createOopzQR(ctx, req.DeviceID)
+	case "oopz_qr_poll":
+		return pollOopzQR(ctx, req.QR, req.DeviceID)
+	case "oopz_qr_cancel":
+		return true, cancelOopzQR(ctx, req.QR, req.DeviceID)
+	case "oopz_stealth":
+		return true, setOopzStealth(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.Stealth)
+	case "oopz_person_infos":
+		return fetchOopzPersonInfos(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.UIDs)
+	case "oopz_areas":
+		return fetchOopzAreas(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID})
+	case "oopz_area_find":
+		return findOopzArea(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.Code, req.IsInvite)
+	case "oopz_channels":
+		return fetchOopzChannels(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.Room)
+	case "oopz_enter":
+		return enterOopzVoiceChannel(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.Room, req.Channel, req.Password, req.RTCOnly)
+	case "oopz_quit":
+		return true, quitOopzVoiceChannel(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.Room, req.Channel)
+	case "oopz_screen_sign":
+		return fetchOopzScreenShareSign(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.OptType, req.Channel, req.Anchor)
 	default:
 		return nil, errors.New("未知操作")
 	}

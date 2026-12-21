@@ -1,0 +1,1768 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/md5"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"net/url"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	defaultOopzGatewayBase    = "https://gateway.oopz.cn"
+	defaultOopzAppVersion     = "91824"
+	defaultOopzClientVersion  = "0.91.824"
+	defaultOopzUserAgent      = "Oopz/0.91.824 (dart:io)"
+	defaultOopzPlatform       = "windows"
+	defaultOopzChannel        = "Windows"
+	defaultOopzWeb            = "false"
+	defaultOopzCaptchaAppID   = "193162446"
+	defaultOopzExpireSeconds  = int64(165600) // 46 hours
+	maxOopzPasswordBytes      = 190
+	maxOopzCaptchaTicketBytes = 3072
+	maxOopzCaptchaRandBytes   = 256
+
+	// Oopz desktop client 0.91.824 sign_v0 PKCS#8 RSA-2048 private key.
+	oopzSignV0Pkcs8Base64 = "MIIEwAIBADANBgkqhkiG9w0BAQEFAASCBKowggSmAgEAAoIBAQDZUy5i4YDEHu91" +
+		"iesehDeVs+n6l+wwitb3jKvzxB525xxInm/nTQczQDJWrQMZH/LZPZHjaEh6YT1E" +
+		"p2WjFAI1haw/SiKAH/HbS+emNaq2pxrO6a4/DymQmQvhz72+7rPF6bT8hjMmu+Ez" +
+		"XhfL5q7m5QVC+XndU9M15nlBy5s5+SUaNAmq6F6gXNhQ6t8pEdQuOUHN/fumiKF7" +
+		"b/vAcMgxsOUyiLGcOaRYJOK/gXwrrxJYXPtkEiAcxvZc3bRiaWp+VbmGe46lBIbH" +
+		"jnSMVGNKcXR7sayhXAQdiK66zipkjR3zEwHsU/oVdHtGtvwRVZx3NwVmmyjZy4g3" +
+		"lyMR2LDPAgMBAAECggEBAKjcUwyNvymkB9fCRCg//5iYZNNLvD+zgXhzmyAbYLhu" +
+		"trFOOhD07wVJelOStveMtXtKtdKGsto0OBDiKLzfzR+dL8s1ZT08lQYaInIo/O5T" +
+		"RSdEtxlURK2P3YWljv+OJa0//FrCQ3hzP3ZURBUwtvG9PategOwSN+iHnewbsg8G" +
+		"MbSeAPFZR/2Jox2pjLNQwLQsQ7CzeH+AwGT4UqRRTnDkKFfC09Lxn4Gi/U8a85r+" +
+		"y5pu4ceWmltk8yhLjDaRf4nXTV+k3bkJlmeKptrKN5QZbdhsP74DX5CRt13woNor" +
+		"t7XOeJUBtlCVDRoId5FYQ0qhly/6tV0Tc7z2ty0lTFECgYEA/1ZuQ4i/kaRGeY2m" +
+		"YlzZHf34X25SW48SicSbCjQ9oVQXWX5nA3ZRwFrsIIiMBvTKn0Hd39qXtzg3RCWZ" +
+		"3qmxXbo0kJJqEpsjifLoIA4kt5EG3wHgR0KFSpfG6+nUl5Bb1dBaI4IzBwXfj1uy" +
+		"46YoRxCIrjPbgBx+Hy75TbpuuEUCgYEA2eOBnbecFwrwnKRqrEqR/xHQNpN51DhF" +
+		"8RNmnc9N7vYKHFl0D0Q7tqWLDP1+2a4gtrqgEMGSIPjqUMAdUCpyqZ8A9YT2vhPg" +
+		"aEIg/n0dczSwzjHOdY6aP5nMnsrcmi9Qfej1JOZfMNhI3sVvIOfa2kIMNhINOTwv" +
+		"76meU0k26AMCgYEA1Vh7YzRUlLWFKTVhC5j21OeK6vn8GIKQA8rhnIIP6MehhuZl" +
+		"3m+zWRzfZUOSdJF+59iaMdusnqt7Cha83V4+U8ks+ItN0+QKqs3qhDYtGbA05Irl" +
+		"wcTkKHJvBFlph4ZYJWwklLzKNBkFNfxxmWMRDmfTPHMZ+Y5VF2shZX/b2V0CgYEA" +
+		"xmqG/jjVy6YKtpqDCaJekQiHsytZJgiYqJAiQlMlhRZI3sgXCE/6kLjvh0TQ3ynS" +
+		"YJRSbu/XQm9p8V8BUp9VC2HgXbRXfYBcOpT9tsH4r5Cr8RkqCaNyk7havb++ZCny" +
+		"ArbBhnjC9pf+w97G9BAvG9JJjHOj1xsYDAdKRk3F0kECgYEArY4tlfMAFln9gqw8" +
+		"UCnK7Yp6weA5SGpq8gCiva34emeK3w+wtnYdc0L8I44HxA4CRZUU7PFlmlXXOPVr" +
+		"6TmXNMiCA3qS6L9zXdWfe3P3vfeG6YLrOmx5qfdCZYWjYxg0YxIsZFM0VVu096oz" +
+		"oD4Lu2Rvhjq0M42QCFpuxdzqVJI="
+
+	// Official Oopz desktop 0.91.824 RSA-2048 OAEP-SHA256 public modulus n (e = 65537).
+	oopzPasswordRsaModulusB64Url = "wf935Evk12yBMDq5u-2WGXG7rI80-WTu5BQXVnMm2HRZWKmOEdjW5XG4WhsbidDF" +
+		"2hhxO4emVqRlEE-EAZ8Ro936fk-oDvuYcLGbe_AUhgkb_uCldl32inF7dYXuONb-" +
+		"eigNSlGjapv8Ef__rFi0srg1dJg7_j8IQBm2RC5Hgd98-7QKokpjZHQmi-WpYAya" +
+		"W7rZk1s6Ac6vZiAAq8HEa-eaEFTeQBcxrgYMwL65FfNFomh3Xvd1tMMtTx-dp4df" +
+		"ARfJB8UHhC8_xsUlHp14KYg4YRq9eRelnM_pV1ZXEAjPCbl6hwEsGrxWz40m-OeV" +
+		"sEZy-XGcoeeZfZ5dbTsicQ"
+
+	oopzSettingsAesKeyB64 = "blkzbXhVeHMxSkNYN3NQNFlyZDVZRGF5WEc2NVRQSHI="
+	oopzSettingsAesIvB64  = "8ypRJNyK5KY4IDb3ZMTekQ=="
+)
+
+var (
+	oopzGatewayBase = defaultOopzGatewayBase
+	oopzSignMethod  atomic.Int32
+	oopzSignKeyOnce sync.Once
+	oopzSignKey     *rsa.PrivateKey
+	oopzSignKeyErr  error
+	oopzPwdKeyOnce  sync.Once
+	oopzPwdKey      *rsa.PublicKey
+	oopzPwdKeyErr   error
+)
+
+type oopzAuth struct {
+	UID       string `json:"uid"`
+	Signature string `json:"signature"`
+	DeviceID  string `json:"device_id"`
+}
+
+type oopzQrCreateResult struct {
+	Code      string `json:"code"`
+	QRContent string `json:"qr_content"`
+	ExpireAt  int64  `json:"expire_at"`
+}
+
+type oopzQrStatusResult struct {
+	Status    string `json:"status"`
+	Confirmed bool   `json:"confirmed"`
+	Expired   bool   `json:"expired"`
+	Cancelled bool   `json:"cancelled"`
+	UID       string `json:"uid,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	Nickname  string `json:"nickname,omitempty"`
+	Avatar    string `json:"avatar,omitempty"`
+	CommonID  string `json:"common_id,omitempty"`
+	Stealth   bool   `json:"stealth"`
+	Message   string `json:"message,omitempty"`
+}
+
+type oopzSmsSendResult struct {
+	Sent            bool   `json:"sent,omitempty"`
+	CaptchaRequired bool   `json:"captcha_required,omitempty"`
+	AppID           string `json:"appid,omitempty"`
+	RemainTime      int    `json:"remain_time,omitempty"`
+	Msg             string `json:"msg,omitempty"`
+}
+
+type oopzLoginResult struct {
+	LoggedIn  bool   `json:"logged_in"`
+	UID       string `json:"uid"`
+	Signature string `json:"signature"`
+	Nickname  string `json:"nickname,omitempty"`
+	Avatar    string `json:"avatar,omitempty"`
+	CommonID  string `json:"common_id,omitempty"`
+	Stealth   bool   `json:"stealth"`
+	DeviceID  string `json:"device_id,omitempty"`
+}
+
+type oopzPersonProfile struct {
+	UID      string `json:"uid"`
+	CommonID string `json:"common_id,omitempty"`
+	Nickname string `json:"nickname,omitempty"`
+	Avatar   string `json:"avatar,omitempty"`
+}
+
+type oopzArea struct {
+	AreaID    string `json:"area_id"`
+	Code      string `json:"code,omitempty"`
+	Name      string `json:"name"`
+	Avatar    string `json:"avatar,omitempty"`
+	Owner     string `json:"owner,omitempty"`
+	GroupID   string `json:"group_id,omitempty"`
+	GroupName string `json:"group_name,omitempty"`
+}
+
+type oopzChannelMember struct {
+	UserID        string `json:"user_id"`
+	CommonID      string `json:"common_id,omitempty"`
+	Nickname      string `json:"nickname"`
+	Avatar        string `json:"avatar,omitempty"`
+	MicMuted      bool   `json:"mic_muted"`
+	SpeakerMuted  bool   `json:"speaker_muted"`
+	ScreenSharing bool   `json:"screen_sharing"`
+	Stealth       bool   `json:"stealth"`
+}
+
+type oopzChannel struct {
+	ChannelID   string              `json:"channel_id"`
+	Name        string              `json:"name"`
+	Type        string              `json:"type"`
+	GroupID     string              `json:"group_id,omitempty"`
+	HasPassword bool                `json:"has_password"`
+	Count       int                 `json:"count"`
+	Members     []oopzChannelMember `json:"members"`
+}
+
+type oopzEnterVoiceResult struct {
+	AreaID        string `json:"area_id"`
+	ChannelID     string `json:"channel_id"`
+	RoomID        string `json:"room_id"`
+	Provider      string `json:"provider"`
+	Supplier      string `json:"supplier"`
+	AppID         string `json:"app_id"`
+	Token         string `json:"token"`
+	UserID        string `json:"user_id"`
+	PID           string `json:"pid"`
+	ExpireSeconds int64  `json:"expire_seconds"`
+	ExpireAt      int64  `json:"expire_at"`
+	ChannelExited bool   `json:"channel_exited"`
+}
+
+type oopzScreenShareSignResult struct {
+	Sign    string `json:"sign"`
+	SignPID string `json:"sign_pid"`
+	RoomID  string `json:"room_id"`
+}
+
+func oopzGenerateUUIDv4() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func oopzMD5Hex(s string) string {
+	sum := md5.Sum([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func oopzTokenSuffix(token string, n int) string {
+	if token == "" || n <= 0 {
+		return ""
+	}
+	if len(token) >= n {
+		return token[len(token)-n:]
+	}
+	return token
+}
+
+func parseOopzCheckMethod(header string) (int, bool) {
+	s := strings.TrimSpace(header)
+	if s == "" {
+		return 0, false
+	}
+	parseRange := func(sub string) (int, bool) {
+		if sub == "" {
+			return 0, false
+		}
+		v, err := strconv.Atoi(sub)
+		if err != nil || v < 0 || v > 4 {
+			return 0, false
+		}
+		return v, true
+	}
+	if len(s) >= 7 {
+		if m, ok := parseRange(s[1:4]); ok {
+			return m, true
+		}
+	}
+	return parseRange(s)
+}
+
+func oopzLoadSignKey() (*rsa.PrivateKey, error) {
+	oopzSignKeyOnce.Do(func() {
+		der, err := base64.StdEncoding.DecodeString(oopzSignV0Pkcs8Base64)
+		if err != nil {
+			oopzSignKeyErr = err
+			return
+		}
+		key, err := x509.ParsePKCS8PrivateKey(der)
+		if err != nil {
+			oopzSignKeyErr = err
+			return
+		}
+		rsaKey, ok := key.(*rsa.PrivateKey)
+		if !ok {
+			oopzSignKeyErr = errors.New("oopz sign_v0 key is not RSA")
+			return
+		}
+		oopzSignKey = rsaKey
+	})
+	return oopzSignKey, oopzSignKeyErr
+}
+
+func oopzSignV0(path, body, timeStr string) (string, error) {
+	key, err := oopzLoadSignKey()
+	if err != nil {
+		return "", err
+	}
+	msg := oopzMD5Hex(path+body) + timeStr
+	digest := sha256.Sum256([]byte(msg))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(sig), nil
+}
+
+func oopzSignRequest(method int, path, body, reqID, signature, appVer, timeStr, uid string) (string, error) {
+	switch method {
+	case 1:
+		return oopzMD5Hex(body + path + reqID + "20230808" + oopzTokenSuffix(signature, 8) + uid + timeStr), nil
+	case 2:
+		inner := oopzMD5Hex(reqID + path + "81504229")
+		return oopzMD5Hex(body + inner + oopzTokenSuffix(signature, 8) + appVer + uid + timeStr), nil
+	case 3:
+		suf := oopzTokenSuffix(signature, 8)
+		return oopzMD5Hex("fkaty" + suf + "fkaty" + body + reqID + path + uid + timeStr), nil
+	case 4:
+		inner := oopzMD5Hex(reqID + path + timeStr)
+		suf := oopzTokenSuffix(signature, 28)
+		return oopzMD5Hex("20200670" + suf + appVer + body + "20200670" + uid + inner), nil
+	default:
+		return oopzSignV0(path, body, timeStr)
+	}
+}
+
+func decodeBase64Flexible(input string) ([]byte, error) {
+	var b strings.Builder
+	b.Grow(len(input) + 4)
+	for i := 0; i < len(input); i++ {
+		c := input[i]
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '-':
+			b.WriteByte('+')
+		case '_':
+			b.WriteByte('/')
+		default:
+			b.WriteByte(c)
+		}
+	}
+	s := b.String()
+	for len(s)%4 != 0 {
+		s += "="
+	}
+	return base64.StdEncoding.DecodeString(s)
+}
+
+func encryptOopzPassword(password string) (string, error) {
+	if password == "" {
+		return "", errors.New("密码不能为空")
+	}
+	if len(password) > maxOopzPasswordBytes {
+		return "", errors.New("密码长度超过安全加密上限")
+	}
+	oopzPwdKeyOnce.Do(func() {
+		modBytes, err := decodeBase64Flexible(oopzPasswordRsaModulusB64Url)
+		if err != nil || len(modBytes) != 256 {
+			oopzPwdKeyErr = errors.New("Oopz 密码加密公钥无效")
+			return
+		}
+		n := new(big.Int).SetBytes(modBytes)
+		oopzPwdKey = &rsa.PublicKey{N: n, E: 65537}
+	})
+	if oopzPwdKeyErr != nil {
+		return "", oopzPwdKeyErr
+	}
+	cipherBytes, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, oopzPwdKey, []byte(password), nil)
+	if err != nil {
+		return "", errors.New("加密 Oopz 密码失败")
+	}
+	return base64.StdEncoding.EncodeToString(cipherBytes), nil
+}
+
+func decryptOopzSettingsAes(encodedB64 string) ([]byte, error) {
+	if encodedB64 == "" || len(encodedB64) > (2<<20) {
+		return nil, errors.New("Oopz 配置密文无效")
+	}
+	cipherBytes, err := decodeBase64Flexible(encodedB64)
+	if err != nil || len(cipherBytes) == 0 || len(cipherBytes)%aes.BlockSize != 0 {
+		return nil, errors.New("Oopz 配置密文长度无效")
+	}
+	key, err1 := decodeBase64Flexible(oopzSettingsAesKeyB64)
+	iv, err2 := decodeBase64Flexible(oopzSettingsAesIvB64)
+	if err1 != nil || len(key) != 32 || err2 != nil || len(iv) != aes.BlockSize {
+		return nil, errors.New("Oopz 配置解密密钥无效")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	plain := make([]byte, len(cipherBytes))
+	cipher.NewCBCDecrypter(block, iv).CryptBlocks(plain, cipherBytes)
+	pad := int(plain[len(plain)-1])
+	if pad <= 0 || pad > aes.BlockSize || pad > len(plain) {
+		return nil, errors.New("Oopz 配置解密填充无效")
+	}
+	for i := len(plain) - pad; i < len(plain); i++ {
+		if int(plain[i]) != pad {
+			return nil, errors.New("Oopz 配置解密填充校验失败")
+		}
+	}
+	return plain[:len(plain)-pad], nil
+}
+
+func oopzMarshalCompact(v any) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return "{}"
+	}
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+func oopzFindCI(obj map[string]any, key string) (any, bool) {
+	if obj == nil {
+		return nil, false
+	}
+	if v, ok := obj[key]; ok {
+		return v, true
+	}
+	for k, v := range obj {
+		if strings.EqualFold(k, key) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+func oopzScalarString(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(x)
+	case json.Number:
+		return strings.TrimSpace(x.String())
+	case float64:
+		if x == float64(int64(x)) {
+			return strconv.FormatInt(int64(x), 10)
+		}
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case int:
+		return strconv.Itoa(x)
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	default:
+		return ""
+	}
+}
+
+func oopzFirstString(obj map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := oopzFindCI(obj, k); ok {
+			if s := oopzScalarString(v); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func oopzFirstInt64(obj map[string]any, fallback int64, keys ...string) int64 {
+	for _, k := range keys {
+		v, ok := oopzFindCI(obj, k)
+		if !ok || v == nil {
+			continue
+		}
+		switch x := v.(type) {
+		case json.Number:
+			if n, err := x.Int64(); err == nil {
+				return n
+			}
+			if f, err := x.Float64(); err == nil {
+				return int64(f)
+			}
+		case float64:
+			return int64(x)
+		case int64:
+			return x
+		case int:
+			return int64(x)
+		case string:
+			if n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil {
+				return n
+			}
+		}
+	}
+	return fallback
+}
+
+func oopzFirstBool(obj map[string]any, fallback bool, keys ...string) bool {
+	for _, k := range keys {
+		v, ok := oopzFindCI(obj, k)
+		if !ok || v == nil {
+			continue
+		}
+		switch x := v.(type) {
+		case bool:
+			return x
+		case json.Number:
+			if n, err := x.Int64(); err == nil {
+				return n != 0
+			}
+		case float64:
+			return x != 0
+		case int64:
+			return x != 0
+		case int:
+			return x != 0
+		case string:
+			low := strings.ToLower(strings.TrimSpace(x))
+			switch low {
+			case "true", "1", "yes", "on", "open":
+				return true
+			case "false", "0", "no", "off", "close":
+				return false
+			}
+		}
+	}
+	return fallback
+}
+
+func oopzFirstMap(obj map[string]any, keys ...string) map[string]any {
+	for _, k := range keys {
+		if v, ok := oopzFindCI(obj, k); ok {
+			if m, ok := v.(map[string]any); ok {
+				return m
+			}
+		}
+	}
+	return nil
+}
+
+func oopzFirstSlice(obj map[string]any, keys ...string) []any {
+	for _, k := range keys {
+		if v, ok := oopzFindCI(obj, k); ok {
+			if arr, ok := v.([]any); ok {
+				return arr
+			}
+		}
+	}
+	return nil
+}
+
+func oopzAvatarURL(obj map[string]any, nested map[string]any) string {
+	for _, src := range []map[string]any{obj, nested} {
+		if src == nil {
+			continue
+		}
+		raw := oopzFirstString(src, "avatar", "avatarUrl", "headImg", "icon", "cover", "img")
+		if raw == "" {
+			continue
+		}
+		if strings.HasPrefix(raw, "//") {
+			raw = "https:" + raw
+		}
+		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" && u.User == nil && (u.Scheme == "https" || u.Scheme == "http") {
+			u.Scheme = "https"
+			return u.String()
+		}
+	}
+	return ""
+}
+
+func oopzIsSuccessCode(code string) bool {
+	c := strings.ToLower(strings.TrimSpace(code))
+	return c == "" || c == "0" || c == "200" || c == "ok" || c == "success"
+}
+
+func oopzNormalizeProvider(supplier string) string {
+	upper := strings.ToUpper(strings.TrimSpace(supplier))
+	if strings.HasPrefix(upper, "AG") {
+		return "agora"
+	}
+	if strings.HasPrefix(upper, "TRTC") {
+		return "trtc"
+	}
+	return strings.ToLower(upper)
+}
+
+func requestOopzAPI(ctx context.Context, method, pathAndQuery, body string, auth *oopzAuth, fallbackDeviceID string) (any, int, string, error) {
+	normPath := pathAndQuery
+	if normPath == "" {
+		normPath = "/"
+	} else if normPath[0] != '/' {
+		normPath = "/" + normPath
+	}
+	base := strings.TrimRight(strings.TrimSpace(oopzGatewayBase), "/")
+	if base == "" {
+		base = defaultOopzGatewayBase
+	}
+	fullURL := base + normPath
+
+	devID := fallbackDeviceID
+	uid := ""
+	sig := ""
+	if auth != nil {
+		uid = strings.TrimSpace(auth.UID)
+		sig = strings.TrimSpace(auth.Signature)
+		if strings.TrimSpace(auth.DeviceID) != "" {
+			devID = strings.TrimSpace(auth.DeviceID)
+		}
+	}
+	if devID == "" {
+		devID = oopzGenerateUUIDv4()
+	}
+
+	signMethod := int(oopzSignMethod.Load())
+	if signMethod < 0 || signMethod > 4 {
+		signMethod = 0
+	}
+
+	var lastStatus int
+	var lastCode string
+	for attempt := 0; attempt < 2; attempt++ {
+		reqID := oopzGenerateUUIDv4()
+		timeStr := strconv.FormatInt(time.Now().UnixMilli(), 10)
+		sign, err := oopzSignRequest(signMethod, normPath, body, reqID, sig, defaultOopzAppVersion, timeStr, uid)
+		if err != nil {
+			return nil, 0, "", err
+		}
+
+		var bodyReader io.Reader
+		if method != http.MethodGet && method != http.MethodHead && body != "" {
+			bodyReader = strings.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
+		if err != nil {
+			return nil, 0, "", err
+		}
+		req.Header.Set("Oopz-Request-Id", reqID)
+		req.Header.Set("Oopz-Time", timeStr)
+		req.Header.Set("Oopz-App-Version-Number", defaultOopzAppVersion)
+		req.Header.Set("Oopz-Device-Id", devID)
+		req.Header.Set("Oopz-Web", defaultOopzWeb)
+		req.Header.Set("Oopz-Platform", defaultOopzPlatform)
+		req.Header.Set("Oopz-Channel", defaultOopzChannel)
+		if uid != "" {
+			req.Header.Set("Oopz-Person", uid)
+		}
+		if sig != "" {
+			req.Header.Set("Oopz-Signature", sig)
+		}
+		req.Header.Set("Accept", "*/*")
+		req.Header.Set("Content-Type", "application/json;charset=utf-8")
+		req.Header.Set("Oopz-Sign", sign)
+		req.Header.Set("User-Agent", defaultOopzUserAgent)
+
+		resp, err := accountHTTP.Do(req)
+		if err != nil {
+			return nil, 0, "", errors.New("连接 Oopz 服务失败")
+		}
+		rawBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		lastStatus = resp.StatusCode
+		if newMethod, ok := parseOopzCheckMethod(resp.Header.Get("oopz-check")); ok {
+			oopzSignMethod.Store(int32(newMethod))
+			if attempt == 0 && resp.StatusCode == 428 && newMethod != signMethod {
+				signMethod = newMethod
+				continue
+			}
+		}
+		if readErr != nil {
+			return nil, lastStatus, "", errors.New("读取 Oopz 响应失败")
+		}
+
+		var root any
+		dec := json.NewDecoder(bytes.NewReader(rawBytes))
+		dec.UseNumber()
+		if err := dec.Decode(&root); err != nil {
+			if resp.StatusCode != http.StatusOK {
+				return nil, lastStatus, "", fmt.Errorf("Oopz HTTP %d", resp.StatusCode)
+			}
+			return nil, lastStatus, "", errors.New("解析 Oopz 响应失败")
+		}
+
+		obj, isObj := root.(map[string]any)
+		if !isObj {
+			if resp.StatusCode != http.StatusOK {
+				return nil, lastStatus, "", fmt.Errorf("Oopz HTTP %d", resp.StatusCode)
+			}
+			return root, lastStatus, "", nil
+		}
+
+		msg := oopzFirstString(obj, "message", "msg")
+		code := oopzFirstString(obj, "code")
+		lastCode = code
+		if resp.StatusCode != http.StatusOK {
+			if msg != "" {
+				return nil, lastStatus, code, fmt.Errorf("Oopz HTTP %d: %s", resp.StatusCode, msg)
+			}
+			return nil, lastStatus, code, fmt.Errorf("Oopz HTTP %d", resp.StatusCode)
+		}
+
+		errFlag := false
+		errStr := ""
+		if ev, ok := obj["error"]; ok && ev != nil {
+			switch x := ev.(type) {
+			case bool:
+				errFlag = x
+			case string:
+				errStr = strings.TrimSpace(x)
+				low := strings.ToLower(errStr)
+				if low != "" && low != "false" && low != "0" && low != "ok" && low != "none" {
+					errFlag = true
+				}
+			case json.Number:
+				if n, err := x.Int64(); err == nil && n != 0 {
+					errFlag = true
+				}
+			case float64:
+				errFlag = x != 0
+			}
+		}
+
+		statusFail := false
+		if sv, ok := obj["status"]; ok && sv != nil {
+			if b, ok := sv.(bool); ok {
+				statusFail = !b
+			} else {
+				low := strings.ToLower(oopzScalarString(sv))
+				statusFail = low == "false" || low == "0" || low == "error" || low == "fail" || low == "failed"
+			}
+		}
+
+		if errFlag || !oopzIsSuccessCode(code) || statusFail {
+			if msg != "" {
+				return nil, lastStatus, code, errors.New(msg)
+			}
+			if errFlag && errStr != "" {
+				return nil, lastStatus, code, errors.New(errStr)
+			}
+			if code != "" {
+				return nil, lastStatus, code, fmt.Errorf("Oopz API error (code %s)", code)
+			}
+			return nil, lastStatus, code, errors.New("Oopz API error")
+		}
+
+		if data, exists := obj["data"]; exists {
+			return data, lastStatus, code, nil
+		}
+		return obj, lastStatus, code, nil
+	}
+	return nil, lastStatus, lastCode, errors.New("Oopz 请求失败")
+}
+
+func fetchOopzSystemSetting(ctx context.Context, key string, auth *oopzAuth, deviceID string) string {
+	path := "/general/v3/settings?oopzChannel=" + url.QueryEscape(defaultOopzChannel) +
+		"&versionNo=" + url.QueryEscape(defaultOopzAppVersion)
+	data, _, _, err := requestOopzAPI(ctx, http.MethodGet, path, "", auth, deviceID)
+	if err != nil {
+		return ""
+	}
+	obj, _ := data.(map[string]any)
+	enc := oopzFirstString(obj, "systemSettings")
+	if enc == "" {
+		return ""
+	}
+	plain, err := decryptOopzSettingsAes(enc)
+	if err != nil {
+		return ""
+	}
+	var parsed map[string]any
+	dec := json.NewDecoder(bytes.NewReader(plain))
+	dec.UseNumber()
+	if err := dec.Decode(&parsed); err != nil {
+		return ""
+	}
+	return oopzFirstString(parsed, key)
+}
+
+func fetchOopzCaptchaAppID(ctx context.Context, deviceID string) string {
+	appID := fetchOopzSystemSetting(ctx, "captchaAppid", nil, deviceID)
+	if len(appID) == 0 || len(appID) > 32 {
+		return defaultOopzCaptchaAppID
+	}
+	for i := 0; i < len(appID); i++ {
+		if appID[i] < '0' || appID[i] > '9' {
+			return defaultOopzCaptchaAppID
+		}
+	}
+	return appID
+}
+
+func mapOopzLoginError(errCode, rawMsg, fallback string) string {
+	switch strings.ToUpper(strings.TrimSpace(errCode)) {
+	case "ERR.008.00001":
+		return "手机号格式不正确"
+	case "ERR.008.00002":
+		return "请输入正确的验证码"
+	case "ERR.008.00003":
+		return "验证码已过期，请重新获取"
+	case "ERR.008.00004":
+		return "该手机号尚未注册"
+	case "ERR.008.00005":
+		return "账号或密码错误"
+	case "ERR.008.00006":
+		return "安全验证失败，请重试"
+	case "ERR.008.00007":
+		return "发送过于频繁，请稍后再试"
+	}
+	return safeUpstreamLoginMsg(rawMsg, fallback)
+}
+
+func validOopzCountryCode(cc string) bool {
+	if len(cc) < 2 || len(cc) > 6 || cc[0] != '+' || cc[1] < '1' || cc[1] > '9' {
+		return false
+	}
+	for i := 2; i < len(cc); i++ {
+		if cc[i] < '0' || cc[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validOopzPhone(cc, ph string) bool {
+	if len(ph) < 5 || len(ph) > 20 {
+		return false
+	}
+	for i := 0; i < len(ph); i++ {
+		if ph[i] < '0' || ph[i] > '9' {
+			return false
+		}
+	}
+	if cc == "+86" {
+		return len(ph) == 11 && ph[0] == '1'
+	}
+	return true
+}
+
+func sendOopzSMS(ctx context.Context, countryCode, phone, ticket, randstr, deviceID string) (oopzSmsSendResult, error) {
+	cc, okCC := normalizePhoneCode(countryCode)
+	ph := strings.TrimSpace(phone)
+	if !okCC || !validOopzCountryCode(cc) || !validOopzPhone(cc, ph) {
+		return oopzSmsSendResult{}, errors.New("手机号格式无效")
+	}
+	tk := strings.TrimSpace(ticket)
+	rs := strings.TrimSpace(randstr)
+	if tk == "" && rs == "" {
+		return oopzSmsSendResult{
+			CaptchaRequired: true,
+			AppID:           fetchOopzCaptchaAppID(ctx, deviceID),
+		}, nil
+	}
+	if tk == "" || rs == "" || len(tk) > maxOopzCaptchaTicketBytes || len(rs) > maxOopzCaptchaRandBytes {
+		return oopzSmsSendResult{}, errors.New("安全验证参数无效")
+	}
+	payload := map[string]any{
+		"phone":        ph,
+		"country_code": cc,
+		"randStr":      rs,
+		"ticket":       tk,
+	}
+	_, _, errCode, err := requestOopzAPI(ctx, http.MethodPost, "/client/v1/sms/v2/sendSmsCode", oopzMarshalCompact(payload), nil, deviceID)
+	if err != nil {
+		return oopzSmsSendResult{}, errors.New(mapOopzLoginError(errCode, err.Error(), "发送 Oopz 短信验证码失败"))
+	}
+	return oopzSmsSendResult{Sent: true, RemainTime: 60, Msg: "验证码已发送，请查收短信"}, nil
+}
+
+func buildOopzLoginPayload(cc, ph, loginType, code, devID string) string {
+	cpus := strconv.Itoa(max(runtime.NumCPU(), 4))
+	payload := map[string]any{
+		"auto":            false,
+		"code":            code,
+		"loginType":       loginType,
+		"phone":           ph,
+		"country_code":    cc,
+		"autoRegister":    false,
+		"yunhaiToken":     "",
+		"deviceId":        devID,
+		"deviceRam":       "TBD",
+		"deviceProcessor": cpus,
+		"loggedIn":        devID,
+		"osEdition":       "Windows 10",
+		"osVersion":       "Windows 10",
+		"resolution":      "TBD",
+		"graphics":        "TBD",
+		"clientVersion":   defaultOopzClientVersion,
+	}
+	return oopzMarshalCompact(payload)
+}
+
+func parseOopzLoginResult(ctx context.Context, data any, devID string) (oopzLoginResult, error) {
+	obj, ok := data.(map[string]any)
+	if !ok {
+		return oopzLoginResult{}, errors.New("Oopz 登录响应格式无效")
+	}
+	if strings.EqualFold(oopzFirstString(obj, "status"), "DISABLED") {
+		return oopzLoginResult{}, errors.New("该 Oopz 账号已被封禁或停用")
+	}
+	nested := oopzFirstMap(obj, "person", "user", "userInfo", "loginInfo")
+	if nested != nil && strings.EqualFold(oopzFirstString(nested, "status"), "DISABLED") {
+		return oopzLoginResult{}, errors.New("该 Oopz 账号已被封禁或停用")
+	}
+
+	uid := oopzFirstString(obj, "uid", "personId", "userId", "user_id")
+	if uid == "" && nested != nil {
+		uid = oopzFirstString(nested, "uid", "personId", "userId", "user_id", "id")
+	}
+	sig := oopzFirstString(obj, "signature", "token", "accessToken")
+	if sig == "" && nested != nil {
+		sig = oopzFirstString(nested, "signature", "token", "accessToken")
+	}
+	if uid == "" || sig == "" {
+		return oopzLoginResult{}, errors.New("Oopz 登录响应缺少账号凭证")
+	}
+	nick := oopzFirstString(obj, "nickname", "nickName", "name", "personName")
+	if nick == "" && nested != nil {
+		nick = oopzFirstString(nested, "nickname", "nickName", "name", "personName")
+	}
+	avatar := oopzAvatarURL(obj, nested)
+	commonID := oopzFirstString(obj, "userCommonId", "common_id", "commonId", "agoraUid")
+	if commonID == "" && nested != nil {
+		commonID = oopzFirstString(nested, "userCommonId", "common_id", "commonId", "agoraUid")
+	}
+	stealth := oopzFirstBool(obj, false, "stealth", "isStealth", "invisible")
+	if !stealth && nested != nil {
+		stealth = oopzFirstBool(nested, false, "stealth", "isStealth", "invisible")
+	}
+
+	res := oopzLoginResult{
+		LoggedIn:  true,
+		UID:       uid,
+		Signature: sig,
+		Nickname:  nick,
+		Avatar:    avatar,
+		CommonID:  commonID,
+		Stealth:   stealth,
+		DeviceID:  devID,
+	}
+	if res.Nickname == "" || res.Avatar == "" || res.CommonID == "" {
+		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		profs, err := fetchOopzPersonInfos(pctx, oopzAuth{UID: uid, Signature: sig, DeviceID: devID}, []string{uid})
+		cancel()
+		if err == nil {
+			if p, ok := profs[uid]; ok {
+				if res.Nickname == "" {
+					res.Nickname = p.Nickname
+				}
+				if res.Avatar == "" {
+					res.Avatar = p.Avatar
+				}
+				if res.CommonID == "" {
+					res.CommonID = p.CommonID
+				}
+			}
+		}
+	}
+	return res, nil
+}
+
+func loginOopzSMS(ctx context.Context, countryCode, phone, smsCode, deviceID string) (oopzLoginResult, error) {
+	cc, okCC := normalizePhoneCode(countryCode)
+	ph := strings.TrimSpace(phone)
+	code := strings.TrimSpace(smsCode)
+	if !okCC || !validOopzCountryCode(cc) || !validOopzPhone(cc, ph) {
+		return oopzLoginResult{}, errors.New("手机号格式无效")
+	}
+	if len(code) < 4 || len(code) > 12 {
+		return oopzLoginResult{}, errors.New("验证码格式无效")
+	}
+	devID := strings.TrimSpace(deviceID)
+	if devID == "" {
+		devID = oopzGenerateUUIDv4()
+	}
+	data, _, errCode, err := requestOopzAPI(ctx, http.MethodPost, "/client/v1/login/v2/login", buildOopzLoginPayload(cc, ph, "SMSCODE", code, devID), nil, devID)
+	if err != nil {
+		return oopzLoginResult{}, errors.New(mapOopzLoginError(errCode, err.Error(), "Oopz 短信登录失败"))
+	}
+	return parseOopzLoginResult(ctx, data, devID)
+}
+
+func loginOopzPassword(ctx context.Context, countryCode, phone, password, deviceID string) (oopzLoginResult, error) {
+	cc, okCC := normalizePhoneCode(countryCode)
+	ph := strings.TrimSpace(phone)
+	if !okCC || !validOopzCountryCode(cc) || !validOopzPhone(cc, ph) {
+		return oopzLoginResult{}, errors.New("手机号格式无效")
+	}
+	encPwd, err := encryptOopzPassword(password)
+	if err != nil {
+		return oopzLoginResult{}, err
+	}
+	devID := strings.TrimSpace(deviceID)
+	if devID == "" {
+		devID = oopzGenerateUUIDv4()
+	}
+	data, _, errCode, err := requestOopzAPI(ctx, http.MethodPost, "/client/v1/login/v2/login", buildOopzLoginPayload(cc, ph, "PASSWORD", encPwd, devID), nil, devID)
+	if err != nil {
+		return oopzLoginResult{}, errors.New(mapOopzLoginError(errCode, err.Error(), "Oopz 密码登录失败"))
+	}
+	return parseOopzLoginResult(ctx, data, devID)
+}
+
+func createOopzQR(ctx context.Context, deviceID string) (oopzQrCreateResult, error) {
+	devID := strings.TrimSpace(deviceID)
+	if devID == "" {
+		devID = oopzGenerateUUIDv4()
+	}
+	payload := map[string]any{
+		"deviceRam":       "TBD",
+		"deviceProcessor": strconv.Itoa(max(runtime.NumCPU(), 4)),
+		"osVersion":       "Windows 10",
+		"graphics":        "TBD",
+		"clientVersion":   defaultOopzClientVersion,
+		"loggedIn":        devID,
+	}
+	data, _, _, err := requestOopzAPI(ctx, http.MethodPost, "/uni/login/v1/qr/create", oopzMarshalCompact(payload), nil, devID)
+	if err != nil {
+		return oopzQrCreateResult{}, err
+	}
+	obj, _ := data.(map[string]any)
+	code := oopzFirstString(obj, "code", "qrCode", "qr_code", "key", "token")
+	if code == "" {
+		return oopzQrCreateResult{}, errors.New("Oopz 二维码响应缺少 code")
+	}
+	content := oopzFirstString(obj, "qr_content", "qrContent", "content", "url", "qrUrl", "qr_url")
+	if content == "" {
+		content = code
+	}
+	exp := oopzFirstInt64(obj, 0, "expire_at", "expireAt", "expireTime", "expire_time")
+	if exp > 1000000000000 {
+		exp /= 1000
+	}
+	if exp <= 0 {
+		ttl := oopzFirstInt64(obj, 180, "expire", "expireSeconds", "expire_seconds", "ttl")
+		if ttl > 1000000000 {
+			if ttl > 1000000000000 {
+				exp = ttl / 1000
+			} else {
+				exp = ttl
+			}
+		} else {
+			if ttl <= 0 {
+				ttl = 180
+			}
+			exp = time.Now().Unix() + ttl
+		}
+	}
+	return oopzQrCreateResult{Code: code, QRContent: content, ExpireAt: exp}, nil
+}
+
+func pollOopzQR(ctx context.Context, code, deviceID string) (oopzQrStatusResult, error) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return oopzQrStatusResult{}, errors.New("缺少二维码 code")
+	}
+	path := "/uni/login/v1/qr/status?code=" + url.QueryEscape(code)
+	data, _, _, err := requestOopzAPI(ctx, http.MethodGet, path, "", nil, deviceID)
+	if err != nil {
+		return oopzQrStatusResult{}, err
+	}
+	obj, _ := data.(map[string]any)
+	nested := oopzFirstMap(obj, "person", "user", "userInfo", "loginInfo")
+	rawStatus := strings.ToUpper(oopzFirstString(obj, "status", "state", "qrStatus"))
+
+	out := oopzQrStatusResult{
+		Status:  "WAITING",
+		Message: oopzFirstString(obj, "message", "msg"),
+	}
+	out.UID = oopzFirstString(obj, "uid", "person", "personId", "userId", "user_id", "id")
+	if out.UID == "" && nested != nil {
+		out.UID = oopzFirstString(nested, "uid", "person", "personId", "userId", "user_id", "id")
+	}
+	out.Signature = oopzFirstString(obj, "signature", "token", "accessToken", "sign")
+	if out.Signature == "" && nested != nil {
+		out.Signature = oopzFirstString(nested, "signature", "token", "accessToken", "sign")
+	}
+	out.Nickname = oopzFirstString(obj, "nickname", "nickName", "name", "personName")
+	if out.Nickname == "" && nested != nil {
+		out.Nickname = oopzFirstString(nested, "nickname", "nickName", "name", "personName")
+	}
+	out.Avatar = oopzAvatarURL(obj, nested)
+	out.CommonID = oopzFirstString(obj, "userCommonId", "common_id", "commonId", "agoraUid")
+	if out.CommonID == "" && nested != nil {
+		out.CommonID = oopzFirstString(nested, "userCommonId", "common_id", "commonId", "agoraUid")
+	}
+	out.Stealth = oopzFirstBool(obj, false, "stealth", "isStealth", "invisible")
+	if !out.Stealth && nested != nil {
+		out.Stealth = oopzFirstBool(nested, false, "stealth", "isStealth", "invisible")
+	}
+
+	if rawStatus == "CONFIRMED" || rawStatus == "SUCCESS" || rawStatus == "DONE" || rawStatus == "LOGIN" || (out.UID != "" && out.Signature != "") {
+		out.Status = "CONFIRMED"
+		out.Confirmed = true
+		if out.UID != "" && out.Signature != "" && (out.Nickname == "" || out.Avatar == "" || out.CommonID == "") {
+			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			profs, err := fetchOopzPersonInfos(pctx, oopzAuth{UID: out.UID, Signature: out.Signature, DeviceID: deviceID}, []string{out.UID})
+			cancel()
+			if err == nil {
+				if p, ok := profs[out.UID]; ok {
+					if out.Nickname == "" {
+						out.Nickname = p.Nickname
+					}
+					if out.Avatar == "" {
+						out.Avatar = p.Avatar
+					}
+					if out.CommonID == "" {
+						out.CommonID = p.CommonID
+					}
+				}
+			}
+		}
+	} else if rawStatus == "EXPIRED" || rawStatus == "TIMEOUT" {
+		out.Status = "EXPIRED"
+		out.Expired = true
+	} else if rawStatus == "CANCELLED" || rawStatus == "CANCELED" {
+		out.Status = "CANCELLED"
+		out.Cancelled = true
+	} else if rawStatus != "" {
+		out.Status = rawStatus
+	}
+	return out, nil
+}
+
+func cancelOopzQR(ctx context.Context, code, deviceID string) error {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return nil
+	}
+	_, _, _, err := requestOopzAPI(ctx, http.MethodPost, "/uni/login/v1/qr/cancel", oopzMarshalCompact(map[string]any{"code": code}), nil, deviceID)
+	return err
+}
+
+func setOopzStealth(ctx context.Context, auth oopzAuth, stealth bool) error {
+	body := oopzMarshalCompact(map[string]any{"stealth": stealth})
+	_, status, _, err := requestOopzAPI(ctx, http.MethodPost, "/client/v1/person/v1/stealth", body, &auth, auth.DeviceID)
+	if err == nil {
+		return nil
+	}
+	if status == 404 || status == 405 {
+		_, _, _, err2 := requestOopzAPI(ctx, http.MethodPost, "/person/v1/stealth", body, &auth, auth.DeviceID)
+		return err2
+	}
+	return err
+}
+
+func fetchOopzPersonInfos(ctx context.Context, auth oopzAuth, uids []string) (map[string]oopzPersonProfile, error) {
+	merged := make(map[string]oopzPersonProfile)
+	clean := make([]string, 0, len(uids))
+	seen := make(map[string]bool)
+	for _, u := range uids {
+		u = strings.TrimSpace(u)
+		if u != "" && !seen[u] {
+			seen[u] = true
+			clean = append(clean, u)
+		}
+	}
+	if len(clean) == 0 {
+		return merged, nil
+	}
+	const batchSize = 100
+	for start := 0; start < len(clean) && start < 300; start += batchSize {
+		end := min(len(clean), start+batchSize)
+		body := oopzMarshalCompact(map[string]any{"persons": clean[start:end]})
+		data, status, _, err := requestOopzAPI(ctx, http.MethodPost, "/client/v1/person/v1/personInfos", body, &auth, auth.DeviceID)
+		if err != nil && (status == 404 || status == 405) {
+			data, _, _, err = requestOopzAPI(ctx, http.MethodPost, "/person/v1/personInfos", body, &auth, auth.DeviceID)
+		}
+		if err != nil {
+			if len(merged) == 0 {
+				return nil, err
+			}
+			break
+		}
+		var arr []any
+		if a, ok := data.([]any); ok {
+			arr = a
+		} else if obj, ok := data.(map[string]any); ok {
+			arr = oopzFirstSlice(obj, "persons", "list", "items", "users", "records", "data")
+		}
+		for _, item := range arr {
+			m, _ := item.(map[string]any)
+			if m == nil {
+				continue
+			}
+			uid := oopzFirstString(m, "uid", "user_id", "userId", "personId", "id")
+			if uid == "" {
+				continue
+			}
+			merged[uid] = oopzPersonProfile{
+				UID:      uid,
+				CommonID: oopzFirstString(m, "userCommonId", "common_id", "commonId", "agoraUid"),
+				Nickname: oopzFirstString(m, "name", "nickname", "nickName", "personName", "displayName"),
+				Avatar:   oopzAvatarURL(m, nil),
+			}
+		}
+	}
+	return merged, nil
+}
+
+func parseOopzAreaObj(obj map[string]any, fallbackGroupID, fallbackGroupName string) oopzArea {
+	if obj == nil {
+		return oopzArea{}
+	}
+	src := obj
+	if inner := oopzFirstMap(obj, "area"); inner != nil {
+		src = inner
+	}
+	id := oopzFirstString(src, "area_id", "areaId", "id", "area")
+	if id == "" && src != nil {
+		id = oopzFirstString(obj, "area_id", "areaId", "id", "area")
+	}
+	name := oopzFirstString(src, "name", "areaName", "area_name", "title")
+	if name == "" && id != "" {
+		name = "Oopz 域 " + id
+	}
+	gid := oopzFirstString(obj, "group_id", "groupId", "folderId")
+	if gid == "" {
+		gid = oopzFirstString(src, "group_id", "groupId", "folderId")
+	}
+	if gid == "" {
+		gid = fallbackGroupID
+	}
+	gname := oopzFirstString(obj, "group_name", "groupName", "folderName")
+	if gname == "" {
+		gname = oopzFirstString(src, "group_name", "groupName", "folderName")
+	}
+	if gname == "" {
+		gname = fallbackGroupName
+	}
+	return oopzArea{
+		AreaID:    id,
+		Code:      oopzFirstString(src, "code", "areaCode", "area_code", "inviteCode"),
+		Name:      name,
+		Avatar:    oopzAvatarURL(src, obj),
+		Owner:     oopzFirstString(src, "owner", "ownerId", "owner_id", "creator"),
+		GroupID:   gid,
+		GroupName: gname,
+	}
+}
+
+func fetchOopzAreas(ctx context.Context, auth oopzAuth) ([]oopzArea, error) {
+	data, _, _, err := requestOopzAPI(ctx, http.MethodGet, "/trs/subscribe/v1/list", "", &auth, auth.DeviceID)
+	if err != nil {
+		return nil, err
+	}
+	areas := make([]oopzArea, 0)
+	seen := make(map[string]bool)
+	push := func(a oopzArea) {
+		if a.AreaID == "" || seen[a.AreaID] {
+			return
+		}
+		seen[a.AreaID] = true
+		areas = append(areas, a)
+	}
+	var parseList func(arr []any, gid, gname string)
+	parseList = func(arr []any, gid, gname string) {
+		for _, item := range arr {
+			m, _ := item.(map[string]any)
+			if m == nil {
+				continue
+			}
+			nested := oopzFirstSlice(m, "areas", "list", "children")
+			if len(nested) > 0 && oopzFirstString(m, "areaId", "area_id", "area") == "" {
+				subGID := oopzFirstString(m, "groupId", "group_id", "id")
+				subGName := oopzFirstString(m, "groupName", "group_name", "name")
+				parseList(nested, subGID, subGName)
+				continue
+			}
+			if strings.EqualFold(oopzFirstString(m, "itemType", "item_type"), "TALKROOM") {
+				continue
+			}
+			push(parseOopzAreaObj(m, gid, gname))
+		}
+	}
+	if arr, ok := data.([]any); ok {
+		parseList(arr, "", "")
+		return areas, nil
+	}
+	if obj, ok := data.(map[string]any); ok {
+		for _, k := range []string{"areas", "list", "subList", "subscribes", "items", "records", "data", "groups", "folders"} {
+			if arr := oopzFirstSlice(obj, k); len(arr) > 0 {
+				parseList(arr, "", "")
+			}
+		}
+	}
+	return areas, nil
+}
+
+func findOopzArea(ctx context.Context, auth oopzAuth, code string, isInvite bool) (oopzArea, error) {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return oopzArea{}, errors.New("请输入 Oopz 域号或邀请码")
+	}
+	flag := "false"
+	if isInvite {
+		flag = "true"
+	}
+	path := "/client/v1/area/v1/find?code=" + url.QueryEscape(code) + "&isInviteCode=" + flag
+	data, _, _, err := requestOopzAPI(ctx, http.MethodGet, path, "", &auth, auth.DeviceID)
+	if err != nil {
+		return oopzArea{}, err
+	}
+	obj, _ := data.(map[string]any)
+	area := parseOopzAreaObj(obj, "", "")
+	if area.AreaID == "" {
+		return oopzArea{}, errors.New("未找到对应的 Oopz 域")
+	}
+	return area, nil
+}
+
+func parseOopzMemberObj(raw map[string]any) oopzChannelMember {
+	if raw == nil {
+		return oopzChannelMember{}
+	}
+	nested := oopzFirstMap(raw, "person", "user", "member")
+	uid := oopzFirstString(raw, "user_id", "userId", "uid", "personId", "person", "pid", "id")
+	if uid == "" && nested != nil {
+		uid = oopzFirstString(nested, "user_id", "userId", "uid", "personId", "pid", "id")
+	}
+	cid := oopzFirstString(raw, "userCommonId", "common_id", "commonId", "agoraUid")
+	if cid == "" && nested != nil {
+		cid = oopzFirstString(nested, "userCommonId", "common_id", "commonId", "agoraUid")
+	}
+	nick := oopzFirstString(raw, "nickname", "nickName", "name", "personName", "displayName")
+	if nick == "" && nested != nil {
+		nick = oopzFirstString(nested, "nickname", "nickName", "name", "personName", "displayName")
+	}
+	micMuted := oopzFirstBool(raw, false, "mic_muted", "micMuted", "muteMic", "microphoneClosed", "closeMic", "isMute", "muted", "audioMute")
+	if !micMuted {
+		if v, ok := oopzFindCI(raw, "mic"); ok {
+			if b, ok := v.(bool); ok && !b {
+				micMuted = true
+			}
+		}
+	}
+	spkMuted := oopzFirstBool(raw, false, "speaker_muted", "speakerMuted", "muteSpeaker", "headphoneClosed", "closeSpeaker", "isDeaf", "deaf")
+	if !spkMuted {
+		if v, ok := oopzFindCI(raw, "speaker"); ok {
+			if b, ok := v.(bool); ok && !b {
+				spkMuted = true
+			}
+		}
+	}
+	sharing := oopzFirstBool(raw, false, "screen_sharing", "screenSharing", "isScreenSharing", "sharingScreen", "shareScreen")
+	if !sharing {
+		ss := strings.ToUpper(oopzFirstString(raw, "screenSharingState", "screenShareState", "screenState"))
+		if ss == "OPEN" || ss == "SHARING" || ss == "ON" {
+			sharing = true
+		}
+	}
+	stealth := oopzFirstBool(raw, false, "stealth", "isStealth", "invisible")
+	if !stealth && nested != nil {
+		stealth = oopzFirstBool(nested, false, "stealth", "isStealth", "invisible")
+	}
+	return oopzChannelMember{
+		UserID:        uid,
+		CommonID:      cid,
+		Nickname:      nick,
+		Avatar:        oopzAvatarURL(raw, nested),
+		MicMuted:      micMuted,
+		SpeakerMuted:  spkMuted,
+		ScreenSharing: sharing,
+		Stealth:       stealth,
+	}
+}
+
+func oopzNormalizeChannelType(raw map[string]any) string {
+	for _, k := range []string{"type", "channelType"} {
+		v, ok := oopzFindCI(raw, k)
+		if !ok || v == nil {
+			continue
+		}
+		s := strings.ToUpper(oopzScalarString(v))
+		switch s {
+		case "0", "2", "AUDIO", "VOICE":
+			return "VOICE"
+		case "1", "TEXT":
+			return "TEXT"
+		default:
+			if s != "" {
+				return s
+			}
+		}
+	}
+	return "VOICE"
+}
+
+func parseOopzChannelObj(raw map[string]any, fallbackGroupID string) oopzChannel {
+	if raw == nil {
+		return oopzChannel{}
+	}
+	cid := oopzFirstString(raw, "channel_id", "channelId", "channel", "id")
+	name := oopzFirstString(raw, "name", "channelName", "channel_name", "title")
+	if name == "" && cid != "" {
+		name = "频道 " + cid
+	}
+	gid := oopzFirstString(raw, "group_id", "groupId", "group", "parentId")
+	if gid == "" {
+		gid = fallbackGroupID
+	}
+	hasPwd := oopzFirstBool(raw, false, "has_password", "hasPassword", "needPassword", "need_password", "isPrivate", "locked")
+	if !hasPwd {
+		if settings := oopzFirstMap(raw, "settings"); settings != nil {
+			hasPwd = oopzFirstBool(settings, false, "has_password", "hasPassword", "needPassword", "need_password")
+		}
+	}
+	if !hasPwd && oopzFirstString(raw, "password") != "" {
+		hasPwd = true
+	}
+	members := make([]oopzChannelMember, 0)
+	for _, item := range oopzFirstSlice(raw, "members") {
+		if mobj, ok := item.(map[string]any); ok {
+			m := parseOopzMemberObj(mobj)
+			if m.UserID != "" {
+				members = append(members, m)
+			}
+		}
+	}
+	return oopzChannel{
+		ChannelID:   cid,
+		Name:        name,
+		Type:        oopzNormalizeChannelType(raw),
+		GroupID:     gid,
+		HasPassword: hasPwd,
+		Count:       len(members),
+		Members:     members,
+	}
+}
+
+func fetchOopzChannelMembers(ctx context.Context, auth oopzAuth, areaID string, channelIDs []string) (map[string][]oopzChannelMember, error) {
+	merged := make(map[string][]oopzChannelMember)
+	if len(channelIDs) == 0 {
+		return merged, nil
+	}
+	parseArr := func(arr []any) []oopzChannelMember {
+		out := make([]oopzChannelMember, 0, len(arr))
+		for _, item := range arr {
+			if mobj, ok := item.(map[string]any); ok {
+				m := parseOopzMemberObj(mobj)
+				if m.UserID != "" {
+					out = append(out, m)
+				}
+			}
+		}
+		return out
+	}
+	const batch = 200
+	for start := 0; start < len(channelIDs); start += batch {
+		end := min(len(channelIDs), start+batch)
+		body := oopzMarshalCompact(map[string]any{
+			"area":     areaID,
+			"channels": channelIDs[start:end],
+		})
+		data, _, _, err := requestOopzAPI(ctx, http.MethodPost, "/area/v3/channel/membersByChannels", body, &auth, auth.DeviceID)
+		if err != nil {
+			if len(merged) == 0 {
+				return nil, err
+			}
+			break
+		}
+		parseBuckets := func(arr []any) {
+			for _, item := range arr {
+				m, _ := item.(map[string]any)
+				if m == nil {
+					continue
+				}
+				cid := oopzFirstString(m, "channel", "channelId", "channel_id", "id")
+				if cid == "" {
+					continue
+				}
+				list := oopzFirstSlice(m, "members", "persons", "list", "users")
+				merged[cid] = parseArr(list)
+			}
+		}
+		if arr, ok := data.([]any); ok {
+			parseBuckets(arr)
+			continue
+		}
+		if obj, ok := data.(map[string]any); ok {
+			if arr := oopzFirstSlice(obj, "channels", "list", "items"); len(arr) > 0 {
+				parseBuckets(arr)
+				continue
+			}
+			mapObj := obj
+			if sub := oopzFirstMap(obj, "channelMembers", "channel_members", "members", "map"); sub != nil {
+				mapObj = sub
+			}
+			for k, v := range mapObj {
+				switch val := v.(type) {
+				case []any:
+					merged[k] = parseArr(val)
+				case map[string]any:
+					merged[k] = parseArr(oopzFirstSlice(val, "members", "persons", "list"))
+				}
+			}
+		}
+	}
+	return merged, nil
+}
+
+func fetchOopzChannels(ctx context.Context, auth oopzAuth, areaID string) ([]oopzChannel, error) {
+	areaID = strings.TrimSpace(areaID)
+	if areaID == "" {
+		return nil, errors.New("缺少 Oopz 域 ID")
+	}
+	path := "/client/v1/area/v1/detail/v1/channels?area=" + url.QueryEscape(areaID)
+	data, _, _, err := requestOopzAPI(ctx, http.MethodGet, path, "", &auth, auth.DeviceID)
+	if err != nil {
+		return nil, err
+	}
+
+	channels := make([]oopzChannel, 0)
+	seen := make(map[string]bool)
+	addCh := func(ch oopzChannel) {
+		if ch.ChannelID == "" || seen[ch.ChannelID] {
+			return
+		}
+		if !strings.EqualFold(ch.Type, "VOICE") {
+			return
+		}
+		seen[ch.ChannelID] = true
+		channels = append(channels, ch)
+	}
+
+	parseArray := func(arr []any) {
+		for _, item := range arr {
+			m, _ := item.(map[string]any)
+			if m == nil {
+				continue
+			}
+			nested := oopzFirstSlice(m, "channels", "children", "list")
+			rawType := strings.ToUpper(oopzFirstString(m, "type", "channelType"))
+			if len(nested) > 0 || rawType == "GROUP" || rawType == "CATEGORY" {
+				gid := oopzFirstString(m, "group_id", "groupId", "id", "channelId", "channel")
+				for _, child := range nested {
+					if cm, ok := child.(map[string]any); ok {
+						addCh(parseOopzChannelObj(cm, gid))
+					}
+				}
+			} else {
+				addCh(parseOopzChannelObj(m, ""))
+			}
+		}
+	}
+
+	if arr, ok := data.([]any); ok {
+		parseArray(arr)
+	} else if obj, ok := data.(map[string]any); ok {
+		for _, gkey := range []string{"groups", "channelGroups", "categories"} {
+			if garr := oopzFirstSlice(obj, gkey); len(garr) > 0 {
+				parseArray(garr)
+			}
+		}
+		for _, ckey := range []string{"channels", "list", "items"} {
+			if carr := oopzFirstSlice(obj, ckey); len(carr) > 0 {
+				parseArray(carr)
+			}
+		}
+	}
+
+	// Fetch live channel members for all voice channels.
+	ids := make([]string, 0, len(channels))
+	for _, ch := range channels {
+		ids = append(ids, ch.ChannelID)
+	}
+	if len(ids) > 0 {
+		if membersMap, err := fetchOopzChannelMembers(ctx, auth, areaID, ids); err == nil {
+			missingProfiles := make([]string, 0)
+			for i := range channels {
+				if list, ok := membersMap[channels[i].ChannelID]; ok {
+					channels[i].Members = list
+					channels[i].Count = len(list)
+				}
+				for _, m := range channels[i].Members {
+					if m.Nickname == "" || m.Avatar == "" || m.CommonID == "" {
+						missingProfiles = append(missingProfiles, m.UserID)
+					}
+				}
+			}
+			if len(missingProfiles) > 0 {
+				if profs, err := fetchOopzPersonInfos(ctx, auth, missingProfiles); err == nil && len(profs) > 0 {
+					for i := range channels {
+						for j := range channels[i].Members {
+							m := &channels[i].Members[j]
+							if p, ok := profs[m.UserID]; ok {
+								if m.Nickname == "" {
+									m.Nickname = p.Nickname
+								}
+								if m.Avatar == "" {
+									m.Avatar = p.Avatar
+								}
+								if m.CommonID == "" {
+									m.CommonID = p.CommonID
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	sort.SliceStable(channels, func(i, j int) bool {
+		if channels[i].Count != channels[j].Count {
+			return channels[i].Count > channels[j].Count
+		}
+		return channels[i].Name < channels[j].Name
+	})
+	return channels, nil
+}
+
+func enterOopzVoiceChannel(ctx context.Context, auth oopzAuth, areaID, channelID, password string, rtcOnly bool) (oopzEnterVoiceResult, error) {
+	areaID = strings.TrimSpace(areaID)
+	channelID = strings.TrimSpace(channelID)
+	if areaID == "" || channelID == "" {
+		return oopzEnterVoiceResult{}, errors.New("缺少 Oopz 域或频道 ID")
+	}
+	payload := map[string]any{
+		"type":        "VOICE",
+		"area":        areaID,
+		"channel":     channelID,
+		"fromChannel": "",
+		"fromArea":    "",
+		"password":    password,
+		"sign":        1,
+		"pid":         auth.UID,
+	}
+	data, _, _, err := requestOopzAPI(ctx, http.MethodPost, "/area/v2/channel/enter", oopzMarshalCompact(payload), &auth, auth.DeviceID)
+	if err != nil {
+		return oopzEnterVoiceResult{}, err
+	}
+	obj, _ := data.(map[string]any)
+	nowSec := time.Now().Unix()
+	out := oopzEnterVoiceResult{
+		AreaID:        areaID,
+		ChannelID:     channelID,
+		RoomID:        channelID,
+		UserID:        auth.UID,
+		PID:           auth.UID,
+		ExpireSeconds: defaultOopzExpireSeconds,
+	}
+	if room := oopzFirstString(obj, "roomId", "room_id", "room", "channelId", "channel"); room != "" {
+		out.RoomID = room
+	}
+	out.Supplier = oopzFirstString(obj, "supplier", "rtcSupplier", "provider")
+	out.Provider = oopzNormalizeProvider(out.Supplier)
+	if out.Provider == "" {
+		if oopzFirstString(obj, "agoraSign", "agoraAppId") != "" {
+			out.Provider = "agora"
+			if out.Supplier == "" {
+				out.Supplier = "AGORA"
+			}
+		} else if oopzFirstString(obj, "trtcAppId", "sdkAppId", "userSign") != "" {
+			out.Provider = "trtc"
+			if out.Supplier == "" {
+				out.Supplier = "TRTC"
+			}
+		}
+	}
+	out.AppID = oopzFirstString(obj, "appId", "app_id", "sdkAppId", "sdkAppID", "agoraAppId", "trtcAppId")
+	if out.AppID == "0" {
+		out.AppID = ""
+	}
+	switch out.Provider {
+	case "agora":
+		out.Token = oopzFirstString(obj, "agoraSign", "supplierSign", "userSign", "token", "sign")
+	case "trtc":
+		out.Token = oopzFirstString(obj, "userSign", "supplierSign", "token", "agoraSign", "sign")
+	default:
+		out.Token = oopzFirstString(obj, "supplierSign", "agoraSign", "userSign", "token", "sign")
+	}
+	if u := oopzFirstString(obj, "userId", "user_id", "uid", "person"); u != "" {
+		out.UserID = u
+	}
+	if p := oopzFirstString(obj, "pid", "signPid", "sign_pid", "agoraSignPid", "userCommonId", "uid", "userId"); p != "" {
+		out.PID = p
+	} else {
+		out.PID = out.UserID
+	}
+
+	expSec := oopzFirstInt64(obj, 0, "expireSeconds", "expire_seconds", "expire", "ttl")
+	expAt := oopzFirstInt64(obj, 0, "expireAt", "expire_at", "expireTime")
+	if expAt > 1000000000000 {
+		expAt /= 1000
+	}
+	if expSec > 1000000000 {
+		if expSec > 1000000000000 {
+			expAt = expSec / 1000
+		} else {
+			expAt = expSec
+		}
+		expSec = 0
+	}
+	if expSec > 0 {
+		out.ExpireSeconds = expSec
+		out.ExpireAt = nowSec + expSec
+	} else if expAt > nowSec {
+		out.ExpireAt = expAt
+		out.ExpireSeconds = expAt - nowSec
+	} else {
+		out.ExpireSeconds = defaultOopzExpireSeconds
+		out.ExpireAt = nowSec + defaultOopzExpireSeconds
+	}
+
+	if out.Provider == "agora" && (out.AppID == "" || out.AppID == "0") {
+		out.AppID = fetchOopzSystemSetting(ctx, "agoraAppId", &auth, auth.DeviceID)
+	}
+	if out.AppID == "" || out.AppID == "0" || out.Token == "" {
+		return oopzEnterVoiceResult{}, errors.New("Oopz 进入语音频道响应缺少 app_id 或 token")
+	}
+
+	if rtcOnly {
+		if err := quitOopzVoiceChannel(ctx, auth, areaID, channelID); err == nil {
+			out.ChannelExited = true
+		}
+	}
+	return out, nil
+}
+
+func quitOopzVoiceChannel(ctx context.Context, auth oopzAuth, areaID, channelID string) error {
+	payload := map[string]any{
+		"area":    strings.TrimSpace(areaID),
+		"channel": strings.TrimSpace(channelID),
+		"target":  strings.TrimSpace(auth.UID),
+	}
+	_, _, _, err := requestOopzAPI(ctx, http.MethodPost, "/client/v1/area/v1/member/v1/quitChannel", oopzMarshalCompact(payload), &auth, auth.DeviceID)
+	return err
+}
+
+func formatOopzScreenDimensions(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "921600" // 1280 * 720
+	}
+	if strings.EqualFold(trimmed, "original") {
+		return "original"
+	}
+	allDigits := true
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return trimmed
+	}
+	sep := strings.IndexAny(trimmed, "xX*")
+	if sep > 0 && sep+1 < len(trimmed) {
+		w, err1 := strconv.ParseInt(strings.TrimSpace(trimmed[:sep]), 10, 64)
+		h, err2 := strconv.ParseInt(strings.TrimSpace(trimmed[sep+1:]), 10, 64)
+		if err1 == nil && err2 == nil && w > 0 && h > 0 {
+			return strconv.FormatInt(w*h, 10)
+		}
+	}
+	return trimmed
+}
+
+func fetchOopzScreenShareSign(ctx context.Context, auth oopzAuth, optType, channelID, anchor string) (oopzScreenShareSignResult, error) {
+	channelID = strings.TrimSpace(channelID)
+	if channelID == "" {
+		return oopzScreenShareSignResult{}, errors.New("缺少频道 ID")
+	}
+	if strings.TrimSpace(optType) == "" {
+		optType = "RECEIVE"
+	}
+	dims := formatOopzScreenDimensions("1920*1080")
+	path := "/screenSharing/v2/sign?optType=" + url.QueryEscape(optType) +
+		"&windowMode=SCREEN" +
+		"&channel=" + url.QueryEscape(channelID) +
+		"&dimensions=" + url.QueryEscape(dims) +
+		"&framerate=60" +
+		"&pid=" + url.QueryEscape(auth.UID)
+	if a := strings.TrimSpace(anchor); a != "" {
+		path += "&anchor=" + url.QueryEscape(a)
+	}
+	data, _, _, err := requestOopzAPI(ctx, http.MethodGet, path, "", &auth, auth.DeviceID)
+	if err != nil {
+		return oopzScreenShareSignResult{}, err
+	}
+	obj, _ := data.(map[string]any)
+	out := oopzScreenShareSignResult{
+		Sign:    oopzFirstString(obj, "sign", "token", "userSign", "agoraSign", "supplierSign"),
+		SignPID: oopzFirstString(obj, "signPid", "sign_pid", "pid", "uid", "userId"),
+		RoomID:  oopzFirstString(obj, "roomId", "room_id", "room", "channelId", "channel"),
+	}
+	if out.RoomID == "" {
+		out.RoomID = channelID
+	}
+	return out, nil
+}

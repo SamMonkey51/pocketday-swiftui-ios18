@@ -1,0 +1,182 @@
+package main
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func encryptTestOopzSettings(t *testing.T, plain string) string {
+	t.Helper()
+	key, err := decodeBase64Flexible(oopzSettingsAesKeyB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	iv, err := decodeBase64Flexible(oopzSettingsAesIvB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := aes.BlockSize - (len(plain) % aes.BlockSize)
+	padded := make([]byte, len(plain)+pad)
+	copy(padded, plain)
+	for i := len(plain); i < len(padded); i++ {
+		padded[i] = byte(pad)
+	}
+	out := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(out, padded)
+	return base64.StdEncoding.EncodeToString(out)
+}
+
+func TestOopzSignAndCrypto(t *testing.T) {
+	// Test sign_v0..v4 all succeed and produce non-empty signatures.
+	for method := 0; method <= 4; method++ {
+		sig, err := oopzSignRequest(method, "/trs/subscribe/v1/list", "", "req-1", "sig-token-1234567890", defaultOopzAppVersion, "1700000000000", "u100")
+		if err != nil || sig == "" {
+			t.Fatalf("sign method %d failed: sig=%q err=%v", method, sig, err)
+		}
+	}
+	if m, ok := parseOopzCheckMethod("X002XYZ"); !ok || m != 2 {
+		t.Fatalf("parseOopzCheckMethod failed: got %d %v", m, ok)
+	}
+
+	// Test password OAEP encryption
+	enc, err := encryptOopzPassword("my-secret-pass")
+	if err != nil || len(enc) < 200 {
+		t.Fatalf("encryptOopzPassword failed: len=%d err=%v", len(enc), err)
+	}
+
+	// Test AES settings roundtrip
+	cipherB64 := encryptTestOopzSettings(t, `{"captchaAppid":"193162446","agoraAppId":"ag_app_999"}`)
+	plain, err := decryptOopzSettingsAes(cipherB64)
+	if err != nil || !strings.Contains(string(plain), "ag_app_999") {
+		t.Fatalf("decryptOopzSettingsAes failed: plain=%q err=%v", string(plain), err)
+	}
+}
+
+func TestOopzFlowEndToEnd(t *testing.T) {
+	settingsCipher := encryptTestOopzSettings(t, `{"captchaAppid":"193162446","agoraAppId":"ag_app_test"}`)
+	retried428 := false
+	quitCalled := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/trs/subscribe/v1/list" && !retried428 {
+			retried428 = true
+			w.Header().Set("oopz-check", "A001BBB")
+			w.WriteHeader(428)
+			_, _ = w.Write([]byte(`{"code":"428","message":"switch sign"}`))
+			return
+		}
+		switch r.URL.Path {
+		case "/general/v3/settings":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"systemSettings":"` + settingsCipher + `"}}`))
+		case "/client/v1/sms/v2/sendSmsCode":
+			_, _ = w.Write([]byte(`{"code":"0","data":{}}`))
+		case "/client/v1/login/v2/login":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"uid":"oopz-u1","signature":"sig-xyz","nickname":"OopzTester","avatar":"//cdn.oopz.cn/a.png","stealth":true}}`))
+		case "/uni/login/v1/qr/create":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"code":"qr123","qrContent":"https://oopz.cn/qr/qr123","expire":180}}`))
+		case "/uni/login/v1/qr/status":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"status":"CONFIRMED","uid":"oopz-u2","signature":"sig-qr","nickname":"QRUser"}}`))
+		case "/trs/subscribe/v1/list":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"areas":[{"areaId":"area-1","code":"8888","name":"开黑域","avatar":"http://cdn.oopz.cn/area.png"}]}}`))
+		case "/client/v1/area/v1/detail/v1/channels":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"channels":[{"channelId":"ch-v1","name":"语音频道1","type":"VOICE","hasPassword":true},{"channelId":"ch-t1","name":"文字","type":"TEXT"}]}}`))
+		case "/area/v3/channel/membersByChannels":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"ch-v1":[{"userId":"oopz-u9","userCommonId":"90001","screenSharing":true}]}}`))
+		case "/client/v1/person/v1/personInfos":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"persons":[{"uid":"oopz-u9","userCommonId":"90001","name":"主播小王","avatar":"//cdn.oopz.cn/u9.png"},{"uid":"oopz-u2","userCommonId":"90002","name":"QRUser","avatar":"https://cdn.oopz.cn/u2.png"}]}}`))
+		case "/area/v2/channel/enter":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"roomId":"rtc-room-1","supplier":"AGORA","agoraSign":"007tok_main","userId":"oopz-u1","pid":"10001","expireSeconds":165600}}`))
+		case "/client/v1/area/v1/member/v1/quitChannel":
+			quitCalled = true
+			_, _ = w.Write([]byte(`{"code":"0","data":{}}`))
+		case "/screenSharing/v2/sign":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"sign":"007tok_watch_acct","signPid":"007tok_watch_wildcard","roomId":"rtc-screen-1"}}`))
+		default:
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	prevBase := oopzGatewayBase
+	oopzGatewayBase = srv.URL
+	oopzSignMethod.Store(0)
+	defer func() {
+		oopzGatewayBase = prevBase
+		oopzSignMethod.Store(0)
+	}()
+
+	ctx := context.Background()
+
+	// 1. SMS send asks for captcha first, then sends with ticket/randstr
+	s1, err := sendOopzSMS(ctx, "+86", "13800138000", "", "", "dev-1")
+	if err != nil || !s1.CaptchaRequired || s1.AppID != "193162446" {
+		t.Fatalf("expected captcha challenge: %+v err=%v", s1, err)
+	}
+	s2, err := sendOopzSMS(ctx, "+86", "13800138000", "tk123", "@r1", "dev-1")
+	if err != nil || !s2.Sent {
+		t.Fatalf("expected sms sent: %+v err=%v", s2, err)
+	}
+
+	// 2. Password login
+	loginRes, err := loginOopzPassword(ctx, "+86", "13800138000", "pass1234", "dev-1")
+	if err != nil || !loginRes.LoggedIn || loginRes.UID != "oopz-u1" || loginRes.Nickname != "OopzTester" || loginRes.Avatar != "https://cdn.oopz.cn/a.png" {
+		t.Fatalf("password login failed: %+v err=%v", loginRes, err)
+	}
+
+	// 3. QR create + poll
+	qr, err := createOopzQR(ctx, "dev-1")
+	if err != nil || qr.Code != "qr123" {
+		t.Fatalf("qr create failed: %+v err=%v", qr, err)
+	}
+	st, err := pollOopzQR(ctx, qr.Code, "dev-1")
+	if err != nil || !st.Confirmed || st.UID != "oopz-u2" || st.Avatar != "https://cdn.oopz.cn/u2.png" {
+		t.Fatalf("qr poll failed: %+v err=%v", st, err)
+	}
+
+	auth := oopzAuth{UID: loginRes.UID, Signature: loginRes.Signature, DeviceID: "dev-1"}
+
+	// 4. Areas with 428 sign method auto-switch retry
+	areas, err := fetchOopzAreas(ctx, auth)
+	if err != nil || len(areas) != 1 || areas[0].AreaID != "area-1" || areas[0].Avatar != "https://cdn.oopz.cn/area.png" {
+		t.Fatalf("areas failed: %+v err=%v", areas, err)
+	}
+	if oopzSignMethod.Load() != 1 {
+		t.Fatalf("expected sign method switched to 1, got %d", oopzSignMethod.Load())
+	}
+
+	// 5. Channels + members + personInfos enrichment (filters out TEXT channel)
+	channels, err := fetchOopzChannels(ctx, auth, "area-1")
+	if err != nil || len(channels) != 1 || channels[0].ChannelID != "ch-v1" || !channels[0].HasPassword || len(channels[0].Members) != 1 {
+		t.Fatalf("channels failed: %+v err=%v", channels, err)
+	}
+	m := channels[0].Members[0]
+	if m.Nickname != "主播小王" || m.Avatar != "https://cdn.oopz.cn/u9.png" || !m.ScreenSharing || m.CommonID != "90001" {
+		t.Fatalf("member enrichment failed: %+v", m)
+	}
+
+	// 6. Enter voice (rtcOnly = true -> fetches agoraAppId from settings + immediately calls quitChannel)
+	enter, err := enterOopzVoiceChannel(ctx, auth, "area-1", "ch-v1", "", true)
+	if err != nil || enter.Provider != "agora" || enter.AppID != "ag_app_test" || enter.Token != "007tok_main" || !enter.ChannelExited || !quitCalled {
+		t.Fatalf("enter voice failed: %+v quitCalled=%v err=%v", enter, quitCalled, err)
+	}
+
+	// 7. Screen share RECEIVE sign
+	ss, err := fetchOopzScreenShareSign(ctx, auth, "RECEIVE", "ch-v1", "oopz-u9")
+	if err != nil || ss.SignPID != "007tok_watch_wildcard" || ss.RoomID != "rtc-screen-1" {
+		t.Fatalf("screen share sign failed: %+v err=%v", ss, err)
+	}
+}

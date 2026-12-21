@@ -105,10 +105,101 @@ enum TicketStore {
             remove(account)
         }
     }
+
+    // MARK: - OOPZ Auth & 46h Credential Cache
+
+    static func readOopzAuth() -> OopzAuthRecord? {
+        guard let data = read("oopz_auth") else { return nil }
+        return try? JSONDecoder().decode(OopzAuthRecord.self, from: data)
+    }
+
+    @discardableResult
+    static func saveOopzAuth(_ record: OopzAuthRecord) -> Bool {
+        guard let data = try? JSONEncoder().encode(record) else { return false }
+        return save(data, id: "oopz_auth")
+    }
+
+    @discardableResult
+    static func clearOopzAuth() -> Bool {
+        remove("oopz_auth")
+    }
+
+    static func oopzTicketID(user: String, area: String, channel: String) -> String {
+        "oopz:" + [user, area, channel].joined(separator: ":")
+    }
+
+    @discardableResult
+    static func saveOopzTicket(_ ticket: Ticket) -> Bool {
+        guard let data = try? JSONEncoder().encode(ticket) else { return false }
+        return save(data, id: oopzTicketID(user: ticket.user_id, area: ticket.room_id, channel: ticket.channel_id))
+    }
+
+    static func readOopzTicket(user: String, area: String, channel: String) -> Ticket? {
+        let id = oopzTicketID(user: user, area: area, channel: channel)
+        guard let data = read(id), let ticket = try? JSONDecoder().decode(Ticket.self, from: data) else { return nil }
+        if !ticket.validOopz(user: user, area: area, channel: channel) {
+            if (ticket.expireDate?.timeIntervalSinceNow ?? 0) <= 0 { remove(id) }
+            return nil
+        }
+        return ticket
+    }
+
+    @discardableResult
+    static func removeOopzTicket(user: String, area: String, channel: String) -> Bool {
+        remove(oopzTicketID(user: user, area: area, channel: channel))
+    }
+
+    static func allOopzTickets(user: String) -> [Ticket] {
+        guard !user.isEmpty else { return [] }
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true,
+            kSecReturnData as String: true
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
+              let rows = result as? [[String: Any]] else { return [] }
+        let prefix = "oopz:" + user + ":"
+        var tickets = [Ticket]()
+        for row in rows {
+            guard let account = row[kSecAttrAccount as String] as? String,
+                  account.hasPrefix(prefix),
+                  let data = row[kSecValueData as String] as? Data,
+                  let ticket = try? JSONDecoder().decode(Ticket.self, from: data) else { continue }
+            if ticket.validOopz(user: user, area: ticket.room_id, channel: ticket.channel_id) {
+                tickets.append(ticket)
+            } else if (ticket.expireDate?.timeIntervalSinceNow ?? 0) <= 0 {
+                remove(account)
+            }
+        }
+        return tickets.sorted { ($0.room_id, $0.channel_id) < ($1.room_id, $1.channel_id) }
+    }
+
+    static func clearOopzTickets(user: String) {
+        guard !user.isEmpty else { return }
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
+              let rows = result as? [[String: Any]] else { return }
+        let prefix = "oopz:" + user + ":"
+        for row in rows {
+            guard let account = row[kSecAttrAccount as String] as? String,
+                  account.hasPrefix(prefix) else { continue }
+            remove(account)
+        }
+    }
 }
 
 struct Ticket: Codable, Sendable, Identifiable {
     static let ttl: TimeInterval = 41400 // 11.5 hours, matching desktop credentialTTL
+    static let oopzTTL: TimeInterval = 165600 // 46 hours
 
     let user_id: String
     let room_id: String
@@ -117,8 +208,16 @@ struct Ticket: Codable, Sendable, Identifiable {
     let app_id: String
     let token: String
     let expire_at: String
+    var rtc_room_id: String? = nil
+    var rtc_user_id: String? = nil
+    var pid: String? = nil
 
-    var id: String { "\(room_id):\(channel_id)" }
+    var isOopz: Bool {
+        let p = (provider ?? "volc").lowercased()
+        return p == "agora" || p == "trtc"
+    }
+
+    var id: String { "\(isOopz ? "oopz:" : "")\(room_id):\(channel_id)" }
 
     /// Parses RFC3339 and Go/C++ RFC3339Nano timestamps (e.g. 2026-12-20T09:50:12.123456789+08:00).
     /// Apple's ISO8601DateFormatter fails on >3 fractional digits, so we strip sub-second digits first.
@@ -154,12 +253,30 @@ struct Ticket: Codable, Sendable, Identifiable {
             !app_id.isEmpty && !token.isEmpty && (expireDate?.timeIntervalSinceNow ?? 0) > 60
     }
 
+    func validOopz(user: String, area: String, channel: String) -> Bool {
+        let prov = (provider ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let providerOK = prov == "agora" || prov == "trtc"
+        let userOK = user.isEmpty || user_id == user
+        return providerOK && userOK && room_id == area && channel_id == channel &&
+            !app_id.isEmpty && !token.isEmpty && (expireDate?.timeIntervalSinceNow ?? 0) > 60
+    }
+
     static func make(user: String, room: String, channel: String, app: String, token: String,
                      expireAt: Date = Date().addingTimeInterval(ttl)) -> Ticket {
         let format = ISO8601DateFormatter()
         format.formatOptions = [.withInternetDateTime]
         return Ticket(user_id: user, room_id: room, channel_id: channel, provider: "volc",
                       app_id: app, token: token, expire_at: format.string(from: expireAt))
+    }
+
+    static func makeOopz(user: String, area: String, channel: String, provider: String,
+                         app: String, token: String, rtcRoomID: String, rtcUserID: String,
+                         pid: String, expireAt: Date) -> Ticket {
+        let format = ISO8601DateFormatter()
+        format.formatOptions = [.withInternetDateTime]
+        return Ticket(user_id: user, room_id: area, channel_id: channel, provider: provider,
+                      app_id: app, token: token, expire_at: format.string(from: expireAt),
+                      rtc_room_id: rtcRoomID, rtc_user_id: rtcUserID, pid: pid)
     }
 }
 

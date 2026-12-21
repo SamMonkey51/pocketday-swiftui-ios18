@@ -40,6 +40,7 @@ struct VoiceDeskApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store = VoiceStore()
     @Environment(\.scenePhase) private var scenePhase
+    @State private var channelPasswordInput = ""
 
     var body: some Scene {
         WindowGroup {
@@ -47,6 +48,11 @@ struct VoiceDeskApp: App {
                 .preferredColorScheme(.dark)
                 .tint(VDTheme.mint)
                 .task { await store.restoreLogin() }
+                .onChange(of: scenePhase) { _, newPhase in
+                    if newPhase == .active {
+                        store.media.handleForegroundResume()
+                    }
+                }
                 .task(id: scenePhase) {
                     guard scenePhase == .active else { return }
                     var tick = 0
@@ -60,7 +66,7 @@ struct VoiceDeskApp: App {
                     UIApplication.shared.isIdleTimerDisabled = watching
                 }
                 .alert("VoiceDesk", isPresented: Binding(
-                    get: { store.error != nil && !store.showVoiceStage && !store.showLoginSheet },
+                    get: { store.error != nil && !store.showVoiceStage && !store.showLoginSheet && !store.showOopzLoginSheet },
                     set: { if !$0 { store.error = nil } }
                 ), actions: { Button("好") { store.error = nil } },
                    message: { Text(store.error ?? "") })
@@ -74,11 +80,30 @@ struct VoiceDeskApp: App {
                     }
                     Button("取消", role: .cancel) { store.pendingStealthJoin = nil }
                 }, message: { pending in
+                    let ttlText = pending.room.platform == .oopz ? "46 小时" : "11.5 小时"
+                    let platName = pending.room.platform == .oopz ? "Oopz" : "黑盒"
                     if pending.channel.count > 0 {
-                        Text("「\(pending.channel.name)」暂无本机或远端缓存凭据，且当前有 \(pending.channel.count) 人！继续将会向黑盒发送一次 enter/exit（约 1 秒后退出名单），之后 11.5 小时零痕迹。")
+                        Text("「\(pending.channel.name)」暂无缓存凭据，且当前有 \(pending.channel.count) 人！继续将会向\(platName)短暂进出一次频道取票，之后 \(ttlText)零痕迹。")
                     } else {
-                        Text("「\(pending.channel.name)」暂无本机或远端缓存凭据（当前无人）。点击继续会发送一次 enter/exit 获取 11.5 小时凭据，之后可完全零痕迹隐身进入。")
+                        Text("「\(pending.channel.name)」暂无缓存凭据（当前无人）。点击继续会短暂进出一次频道获取 \(ttlText)凭据，之后可完全零痕迹隐身进入。")
                     }
+                })
+                .alert("输入 Oopz 频道密码", isPresented: Binding(
+                    get: { store.pendingPasswordJoin != nil },
+                    set: { if !$0 { store.pendingPasswordJoin = nil; channelPasswordInput = "" } }
+                ), presenting: store.pendingPasswordJoin, actions: { _ in
+                    SecureField("频道密码", text: $channelPasswordInput)
+                    Button("加入频道") {
+                        let pwd = channelPasswordInput
+                        channelPasswordInput = ""
+                        Task { await store.confirmPendingPasswordJoin(pwd) }
+                    }
+                    Button("取消", role: .cancel) {
+                        channelPasswordInput = ""
+                        store.pendingPasswordJoin = nil
+                    }
+                }, message: { pending in
+                    Text("「\(pending.channel.name)」需要密码才能进入。")
                 })
                 .onReceive(NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)) { _ in
                     Task { await store.leave() }
@@ -108,6 +133,15 @@ private struct MainTabShell: View {
             }
             .toolbarBackground(VDTheme.card, for: .tabBar)
             .toolbarBackground(.visible, for: .tabBar)
+            .sheet(isPresented: $store.showLoginSheet) {
+                LoginSheet(store: store)
+            }
+            .background(
+                Color.clear
+                    .sheet(isPresented: $store.showOopzLoginSheet) {
+                        OopzLoginSheet(store: store)
+                    }
+            )
 
             if store.phase != .idle && !store.showVoiceStage {
                 FloatingVoiceBar(store: store)
@@ -145,7 +179,7 @@ private struct MainTabShell: View {
                 .preferredColorScheme(.dark)
         }
         .sheet(item: Binding(
-            get: { store.showLoginSheet ? nil : store.activeCaptcha },
+            get: { (store.showLoginSheet || store.showOopzLoginSheet) ? nil : store.activeCaptcha },
             set: { if $0 == nil { store.activeCaptcha = nil } }
         )) { challenge in
             TencentCaptchaSheet(challenge: challenge)
@@ -219,13 +253,18 @@ private struct RoomsTab: View {
     @ObservedObject var store: VoiceStore
     let openSettings: () -> Void
     @State private var searchText = ""
+    @State private var showFindOopzArea = false
+    @State private var findAreaCode = ""
+    @State private var findAreaIsInvite = false
 
     private var filteredRooms: [VoiceRoom] {
+        let base = store.allCombinedRooms
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return store.rooms }
-        return store.rooms.filter { room in
+        guard !q.isEmpty else { return base }
+        return base.filter { room in
             room.name.localizedCaseInsensitiveContains(q) ||
                 room.room_id.contains(q) ||
+                (room.areaCode?.contains(q) == true) ||
                 (room.members ?? []).contains { $0.displayName.localizedCaseInsensitiveContains(q) }
         }
     }
@@ -234,11 +273,48 @@ private struct RoomsTab: View {
         NavigationStack {
             ZStack {
                 VDTheme.bg.ignoresSafeArea()
-                if !store.didLoadRooms {
+                if !store.didLoadAnyPlatform {
                     WelcomeSignInView(store: store, openSettings: openSettings)
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 18) {
+                            // Platform filter strip
+                            HStack(spacing: 6) {
+                                ForEach(VoiceStore.PlatformFilter.allCases) { item in
+                                    let active = store.platformFilter == item
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.15)) {
+                                            store.platformFilter = item
+                                        }
+                                    } label: {
+                                        Text(item.rawValue)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(active ? Color.black : VDTheme.textSecondary)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 7)
+                                            .background(active ? VDTheme.mint : VDTheme.card, in: Capsule())
+                                            .overlay(Capsule().strokeBorder(active ? VDTheme.mint : VDTheme.border))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                Spacer()
+                                if let oopz = store.oopzAuth {
+                                    Button {
+                                        Task { await store.toggleOopzStealth() }
+                                    } label: {
+                                        VDPill(
+                                            text: oopz.stealth ? "Oopz 隐身" : "Oopz 在线",
+                                            icon: oopz.stealth ? "moon.fill" : "circle.fill",
+                                            fg: oopz.stealth ? VDTheme.amber : VDTheme.mint,
+                                            bg: oopz.stealth ? VDTheme.amberSoft : VDTheme.mintSoft,
+                                            border: oopz.stealth ? VDTheme.amber.opacity(0.4) : VDTheme.mintBorder
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(store.oopzStealthBusy)
+                                }
+                            }
+
                             if !store.favorites.isEmpty {
                                 VStack(alignment: .leading, spacing: 10) {
                                     Text("收藏频道")
@@ -248,7 +324,7 @@ private struct RoomsTab: View {
                                     ScrollView(.horizontal, showsIndicators: false) {
                                         HStack(spacing: 12) {
                                             ForEach(store.favorites) { fav in
-                                                if let room = store.rooms.first(where: { $0.id == fav.roomID }) {
+                                                if let room = store.findRoom(by: fav.roomID) {
                                                     FavoriteCard(store: store, favorite: fav, room: room)
                                                 }
                                             }
@@ -259,11 +335,11 @@ private struct RoomsTab: View {
 
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack {
-                                    Text("我的房间 · \(filteredRooms.count)")
+                                    Text("房间与域 · \(filteredRooms.count)")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(VDTheme.textSecondary)
                                     Spacer()
-                                    if store.loading {
+                                    if store.loading || store.oopzLoading {
                                         ProgressView().controlSize(.small)
                                     }
                                 }
@@ -271,11 +347,33 @@ private struct RoomsTab: View {
 
                                 if filteredRooms.isEmpty {
                                     VDCard {
-                                        Text(searchText.isEmpty ? "账号中暂无房间" : "没有匹配的房间")
-                                            .font(.subheadline)
-                                            .foregroundStyle(VDTheme.textSecondary)
-                                            .frame(maxWidth: .infinity, alignment: .center)
-                                            .padding(.vertical, 16)
+                                        VStack(spacing: 10) {
+                                            Text(emptyListMessage)
+                                                .font(.subheadline)
+                                                .foregroundStyle(VDTheme.textSecondary)
+                                                .multilineTextAlignment(.center)
+                                            if store.platformFilter == .oopz && store.oopzAuth == nil {
+                                                Button("登录 Oopz 账号") {
+                                                    store.showOopzLoginSheet = true
+                                                }
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.black)
+                                                .padding(.horizontal, 16)
+                                                .padding(.vertical, 8)
+                                                .background(VDTheme.mint, in: Capsule())
+                                            } else if store.platformFilter == .xhh && store.currentUserID.isEmpty {
+                                                Button("登录小黑盒账号") {
+                                                    store.showLoginSheet = true
+                                                }
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.black)
+                                                .padding(.horizontal, 16)
+                                                .padding(.vertical, 8)
+                                                .background(VDTheme.mint, in: Capsule())
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 12)
                                     }
                                 } else {
                                     LazyVStack(spacing: 10) {
@@ -294,20 +392,29 @@ private struct RoomsTab: View {
                         .padding(.bottom, store.phase != .idle ? 84 : 24)
                     }
                     .refreshable {
-                        await store.discover()
+                        if !store.currentUserID.isEmpty { await store.discover() }
+                        if store.oopzAuth != nil { await store.discoverOopzAreas() }
                     }
-                    .searchable(text: $searchText, prompt: "搜索房间或成员")
+                    .searchable(text: $searchText, prompt: "搜索房间、域号或成员")
                 }
             }
             .navigationTitle("VoiceDesk")
             .navigationDestination(for: String.self) { roomID in
-                if let room = store.rooms.first(where: { $0.id == roomID }) {
+                if let room = store.findRoom(by: roomID) {
                     RoomDetailView(store: store, initialRoom: room)
                 }
             }
             .toolbar {
-                if store.didLoadRooms {
-                    ToolbarItem(placement: .topBarTrailing) {
+                if store.didLoadAnyPlatform {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        if store.oopzAuth != nil {
+                            Button {
+                                showFindOopzArea = true
+                            } label: {
+                                Image(systemName: "plus.magnifyingglass")
+                            }
+                            .accessibilityLabel("查找 Oopz 域")
+                        }
                         Button {
                             store.joinInvisible.toggle()
                         } label: {
@@ -323,7 +430,30 @@ private struct RoomsTab: View {
                     }
                 }
             }
+            .alert("查找并添加 Oopz 域", isPresented: $showFindOopzArea) {
+                TextField("输入 Oopz 域号或邀请码", text: $findAreaCode)
+                Button("按域号查找") {
+                    let code = findAreaCode
+                    findAreaCode = ""
+                    Task { _ = await store.findAndAddOopzArea(code: code, isInvite: false) }
+                }
+                Button("按邀请码查找") {
+                    let code = findAreaCode
+                    findAreaCode = ""
+                    Task { _ = await store.findAndAddOopzArea(code: code, isInvite: true) }
+                }
+                Button("取消", role: .cancel) { findAreaCode = "" }
+            } message: {
+                Text("添加后的 Oopz 域会显示在列表中，可随时查看语音频道。")
+            }
         }
+    }
+
+    private var emptyListMessage: String {
+        if !searchText.isEmpty { return "没有匹配的房间或 Oopz 域" }
+        if store.platformFilter == .oopz && store.oopzAuth == nil { return "尚未登录 Oopz 账号" }
+        if store.platformFilter == .xhh && store.currentUserID.isEmpty { return "尚未登录小黑盒账号" }
+        return "当前账号下暂无房间或域"
     }
 }
 
@@ -896,13 +1026,509 @@ private struct LoginSheet: View {
     }
 }
 
+private enum OopzLoginMethod: String, CaseIterable, Identifiable {
+    case sms = "短信"
+    case password = "密码"
+    case qr = "扫码"
+    var id: String { rawValue }
+}
+
+private struct OopzLoginPanelView: View {
+    @ObservedObject var store: VoiceStore
+    var onLoggedIn: (() -> Void)? = nil
+
+    private static let areaCodes: [(code: String, label: String)] = [
+        ("+86", "+86 中国大陆"),
+        ("+852", "+852 中国香港"),
+        ("+853", "+853 中国澳门"),
+        ("+886", "+886 中国台湾"),
+        ("+1", "+1 美国/加拿大"),
+        ("+81", "+81 日本"),
+        ("+82", "+82 韩国")
+    ]
+
+    @State private var method: OopzLoginMethod = .sms
+    @State private var phoneCode = "+86"
+    @State private var phoneNum = ""
+    @State private var smsCode = ""
+    @State private var password = ""
+
+    @State private var sendingSMS = false
+    @State private var submitting = false
+    @State private var smsCooldown = 0
+    @State private var cooldownTask: Task<Void, Never>?
+
+    @State private var qrInfo: OopzQRCreateResult?
+    @State private var qrLoading = false
+    @State private var qrStatusText = "正在获取 Oopz 二维码..."
+    @State private var qrExpired = false
+    @State private var qrTask: Task<Void, Never>?
+
+    @State private var localError: String?
+    @State private var infoMessage: String?
+
+    private var busy: Bool {
+        submitting || store.oopzLoading
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 4) {
+                ForEach(OopzLoginMethod.allCases) { item in
+                    let active = method == item
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            method = item
+                        }
+                    } label: {
+                        Text(item.rawValue)
+                            .font(.subheadline.weight(active ? .semibold : .medium))
+                            .foregroundStyle(active ? .black : VDTheme.textSecondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                active ? VDTheme.accent : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy)
+                }
+            }
+            .padding(4)
+            .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+
+            switch method {
+            case .sms:
+                smsForm
+            case .password:
+                passwordForm
+            case .qr:
+                qrForm
+            }
+
+            if let info = infoMessage, !info.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(VDTheme.mint)
+                    Text(info)
+                        .font(.caption)
+                        .foregroundStyle(VDTheme.mint)
+                }
+            }
+
+            if let err = localError, !err.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(VDTheme.danger)
+                        .padding(.top, 1)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(VDTheme.danger)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(VDTheme.dangerSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VDTheme.danger.opacity(0.35)))
+            }
+        }
+        .onChange(of: method) { _, newValue in
+            localError = nil
+            infoMessage = nil
+            if newValue == .qr {
+                startQRLogin()
+            } else {
+                stopQRPolling()
+            }
+        }
+        .onDisappear {
+            stopQRPolling()
+            cooldownTask?.cancel()
+            cooldownTask = nil
+        }
+    }
+
+    private var phoneInputRow: some View {
+        HStack(spacing: 8) {
+            Menu {
+                ForEach(Self.areaCodes, id: \.code) { item in
+                    Button(item.label) { phoneCode = item.code }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(phoneCode)
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(VDTheme.textPrimary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+                .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+            }
+            .disabled(busy)
+
+            TextField("请输入 Oopz 手机号", text: $phoneNum)
+                .keyboardType(.numberPad)
+                .textContentType(.telephoneNumber)
+                .autocorrectionDisabled()
+                .padding(12)
+                .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+                .disabled(busy)
+        }
+    }
+
+    private var smsForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            phoneInputRow
+
+            HStack(spacing: 8) {
+                TextField("短信验证码", text: $smsCode)
+                    .keyboardType(.numberPad)
+                    .textContentType(.oneTimeCode)
+                    .autocorrectionDisabled()
+                    .padding(12)
+                    .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+                    .disabled(busy)
+
+                Button {
+                    Task { await sendSMSCode() }
+                } label: {
+                    Group {
+                        if sendingSMS {
+                            ProgressView().controlSize(.small).tint(VDTheme.accent)
+                        } else if smsCooldown > 0 {
+                            Text("\(smsCooldown)s 后重发")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(VDTheme.textSecondary)
+                        } else {
+                            Text("获取验证码")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VDTheme.accent)
+                        }
+                    }
+                    .frame(minWidth: 92)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 12)
+                    .background(VDTheme.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.accent.opacity(0.4)))
+                }
+                .buttonStyle(.plain)
+                .disabled(sendingSMS || smsCooldown > 0 || phoneNum.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+                .opacity((smsCooldown > 0 || phoneNum.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? 0.55 : 1)
+            }
+
+            submitButton(
+                title: busy ? "正在登录 Oopz..." : "Oopz 手机号登录",
+                icon: "arrow.right.circle.fill",
+                disabled: phoneNum.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                    smsCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy
+            ) {
+                Task { await submitSMSLogin() }
+            }
+        }
+    }
+
+    private var passwordForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            phoneInputRow
+
+            SecureField("请输入 Oopz 密码", text: $password)
+                .textContentType(.password)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(12)
+                .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+                .disabled(busy)
+
+            submitButton(
+                title: busy ? "正在登录 Oopz..." : "Oopz 密码登录",
+                icon: "lock.open.fill",
+                disabled: phoneNum.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty || busy
+            ) {
+                Task { await submitPasswordLogin() }
+            }
+        }
+    }
+
+    private var qrForm: some View {
+        VStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(.white)
+                    .frame(width: 196, height: 196)
+                if let qrInfo, !qrLoading {
+                    QRCodeView(content: qrInfo.qr_content)
+                        .padding(12)
+                        .frame(width: 196, height: 196)
+                        .opacity(qrExpired ? 0.25 : 1)
+                } else {
+                    ProgressView().tint(.black)
+                }
+
+                if qrExpired {
+                    Button { startQRLogin() } label: {
+                        VStack(spacing: 6) {
+                            Image(systemName: "arrow.clockwise.circle.fill").font(.title2)
+                            Text("点击刷新").font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.black)
+                        .padding(14)
+                        .background(.white.opacity(0.92), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(maxWidth: .infinity)
+
+            HStack(spacing: 6) {
+                Image(systemName: qrExpired ? "clock.badge.exclamationmark" : "qrcode.viewfinder")
+                    .font(.caption)
+                    .foregroundStyle(qrExpired ? VDTheme.amber : VDTheme.accent)
+                Text(qrStatusText)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(VDTheme.textSecondary)
+            }
+
+            ActionChip(title: qrLoading ? "获取中..." : "刷新二维码", icon: "arrow.clockwise", tint: VDTheme.accent) {
+                startQRLogin()
+            }
+            .disabled(qrLoading || busy)
+        }
+    }
+
+    private func submitButton(title: String, icon: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if busy {
+                    ProgressView().tint(.black)
+                } else {
+                    Image(systemName: icon)
+                }
+                Text(title).fontWeight(.semibold)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .foregroundStyle(.black)
+            .background(VDTheme.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.45 : 1)
+    }
+
+    private func startCooldown(_ seconds: Int) {
+        cooldownTask?.cancel()
+        smsCooldown = max(seconds, 15)
+        cooldownTask = Task {
+            while !Task.isCancelled && smsCooldown > 0 {
+                try? await Task.sleep(for: .seconds(1))
+                if Task.isCancelled { return }
+                if smsCooldown > 0 { smsCooldown -= 1 }
+            }
+        }
+    }
+
+    private func sendSMSCode() async {
+        let trimmedPhone = phoneNum.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPhone.isEmpty, !sendingSMS else { return }
+        localError = nil
+        infoMessage = nil
+        sendingSMS = true
+        defer { sendingSMS = false }
+        let devID = store.oopzDeviceID
+        do {
+            var res = try await Signal.oopzSendSMS(phoneCode: phoneCode, phoneNum: trimmedPhone, deviceID: devID)
+            if res.captcha_required == true {
+                guard let ticket = await store.requestCaptcha(appID: res.appid ?? "193162446") else {
+                    localError = "已取消安全验证"
+                    return
+                }
+                res = try await Signal.oopzSendSMS(phoneCode: phoneCode, phoneNum: trimmedPhone,
+                                                   ticket: ticket.ticket, randstr: ticket.randstr, deviceID: devID)
+            }
+            if res.sent == true {
+                startCooldown(res.remain_time ?? 60)
+                infoMessage = (res.msg?.isEmpty == false ? res.msg : nil) ?? "验证码已发送，请查收短信"
+            } else {
+                localError = (res.msg?.isEmpty == false ? res.msg : nil) ?? "发送验证码失败"
+            }
+        } catch {
+            localError = error.localizedDescription
+        }
+    }
+
+    private func submitSMSLogin() async {
+        let trimmedPhone = phoneNum.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCode = smsCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPhone.isEmpty, !trimmedCode.isEmpty, !busy else { return }
+        localError = nil
+        infoMessage = nil
+        submitting = true
+        defer { submitting = false }
+        let devID = store.oopzDeviceID
+        do {
+            let res = try await Signal.oopzLoginSMS(phoneCode: phoneCode, phoneNum: trimmedPhone, code: trimmedCode, deviceID: devID)
+            let record = OopzAuthRecord(
+                uid: res.uid,
+                signature: res.signature,
+                nickname: res.nickname ?? "",
+                avatar: res.avatar,
+                common_id: res.common_id,
+                stealth: res.stealth ?? false,
+                device_id: res.device_id ?? devID
+            )
+            await store.applyOopzLogin(record)
+            onLoggedIn?()
+        } catch {
+            localError = error.localizedDescription
+        }
+    }
+
+    private func submitPasswordLogin() async {
+        let trimmedPhone = phoneNum.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPhone.isEmpty, !password.isEmpty, !busy else { return }
+        localError = nil
+        infoMessage = nil
+        submitting = true
+        defer { submitting = false }
+        let devID = store.oopzDeviceID
+        do {
+            let res = try await Signal.oopzLoginPassword(phoneCode: phoneCode, phoneNum: trimmedPhone, password: password, deviceID: devID)
+            let record = OopzAuthRecord(
+                uid: res.uid,
+                signature: res.signature,
+                nickname: res.nickname ?? "",
+                avatar: res.avatar,
+                common_id: res.common_id,
+                stealth: res.stealth ?? false,
+                device_id: res.device_id ?? devID
+            )
+            await store.applyOopzLogin(record)
+            onLoggedIn?()
+        } catch {
+            localError = error.localizedDescription
+        }
+    }
+
+    private func stopQRPolling() {
+        qrTask?.cancel()
+        qrTask = nil
+        if let code = qrInfo?.code, !code.isEmpty, !qrExpired {
+            let devID = store.oopzDeviceID
+            Task { await Signal.oopzCancelQR(code: code, deviceID: devID) }
+        }
+    }
+
+    private func startQRLogin() {
+        qrTask?.cancel()
+        qrTask = nil
+        localError = nil
+        infoMessage = nil
+        qrLoading = true
+        qrExpired = false
+        qrStatusText = "正在获取 Oopz 二维码..."
+        let devID = store.oopzDeviceID
+        qrTask = Task {
+            do {
+                let info = try await Signal.oopzCreateQR(deviceID: devID)
+                if Task.isCancelled { return }
+                qrInfo = info
+                qrLoading = false
+                qrStatusText = "请使用 Oopz App 扫一扫确认登录"
+                while !Task.isCancelled {
+                    try await Task.sleep(for: .seconds(1.5))
+                    if Task.isCancelled { return }
+                    let poll = try await Signal.oopzPollQR(code: info.code, deviceID: devID)
+                    if Task.isCancelled { return }
+                    if poll.confirmed, let uid = poll.uid, !uid.isEmpty, let sig = poll.signature, !sig.isEmpty {
+                        qrExpired = true
+                        submitting = true
+                        let record = OopzAuthRecord(
+                            uid: uid,
+                            signature: sig,
+                            nickname: poll.nickname ?? "",
+                            avatar: poll.avatar,
+                            common_id: poll.common_id,
+                            stealth: poll.stealth ?? false,
+                            device_id: devID
+                        )
+                        await store.applyOopzLogin(record)
+                        submitting = false
+                        onLoggedIn?()
+                        return
+                    } else if poll.expired || poll.cancelled {
+                        qrExpired = true
+                        qrStatusText = poll.cancelled ? "已取消扫码，请刷新重试" : "二维码已过期，请点击刷新"
+                        return
+                    } else if let msg = poll.message, !msg.isEmpty {
+                        qrStatusText = msg
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                qrLoading = false
+                qrExpired = true
+                qrStatusText = "获取二维码失败，请重试"
+                localError = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct OopzLoginSheet: View {
+    @ObservedObject var store: VoiceStore
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    VDCard(padding: 16) {
+                        OopzLoginPanelView(store: store) {
+                            store.showOopzLoginSheet = false
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .background(VDTheme.bg.ignoresSafeArea())
+            .navigationTitle("登录 Oopz 账号")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { store.showOopzLoginSheet = false }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .tint(VDTheme.accent)
+        .sheet(item: $store.activeCaptcha) { challenge in
+            TencentCaptchaSheet(challenge: challenge)
+                .preferredColorScheme(.dark)
+        }
+        .alert("VoiceDesk", isPresented: Binding(
+            get: { store.error != nil },
+            set: { if !$0 { store.error = nil } }
+        ), actions: { Button("好") { store.error = nil } },
+           message: { Text(store.error ?? "") })
+    }
+}
+
 private struct WelcomeSignInView: View {
     @ObservedObject var store: VoiceStore
     let openSettings: () -> Void
+    @State private var selectedPlatform: VoicePlatform = .xhh
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 22) {
+            VStack(spacing: 20) {
                 VStack(spacing: 10) {
                     ZStack {
                         Circle()
@@ -915,14 +1541,48 @@ private struct WelcomeSignInView: View {
                     Text("VoiceDesk")
                         .font(.title.bold())
                         .foregroundStyle(VDTheme.textPrimary)
-                    Text("低打扰隐身收听与屏幕共享客户端")
+                    Text("支持小黑盒与 Oopz 的隐身语音及屏幕共享客户端")
                         .font(.subheadline)
                         .foregroundStyle(VDTheme.textSecondary)
+                        .multilineTextAlignment(.center)
                 }
-                .padding(.top, 20)
+                .padding(.top, 18)
+
+                // Platform switcher
+                HStack(spacing: 8) {
+                    ForEach(VoicePlatform.allCases) { plat in
+                        let active = selectedPlatform == plat
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) { selectedPlatform = plat }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: plat == .oopz ? "dot.radiowaves.left.and.right" : "cube.fill")
+                                    .font(.caption.weight(.semibold))
+                                Text(plat == .oopz ? "Oopz 账号" : "小黑盒账号")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .foregroundStyle(active ? Color.black : VDTheme.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(
+                                active ? (plat == .oopz ? VDTheme.accent : VDTheme.mint) : VDTheme.card,
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(active ? Color.clear : VDTheme.border)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
 
                 VDCard(padding: 16) {
-                    LoginPanelView(store: store)
+                    if selectedPlatform == .oopz {
+                        OopzLoginPanelView(store: store)
+                    } else {
+                        LoginPanelView(store: store)
+                    }
                 }
 
                 Button(action: openSettings) {
@@ -997,6 +1657,12 @@ private struct RoomRowCard: View {
                                 .font(.headline)
                                 .foregroundStyle(VDTheme.textPrimary)
                                 .lineLimit(1)
+                            VDPill(
+                                text: room.platform.badgeText,
+                                fg: room.platform == .oopz ? VDTheme.accent : VDTheme.mint,
+                                bg: room.platform == .oopz ? VDTheme.accentSoft : VDTheme.mintSoft,
+                                border: room.platform == .oopz ? VDTheme.accent.opacity(0.35) : VDTheme.mintBorder
+                            )
                             if hasSharer {
                                 Image(systemName: "rectangle.inset.filled.and.person.filled")
                                     .font(.caption)
@@ -1007,6 +1673,11 @@ private struct RoomRowCard: View {
                             Text(members.map(\.displayName).joined(separator: "、"))
                                 .font(.caption)
                                 .foregroundStyle(VDTheme.textSecondary)
+                                .lineLimit(1)
+                        } else if room.platform == .oopz, let code = room.areaCode, !code.isEmpty {
+                            Text("Oopz 域号 \(code) · 点击查看语音频道")
+                                .font(.caption)
+                                .foregroundStyle(VDTheme.textSecondary.opacity(0.8))
                                 .lineLimit(1)
                         } else {
                             Text("点击查看语音频道")
@@ -1089,7 +1760,7 @@ private struct RoomDetailView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if store.phase == .idle &&
-                    store.channels.contains(where: { $0.count == 0 && !store.hasCachedCredential(roomID: initialRoom.id, channelID: $0.id) }) {
+                    store.channels.contains(where: { $0.count == 0 && !$0.hasPassword && !store.hasCachedCredential(roomID: initialRoom.room_id, channelID: $0.id, platform: initialRoom.platform) }) {
                     Button {
                         Task { await store.prefetchEmptyChannels() }
                     } label: {
@@ -1159,8 +1830,8 @@ private struct ChannelCard: View {
     let channel: VoiceChannel
 
     var body: some View {
-        let badge = store.cacheBadge(roomID: room.id, channelID: channel.id)
-        let scheduled = store.isRemoteScheduled(roomID: room.id, channelID: channel.id)
+        let badge = store.cacheBadge(roomID: room.room_id, channelID: channel.id, platform: room.platform)
+        let scheduled = room.platform == .xhh && store.isRemoteScheduled(roomID: room.room_id, channelID: channel.id)
         let savedFav = store.favorites.contains { $0.channelID == channel.id && $0.roomID == room.id }
         let isCurrentActive = store.phase != .idle && store.channel?.id == channel.id
         let isResolving = store.resolvingChannelID == channel.id
@@ -1170,6 +1841,11 @@ private struct ChannelCard: View {
                border: isCurrentActive ? VDTheme.mintBorder : VDTheme.border) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
+                    if channel.hasPassword {
+                        Image(systemName: "lock.fill")
+                            .font(.caption)
+                            .foregroundStyle(VDTheme.amber)
+                    }
                     Text(channel.name)
                         .font(.headline)
                         .foregroundStyle(VDTheme.textPrimary)
@@ -1236,6 +1912,9 @@ private struct ChannelCard: View {
                                     Button {
                                         if isCurrentActive {
                                             store.showVoiceStage = true
+                                            if room.platform == .oopz {
+                                                Task { await store.watchOopzMember(member) }
+                                            }
                                         } else {
                                             Task { await store.join(channel, watching: member.user_id) }
                                         }
@@ -1292,7 +1971,7 @@ private struct ChannelCard: View {
                     .disabled(!isCurrentActive && (store.phase != .idle || store.resolvingChannelID != nil))
                     .opacity(!isCurrentActive && store.phase != .idle ? 0.4 : 1)
 
-                    if channel.count == 0 && badge == nil && store.phase == .idle {
+                    if channel.count == 0 && !channel.hasPassword && badge == nil && store.phase == .idle {
                         Button {
                             Task { await store.prefetchCredential(for: channel) }
                         } label: {
@@ -1314,7 +1993,7 @@ private struct ChannelCard: View {
                         .disabled(store.prefetchingChannelID != nil)
                     }
 
-                    if store.hasRemoteConfigured {
+                    if room.platform == .xhh && store.hasRemoteConfigured {
                         Button {
                             Task { await store.toggleRemoteSchedule(room: room, channel: channel) }
                         } label: {
@@ -1475,9 +2154,18 @@ private struct CredentialsTab: View {
                                         Image(systemName: "checkmark.shield.fill")
                                             .foregroundStyle(VDTheme.mint)
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text(store.roomName(for: ticket.room_id))
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(VDTheme.textPrimary)
+                                            HStack(spacing: 6) {
+                                                Text(store.roomName(for: ticket.room_id, platform: ticket.isOopz ? .oopz : .xhh))
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(VDTheme.textPrimary)
+                                                    .lineLimit(1)
+                                                VDPill(
+                                                    text: ticket.isOopz ? "Oopz" : "黑盒",
+                                                    fg: ticket.isOopz ? VDTheme.accent : VDTheme.mint,
+                                                    bg: ticket.isOopz ? VDTheme.accentSoft : VDTheme.mintSoft,
+                                                    border: ticket.isOopz ? VDTheme.accent.opacity(0.35) : VDTheme.mintBorder
+                                                )
+                                            }
                                             Text("频道 \(ticket.channel_id)")
                                                 .font(.caption)
                                                 .foregroundStyle(VDTheme.textSecondary)
@@ -1717,6 +2405,113 @@ private struct SettingsTab: View {
                         }
                     }
 
+                    // OOPZ Account & Login Card
+                    VDCard(padding: 16) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack {
+                                Label("Oopz 账号与登录", systemImage: "dot.radiowaves.left.and.right")
+                                    .font(.headline)
+                                    .foregroundStyle(VDTheme.accent)
+                                Spacer()
+                                if let oopz = store.oopzAuth {
+                                    VDPill(
+                                        text: oopz.stealth ? "已隐身" : "在线",
+                                        icon: oopz.stealth ? "moon.fill" : "checkmark.circle.fill",
+                                        fg: oopz.stealth ? VDTheme.amber : VDTheme.mint,
+                                        bg: oopz.stealth ? VDTheme.amberSoft : VDTheme.mintSoft,
+                                        border: oopz.stealth ? VDTheme.amber.opacity(0.35) : VDTheme.mintBorder
+                                    )
+                                }
+                            }
+
+                            if let oopz = store.oopzAuth {
+                                HStack(spacing: 12) {
+                                    VDAvatar(address: oopz.avatar, name: oopz.displayName, size: 54)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(oopz.displayName)
+                                            .font(.headline)
+                                            .foregroundStyle(VDTheme.textPrimary)
+                                            .lineLimit(1)
+                                        HStack(spacing: 6) {
+                                            Text("ID \(oopz.displayID)")
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(VDTheme.textSecondary)
+                                                .lineLimit(1)
+                                            Button {
+                                                UIPasteboard.general.string = oopz.displayID
+                                                store.notice = "已复制 Oopz ID"
+                                            } label: {
+                                                Image(systemName: "doc.on.doc")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(VDTheme.accent)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(12)
+                                .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(VDTheme.border))
+
+                                Toggle(isOn: Binding(
+                                    get: { oopz.stealth },
+                                    set: { _ in Task { await store.toggleOopzStealth() } }
+                                )) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Oopz 账号全局隐身")
+                                            .font(.subheadline)
+                                        Text("控制 Oopz 在线状态显示（与频道零信令隐身可叠加使用）")
+                                            .font(.caption2)
+                                            .foregroundStyle(VDTheme.textSecondary)
+                                    }
+                                }
+                                .disabled(store.oopzStealthBusy)
+
+                                HStack(spacing: 8) {
+                                    ActionChip(
+                                        title: store.oopzLoading ? "加载中" : "刷新域",
+                                        icon: "arrow.clockwise",
+                                        tint: VDTheme.mint
+                                    ) {
+                                        Task { await store.discoverOopzAreas() }
+                                    }
+                                    ActionChip(
+                                        title: "切换账号",
+                                        icon: "person.2.fill",
+                                        tint: VDTheme.accent
+                                    ) {
+                                        store.showOopzLoginSheet = true
+                                    }
+                                    ActionChip(
+                                        title: "退出登录",
+                                        icon: "rectangle.portrait.and.arrow.right",
+                                        tint: VDTheme.danger
+                                    ) {
+                                        store.logoutOopz()
+                                    }
+                                }
+                                .disabled(accountLocked || store.oopzLoading)
+                                .opacity((accountLocked || store.oopzLoading) ? 0.5 : 1)
+                            } else {
+                                Text("登录 Oopz 账号后可与小黑盒共存，支持 Agora/TRTC 语音频道、46 小时隐身凭据缓存与屏幕共享观看。")
+                                    .font(.caption)
+                                    .foregroundStyle(VDTheme.textSecondary)
+                                Button {
+                                    store.showOopzLoginSheet = true
+                                } label: {
+                                    Label("登录 Oopz 账号（短信 / 密码 / 扫码）", systemImage: "person.badge.plus")
+                                        .font(.subheadline.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 11)
+                                        .foregroundStyle(.black)
+                                        .background(VDTheme.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
                     VDCard(padding: 16) {
                         VStack(alignment: .leading, spacing: 12) {
                             Label("隐身策略", systemImage: "eye.slash.fill")
@@ -1788,7 +2583,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.5.1")
+                            Text("v0.6.0")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
@@ -1802,9 +2597,7 @@ private struct SettingsTab: View {
             .navigationTitle("设置")
             .task(id: store.currentUserID) {
                 await store.refreshProfileIfNeeded()
-            }
-            .sheet(isPresented: $store.showLoginSheet) {
-                LoginSheet(store: store)
+                await store.refreshOopzProfileIfNeeded()
             }
         }
     }
@@ -1925,6 +2718,18 @@ private struct VoiceStageView: View {
             Color.black.ignoresSafeArea()
             VideoSurface(store: store) { toggleFullscreenControls() }
                 .ignoresSafeArea()
+
+            if let status = store.media.videoStatusText {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).tint(VDTheme.mint)
+                    Text(status)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+            }
 
             if controlsVisible {
                 VStack(spacing: 0) {
@@ -2052,9 +2857,7 @@ private struct VoiceStageView: View {
                             .accessibilityLabel("共享声音")
 
                             Button {
-                                if let current = store.media.selected {
-                                    store.selectScreen(current)
-                                }
+                                store.reconnectCurrentScreen()
                                 scheduleAutoHideControls()
                             } label: {
                                 Image(systemName: "arrow.clockwise")
@@ -2156,12 +2959,26 @@ private struct VoiceStageView: View {
                                         }
                                     }
 
-                                    if let selected = store.media.selected {
+                                    if store.media.selected != nil {
                                         ZStack(alignment: .bottomTrailing) {
                                             VideoSurface(store: store) { enterFullscreen() }
                                                 .aspectRatio(16 / 9, contentMode: .fit)
                                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+
+                                            if let status = store.media.videoStatusText {
+                                                HStack(spacing: 6) {
+                                                    ProgressView().controlSize(.small).tint(VDTheme.mint)
+                                                    Text(status)
+                                                        .font(.caption2.weight(.semibold))
+                                                        .foregroundStyle(.white)
+                                                }
+                                                .padding(.horizontal, 11)
+                                                .padding(.vertical, 6)
+                                                .background(.ultraThinMaterial, in: Capsule())
+                                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                                                .allowsHitTesting(false)
+                                            }
 
                                             Button { enterFullscreen() } label: {
                                                 Label("横屏全屏", systemImage: "arrow.up.left.and.arrow.down.right")
@@ -2180,7 +2997,7 @@ private struct VoiceStageView: View {
                                                 .font(.subheadline)
                                             Spacer()
                                             Button("重连画面") {
-                                                store.selectScreen(selected)
+                                                store.reconnectCurrentScreen()
                                             }
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(VDTheme.accent)
@@ -2211,20 +3028,24 @@ private struct VoiceStageView: View {
                                         }
                                     }
 
-                                    if store.media.screens.isEmpty && store.requestedPublisher == nil {
+                                    let oopzSharers = store.joinedPlatform == .oopz
+                                        ? (store.channel?.members ?? []).filter { $0.sharing }
+                                        : []
+                                    if store.media.screens.isEmpty && oopzSharers.isEmpty && store.requestedPublisher == nil {
                                         Text("频道内暂无屏幕共享")
                                             .font(.caption)
                                             .foregroundStyle(VDTheme.textSecondary)
-                                    } else if !store.media.screens.isEmpty {
+                                    } else if !store.media.screens.isEmpty || !oopzSharers.isEmpty {
                                         ScrollView(.horizontal, showsIndicators: false) {
                                             HStack(spacing: 8) {
-                                                ForEach(store.media.screens.keys.sorted(), id: \.self) { id in
-                                                    let active = store.media.selected == id
+                                                ForEach(oopzSharers, id: \.user_id) { sharer in
+                                                    let streamKey = "oopz-watch:\(sharer.user_id)"
+                                                    let active = store.media.selected == streamKey || store.media.selected == sharer.user_id
                                                     Button {
-                                                        store.selectScreen(active ? nil : id)
+                                                        Task { await store.watchOopzMember(sharer) }
                                                     } label: {
                                                         Label(
-                                                            (active ? "正在看 · " : "观看 · ") + store.label(for: id),
+                                                            (active ? "正在看 · " : "观看 · ") + sharer.displayName,
                                                             systemImage: active ? "stop.circle.fill" : "play.circle.fill"
                                                         )
                                                         .font(.caption.weight(.semibold))
@@ -2237,6 +3058,31 @@ private struct VoiceStageView: View {
                                                         )
                                                     }
                                                     .buttonStyle(.plain)
+                                                    .disabled(store.oopzWatchBusy)
+                                                }
+                                                let oopzSharerIDs = Set(oopzSharers.map(\.user_id))
+                                                ForEach(store.media.screens.keys.sorted(), id: \.self) { id in
+                                                    let pub = store.media.screens[id] ?? id
+                                                    if !oopzSharerIDs.contains(pub) && !id.hasPrefix("oopz-watch:") {
+                                                        let active = store.media.selected == id
+                                                        Button {
+                                                            store.selectScreen(active ? nil : id)
+                                                        } label: {
+                                                            Label(
+                                                                (active ? "正在看 · " : "观看 · ") + store.label(for: id),
+                                                                systemImage: active ? "stop.circle.fill" : "play.circle.fill"
+                                                            )
+                                                            .font(.caption.weight(.semibold))
+                                                            .padding(.horizontal, 12)
+                                                            .padding(.vertical, 8)
+                                                            .foregroundStyle(active ? Color.black : VDTheme.textPrimary)
+                                                            .background(
+                                                                active ? VDTheme.mint : Color.white.opacity(0.08),
+                                                                in: Capsule()
+                                                            )
+                                                        }
+                                                        .buttonStyle(.plain)
+                                                    }
                                                 }
                                             }
                                         }

@@ -1,5 +1,13 @@
 import Foundation
 
+enum VoicePlatform: String, Codable, Sendable, CaseIterable, Identifiable {
+    case xhh
+    case oopz
+
+    var id: String { rawValue }
+    var badgeText: String { self == .oopz ? "Oopz" : "黑盒" }
+}
+
 struct VoiceError: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
@@ -12,7 +20,25 @@ struct VoiceRoom: Decodable, Sendable, Identifiable {
     let name: String
     let count: Int?
     let members: [VoiceChannel.Member]?
-    var id: String { room_id }
+    var platform: VoicePlatform = .xhh
+    var areaCode: String? = nil
+
+    var id: String { platform == .oopz ? "oopz:" + room_id : room_id }
+
+    private enum CodingKeys: String, CodingKey {
+        case room_id, avatar, name, count, members
+    }
+
+    init(room_id: String, avatar: String?, name: String, count: Int?,
+         members: [VoiceChannel.Member]?, platform: VoicePlatform = .xhh, areaCode: String? = nil) {
+        self.room_id = room_id
+        self.avatar = avatar
+        self.name = name
+        self.count = count
+        self.members = members
+        self.platform = platform
+        self.areaCode = areaCode
+    }
 }
 
 struct VoiceChannel: Decodable, Sendable, Identifiable {
@@ -20,14 +46,49 @@ struct VoiceChannel: Decodable, Sendable, Identifiable {
     let name: String
     let count: Int
     let members: [Member]?
+    var hasPassword: Bool = false
+
     struct Member: Decodable, Sendable {
         let user_id: String
         let nickname: String
         let avatar: String?
         let sharing: Bool
+        var commonID: String? = nil
+        var micMuted: Bool = false
+        var speakerMuted: Bool = false
+        var stealth: Bool = false
         var displayName: String { nickname.isEmpty ? user_id : nickname }
+
+        private enum CodingKeys: String, CodingKey {
+            case user_id, nickname, avatar, sharing
+        }
+
+        init(user_id: String, nickname: String, avatar: String?, sharing: Bool,
+             commonID: String? = nil, micMuted: Bool = false, speakerMuted: Bool = false, stealth: Bool = false) {
+            self.user_id = user_id
+            self.nickname = nickname
+            self.avatar = avatar
+            self.sharing = sharing
+            self.commonID = commonID
+            self.micMuted = micMuted
+            self.speakerMuted = speakerMuted
+            self.stealth = stealth
+        }
     }
+
     var id: String { channel_id }
+
+    private enum CodingKeys: String, CodingKey {
+        case channel_id, name, count, members
+    }
+
+    init(channel_id: String, name: String, count: Int, members: [Member]?, hasPassword: Bool = false) {
+        self.channel_id = channel_id
+        self.name = name
+        self.count = count
+        self.members = members
+        self.hasPassword = hasPassword
+    }
 }
 
 struct Credentials: Decodable, Sendable {
@@ -36,20 +97,33 @@ struct Credentials: Decodable, Sendable {
     let user_id: String
     let app_id: String
     let token: String
+    var provider: String? = nil
+    var pid: String? = nil
+    var platform: VoicePlatform = .xhh
+    var channelExited: Bool = false
     var source: String? = nil
     var expireAt: Date? = nil
+
+    var rtcProvider: RTCProvider {
+        RTCProvider(rawValue: (provider ?? "volc").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .volc
+    }
 
     private enum CodingKeys: String, CodingKey {
         case session_id, channel_id, user_id, app_id, token
     }
 
     init(session_id: String, channel_id: String, user_id: String, app_id: String, token: String,
-         source: String? = nil, expireAt: Date? = nil) {
+         provider: String? = nil, pid: String? = nil, platform: VoicePlatform = .xhh,
+         channelExited: Bool = false, source: String? = nil, expireAt: Date? = nil) {
         self.session_id = session_id
         self.channel_id = channel_id
         self.user_id = user_id
         self.app_id = app_id
         self.token = token
+        self.provider = provider
+        self.pid = pid
+        self.platform = platform
+        self.channelExited = channelExited
         self.source = source
         self.expireAt = expireAt
     }
@@ -98,6 +172,205 @@ struct AccountProfile: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - OOPZ Models
+
+struct OopzAuthRecord: Codable, Sendable, Equatable {
+    let uid: String
+    let signature: String
+    var nickname: String
+    var avatar: String?
+    var common_id: String?
+    var stealth: Bool
+    var device_id: String
+
+    var displayName: String {
+        nickname.isEmpty ? "Oopz 用户" : nickname
+    }
+
+    var displayID: String {
+        if let cid = common_id, !cid.isEmpty { return cid }
+        return uid
+    }
+}
+
+struct OopzLoginResult: Decodable, Sendable {
+    let logged_in: Bool
+    let uid: String
+    let signature: String
+    let nickname: String?
+    let avatar: String?
+    let common_id: String?
+    let stealth: Bool?
+    let device_id: String?
+}
+
+struct OopzQRCreateResult: Decodable, Sendable {
+    let code: String
+    let qr_content: String
+    let expire_at: Int64
+}
+
+struct OopzQRStatusResult: Decodable, Sendable {
+    let status: String
+    let confirmed: Bool
+    let expired: Bool
+    let cancelled: Bool
+    let uid: String?
+    let signature: String?
+    let nickname: String?
+    let avatar: String?
+    let common_id: String?
+    let stealth: Bool?
+    let message: String?
+}
+
+struct OopzPersonProfile: Decodable, Sendable {
+    let uid: String
+    let common_id: String?
+    let nickname: String?
+    let avatar: String?
+}
+
+struct OopzArea: Decodable, Sendable {
+    let area_id: String
+    let code: String?
+    let name: String
+    let avatar: String?
+    let owner: String?
+    let group_id: String?
+    let group_name: String?
+
+    func toVoiceRoom() -> VoiceRoom {
+        VoiceRoom(
+            room_id: area_id,
+            avatar: avatar,
+            name: name.isEmpty ? "Oopz 域 \(area_id)" : name,
+            count: nil,
+            members: nil,
+            platform: .oopz,
+            areaCode: code
+        )
+    }
+}
+
+struct OopzChannelMember: Decodable, Sendable {
+    let user_id: String
+    let common_id: String?
+    let nickname: String
+    let avatar: String?
+    let mic_muted: Bool
+    let speaker_muted: Bool
+    let screen_sharing: Bool
+    let stealth: Bool
+
+    func toMember() -> VoiceChannel.Member {
+        VoiceChannel.Member(
+            user_id: user_id,
+            nickname: nickname,
+            avatar: avatar,
+            sharing: screen_sharing,
+            commonID: common_id,
+            micMuted: mic_muted,
+            speakerMuted: speaker_muted,
+            stealth: stealth
+        )
+    }
+}
+
+struct OopzChannel: Decodable, Sendable {
+    let channel_id: String
+    let name: String
+    let type: String
+    let group_id: String?
+    let has_password: Bool
+    let count: Int
+    let members: [OopzChannelMember]?
+
+    func toVoiceChannel() -> VoiceChannel {
+        let converted = (members ?? []).map { $0.toMember() }
+        return VoiceChannel(
+            channel_id: channel_id,
+            name: name,
+            count: max(count, converted.count),
+            members: converted,
+            hasPassword: has_password
+        )
+    }
+}
+
+struct OopzEnterVoiceResult: Decodable, Sendable {
+    let area_id: String
+    let channel_id: String
+    let room_id: String
+    let provider: String
+    let supplier: String
+    let app_id: String
+    let token: String
+    let user_id: String
+    let pid: String
+    let expire_seconds: Int64
+    let expire_at: Int64
+    let channel_exited: Bool
+}
+
+struct OopzScreenShareSignResult: Decodable, Sendable {
+    let sign: String
+    let sign_pid: String
+    let room_id: String
+}
+
+enum OopzWatchHelper {
+    static func isLikelyAgoraToken(_ value: String) -> Bool {
+        let s = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.count >= 32 else { return false }
+        if s.hasPrefix("007") || s.hasPrefix("006") { return true }
+        return !s.allSatisfy(\.isNumber)
+    }
+
+    static func resolveAgoraExCredentials(sign: String, signPid: String, fallbackPid: String,
+                                          avoidUid1: UInt = 0, avoidUid2: UInt = 0) -> (token: String, localUid: UInt) {
+        let trimmedSign = sign.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSignPid = signPid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedFallback = fallbackPid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackNumeric = UInt(trimmedFallback) ?? 0
+
+        func collides(_ candidate: UInt) -> Bool {
+            candidate == 0 ||
+                (avoidUid1 != 0 && candidate == avoidUid1) ||
+                (avoidUid2 != 0 && candidate == avoidUid2) ||
+                (fallbackNumeric != 0 && candidate == fallbackNumeric)
+        }
+
+        if isLikelyAgoraToken(trimmedSignPid) {
+            for _ in 0..<32 {
+                let candidate = UInt.random(in: 100_000_000...UInt(Int32.max))
+                if !collides(candidate) {
+                    return (trimmedSignPid, candidate)
+                }
+            }
+            var fallback: UInt = 100_000_001
+            while collides(fallback) { fallback += 1 }
+            return (trimmedSignPid, fallback)
+        }
+
+        if let parsed = UInt(trimmedSignPid), parsed > 0 {
+            return (trimmedSign, parsed)
+        }
+        if fallbackNumeric > 0 {
+            return (trimmedSign, fallbackNumeric)
+        }
+        // FNV-1a deterministic non-zero numeric UID
+        let seed = trimmedSignPid.isEmpty ? trimmedFallback : trimmedSignPid
+        var hash: UInt32 = 2166136261
+        for b in seed.utf8 {
+            hash ^= UInt32(b)
+            hash = hash &* 16777619
+        }
+        let clamped = UInt(hash & 0x7FFF_FFFF)
+        return (trimmedSign, clamped == 0 ? 1 : clamped)
+    }
+}
+
 enum Signal {
     private struct Request: Encodable, Sendable {
         let action: String
@@ -115,6 +388,14 @@ enum Signal {
         var ticket: String? = nil
         var randstr: String? = nil
         var qr: String? = nil
+        var uid: String? = nil
+        var signature: String? = nil
+        var device_id: String? = nil
+        var stealth: Bool? = nil
+        var is_invite: Bool? = nil
+        var anchor: String? = nil
+        var opt_type: String? = nil
+        var uids: [String]? = nil
     }
 
     private struct Reply<T: Decodable>: Decodable {
@@ -136,6 +417,8 @@ enum Signal {
             return reply.data
         }.value
     }
+
+    // MARK: - Heybox
 
     static func rooms(cookie: String) async throws -> [VoiceRoom] {
         try await call(Request(action: "rooms", cookie: cookie), as: [VoiceRoom].self) ?? []
@@ -219,5 +502,114 @@ enum Signal {
     static func leave(_ session: String) async {
         guard !session.isEmpty else { return }
         _ = try? await call(Request(action: "leave", session: session), as: Bool.self)
+    }
+
+    // MARK: - OOPZ
+
+    static func oopzSendSMS(phoneCode: String, phoneNum: String, ticket: String = "", randstr: String = "", deviceID: String) async throws -> SMSSendResult {
+        guard let value = try await call(
+            Request(action: "oopz_sms_send", phone_code: phoneCode, phone_num: phoneNum,
+                    ticket: ticket.isEmpty ? nil : ticket, randstr: randstr.isEmpty ? nil : randstr, device_id: deviceID),
+            as: SMSSendResult.self
+        ) else { throw VoiceError("发送 Oopz 验证码无响应") }
+        return value
+    }
+
+    static func oopzLoginSMS(phoneCode: String, phoneNum: String, code: String, deviceID: String) async throws -> OopzLoginResult {
+        guard let value = try await call(
+            Request(action: "oopz_sms_login", phone_code: phoneCode, phone_num: phoneNum, code: code, device_id: deviceID),
+            as: OopzLoginResult.self
+        ) else { throw VoiceError("Oopz 短信登录无响应") }
+        return value
+    }
+
+    static func oopzLoginPassword(phoneCode: String, phoneNum: String, password: String, deviceID: String) async throws -> OopzLoginResult {
+        guard let value = try await call(
+            Request(action: "oopz_password_login", phone_code: phoneCode, phone_num: phoneNum, password: password, device_id: deviceID),
+            as: OopzLoginResult.self
+        ) else { throw VoiceError("Oopz 密码登录无响应") }
+        return value
+    }
+
+    static func oopzCreateQR(deviceID: String) async throws -> OopzQRCreateResult {
+        guard let value = try await call(
+            Request(action: "oopz_qr_create", device_id: deviceID),
+            as: OopzQRCreateResult.self
+        ) else { throw VoiceError("获取 Oopz 二维码无响应") }
+        return value
+    }
+
+    static func oopzPollQR(code: String, deviceID: String) async throws -> OopzQRStatusResult {
+        guard let value = try await call(
+            Request(action: "oopz_qr_poll", qr: code, device_id: deviceID),
+            as: OopzQRStatusResult.self
+        ) else { throw VoiceError("查询 Oopz 扫码状态无响应") }
+        return value
+    }
+
+    static func oopzCancelQR(code: String, deviceID: String) async {
+        _ = try? await call(Request(action: "oopz_qr_cancel", qr: code, device_id: deviceID), as: Bool.self)
+    }
+
+    static func oopzSetStealth(auth: OopzAuthRecord, stealth: Bool) async throws {
+        _ = try await call(
+            Request(action: "oopz_stealth", uid: auth.uid, signature: auth.signature, device_id: auth.device_id, stealth: stealth),
+            as: Bool.self
+        )
+    }
+
+    static func oopzPersonInfos(auth: OopzAuthRecord, uids: [String]) async throws -> [String: OopzPersonProfile] {
+        try await call(
+            Request(action: "oopz_person_infos", uid: auth.uid, signature: auth.signature, device_id: auth.device_id, uids: uids),
+            as: [String: OopzPersonProfile].self
+        ) ?? [:]
+    }
+
+    static func oopzAreas(auth: OopzAuthRecord) async throws -> [OopzArea] {
+        try await call(
+            Request(action: "oopz_areas", uid: auth.uid, signature: auth.signature, device_id: auth.device_id),
+            as: [OopzArea].self
+        ) ?? []
+    }
+
+    static func oopzFindArea(auth: OopzAuthRecord, code: String, isInvite: Bool) async throws -> OopzArea {
+        guard let value = try await call(
+            Request(action: "oopz_area_find", code: code, uid: auth.uid, signature: auth.signature,
+                    device_id: auth.device_id, is_invite: isInvite),
+            as: OopzArea.self
+        ) else { throw VoiceError("未找到对应的 Oopz 域") }
+        return value
+    }
+
+    static func oopzChannels(auth: OopzAuthRecord, areaID: String) async throws -> [OopzChannel] {
+        try await call(
+            Request(action: "oopz_channels", room: areaID, uid: auth.uid, signature: auth.signature, device_id: auth.device_id),
+            as: [OopzChannel].self
+        ) ?? []
+    }
+
+    static func oopzEnter(auth: OopzAuthRecord, areaID: String, channelID: String, password: String = "", rtcOnly: Bool = true) async throws -> OopzEnterVoiceResult {
+        guard let value = try await call(
+            Request(action: "oopz_enter", room: areaID, channel: channelID, rtc_only: rtcOnly,
+                    password: password.isEmpty ? nil : password, uid: auth.uid, signature: auth.signature, device_id: auth.device_id),
+            as: OopzEnterVoiceResult.self
+        ) else { throw VoiceError("Oopz 进入语音频道无响应") }
+        return value
+    }
+
+    static func oopzQuit(auth: OopzAuthRecord, areaID: String, channelID: String) async {
+        _ = try? await call(
+            Request(action: "oopz_quit", room: areaID, channel: channelID, uid: auth.uid, signature: auth.signature, device_id: auth.device_id),
+            as: Bool.self
+        )
+    }
+
+    static func oopzScreenSign(auth: OopzAuthRecord, optType: String = "RECEIVE", channelID: String, anchor: String = "") async throws -> OopzScreenShareSignResult {
+        guard let value = try await call(
+            Request(action: "oopz_screen_sign", channel: channelID, uid: auth.uid, signature: auth.signature,
+                    device_id: auth.device_id, anchor: anchor.isEmpty ? nil : anchor, opt_type: optType),
+            as: OopzScreenShareSignResult.self
+        ) else { throw VoiceError("获取 Oopz 屏幕共享凭据无响应") }
+        return value
     }
 }

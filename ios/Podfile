@@ -1,7 +1,10 @@
+source 'https://cdn.cocoapods.org/'
 source 'https://github.com/volcengine/volcengine-specs.git'
 platform :ios, '18.0'
 project 'VoiceDesk.xcodeproj'
 target 'VoiceDesk' do
   use_frameworks!
   pod 'VolcEngineRTC', '3.60.108.2300', :subspecs => %w[Core RealXBase RTCFFmpeg]
+  pod 'AgoraRtcEngine_iOS', :subspecs => %w[RtcBasic]
+  pod 'TXLiteAVSDK_TRTC'
 end

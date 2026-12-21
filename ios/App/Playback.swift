@@ -113,6 +113,7 @@ final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
     let canvas = UIView()
     private var lastSize = CGSize.zero
     var tapped: (() -> Void)?
+    var onSurfaceReady: (() -> Void)?
 
     init() {
         super.init(frame: .zero)
@@ -136,11 +137,19 @@ final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil && bounds.width > 1 && bounds.height > 1 {
+            onSurfaceReady?()
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let size = bounds.size
         guard size.width > 0, size.height > 0 else { return }
-        if size != lastSize {
+        let sizeChanged = size != lastSize
+        if sizeChanged {
             lastSize = size
             zoomScale = 1
             canvas.frame = CGRect(origin: .zero, size: size)
@@ -150,6 +159,10 @@ final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
         for child in canvas.subviews where child.frame != canvas.bounds {
             child.frame = canvas.bounds
             child.setNeedsLayout()
+            child.layoutIfNeeded()
+        }
+        if sizeChanged && window != nil {
+            onSurfaceReady?()
         }
     }
 
@@ -173,12 +186,18 @@ struct VideoSurface: UIViewRepresentable {
     func makeUIView(context: Context) -> ShareScrollView {
         let scroll = ShareScrollView()
         scroll.tapped = tapped
+        scroll.onSurfaceReady = { [weak store] in
+            store?.media.rebindVideoCanvas()
+        }
         store.picture.prepare(store.media.surface, host: scroll.canvas)
         return scroll
     }
 
     func updateUIView(_ uiView: ShareScrollView, context: Context) {
         uiView.tapped = tapped
+        uiView.onSurfaceReady = { [weak store] in
+            store?.media.rebindVideoCanvas()
+        }
         store.picture.ensureAttached(store.media.surface, host: uiView.canvas)
         uiView.setNeedsLayout()
     }
