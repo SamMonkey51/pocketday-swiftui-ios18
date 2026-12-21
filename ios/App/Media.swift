@@ -184,7 +184,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
                 }
             } else if agoraWatchExJoined, let conn = agoraWatchConn, conn.channelId != agoraMainChannel, agoraWatchRemoteUID > 0 {
                 let vol = sharedSound ? Int(min(max(shareVolume, 0), 400)) : 0
-                agoraEngine?.adjustUserPlaybackSignalVolumeEx(agoraWatchRemoteUID, volume: Int32(vol), connection: conn)
+                agoraEngine?.adjustUserPlaybackSignalVolumeEx(agoraWatchRemoteUID, volume: vol, connection: conn)
             }
         case .trtc:
             if !screen && !isMutedPlayback {
@@ -213,7 +213,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     private func applyAgoraAINS() {
         guard let agoraEngine else { return }
         let enabled = ansLevel != .disable
-        let rawMode: UInt = (ansLevel == .high) ? 1 : 0
+        let rawMode: Int = (ansLevel == .high) ? 1 : 0
         if let mode = AUDIO_AINS_MODE(rawValue: rawMode) {
             agoraEngine.setAINSMode(enabled, mode: mode)
         }
@@ -911,7 +911,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         canvas.renderMode = fillScreen ? .hidden : .fit
         agoraEngine.setupRemoteVideoEx(canvas, connection: conn)
         if conn.channelId != agoraMainChannel {
-            let vol = sharedSound ? Int32(min(max(shareVolume, 0), 400)) : 0
+            let vol = sharedSound ? Int(min(max(shareVolume, 0), 400)) : 0
             agoraEngine.adjustUserPlaybackSignalVolumeEx(uid, volume: vol, connection: conn)
         }
     }
@@ -971,7 +971,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             opts.autoSubscribeAudio = sharedSound
             agoraEngine.updateChannelEx(with: opts, connection: conn)
             if agoraWatchRemoteUID > 0 {
-                let vol = sharedSound ? Int32(min(max(shareVolume, 0), 400)) : 0
+                let vol = sharedSound ? Int(min(max(shareVolume, 0), 400)) : 0
                 agoraEngine.adjustUserPlaybackSignalVolumeEx(agoraWatchRemoteUID, volume: vol, connection: conn)
             }
         case .trtc:
