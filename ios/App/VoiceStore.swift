@@ -470,6 +470,22 @@ final class VoiceStore: ObservableObject {
         }
     }
 
+    private func mergeOopzRooms(_ fresh: [VoiceRoom], previous: [VoiceRoom]) -> [VoiceRoom] {
+        let prevAvatars = Dictionary(uniqueKeysWithValues: previous.compactMap { r -> (String, String)? in
+            guard let av = r.avatar, !av.isEmpty else { return nil }
+            return (r.id, av)
+        })
+        return fresh.map { room in
+            if (room.avatar ?? "").isEmpty, let oldAvatar = prevAvatars[room.id] {
+                return VoiceRoom(
+                    room_id: room.room_id, avatar: oldAvatar, name: room.name,
+                    count: room.count, members: room.members, platform: room.platform, areaCode: room.areaCode
+                )
+            }
+            return room
+        }
+    }
+
     func discoverOopzAreas() async {
         guard let auth = oopzAuth, !oopzLoading else { return }
         oopzLoading = true
@@ -477,7 +493,7 @@ final class VoiceStore: ObservableObject {
         do {
             let list = try await Signal.oopzAreas(auth: auth)
             guard oopzAuth?.uid == auth.uid else { return }
-            oopzRooms = list.map { $0.toVoiceRoom() }
+            oopzRooms = mergeOopzRooms(list.map { $0.toVoiceRoom() }, previous: oopzRooms)
             didLoadOopzAreas = true
             refreshLocalTickets()
         } catch {
@@ -761,7 +777,7 @@ final class VoiceStore: ObservableObject {
                 }
                 if let auth = oopzAuth, didLoadOopzAreas {
                     if let updatedAreas = try? await Signal.oopzAreas(auth: auth, priority: .utility), oopzAuth?.uid == auth.uid {
-                        let mapped = updatedAreas.map { $0.toVoiceRoom() }
+                        let mapped = mergeOopzRooms(updatedAreas.map { $0.toVoiceRoom() }, previous: oopzRooms)
                         if oopzRooms != mapped { oopzRooms = mapped }
                     }
                 }

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum VDTheme {
     static let bg = Color(red: 0.059, green: 0.078, blue: 0.106)
@@ -68,19 +69,123 @@ struct VDPill: View {
     }
 }
 
+@MainActor
+final class VDAvatarCache {
+    static let shared = VDAvatarCache()
+
+    private static let volatileQueryKeys: Set<String> = [
+        "sign", "signature", "t", "ts", "time", "timestamp", "expire", "expires", "auth_key", "token",
+        "q-signature", "q-sign-time", "q-key-time", "q-sign-algorithm", "q-ak", "q-header-list", "q-url-param-list",
+        "ossaccesskeyid", "x-oss-signature", "x-oss-date", "x-oss-expires", "x-oss-security-token",
+        "x-amz-signature", "x-amz-date", "x-amz-expires", "x-amz-security-token"
+    ]
+
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 300
+        c.totalCostLimit = 40 * 1024 * 1024
+        return c
+    }()
+    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 12
+        cfg.timeoutIntervalForResource = 20
+        cfg.requestCachePolicy = .returnCacheDataElseLoad
+        return URLSession(configuration: cfg)
+    }()
+
+    static func canonicalKey(for rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var comps = URLComponents(string: trimmed) else { return trimmed }
+        if let items = comps.queryItems, !items.isEmpty {
+            let kept = items
+                .filter { !volatileQueryKeys.contains($0.name.lowercased()) }
+                .sorted { $0.name < $1.name }
+            comps.queryItems = kept.isEmpty ? nil : kept
+        }
+        comps.fragment = nil
+        return comps.string ?? trimmed
+    }
+
+    func cachedImage(forKey key: String) -> UIImage? {
+        guard !key.isEmpty else { return nil }
+        return cache.object(forKey: key as NSString)
+    }
+
+    func load(urlString: String, canonicalKey key: String) async -> UIImage? {
+        if let hit = cachedImage(forKey: key) { return hit }
+        if let existing = inFlight[key] {
+            return await existing.value
+        }
+        guard let url = URL(string: urlString) else { return nil }
+        let task = Task<UIImage?, Never> {
+            for attempt in 0..<2 {
+                if Task.isCancelled { return nil }
+                var req = URLRequest(url: url)
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                do {
+                    let (data, resp) = try await session.data(for: req)
+                    if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                        if attempt == 0 {
+                            try? await Task.sleep(for: .milliseconds(350))
+                            continue
+                        }
+                        return nil
+                    }
+                    if let img = UIImage(data: data) {
+                        let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
+                        cache.setObject(img, forKey: key as NSString, cost: max(cost, 1))
+                        return img
+                    }
+                } catch {
+                    if attempt == 0 && !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(350))
+                        continue
+                    }
+                }
+            }
+            return nil
+        }
+        inFlight[key] = task
+        let result = await task.value
+        if inFlight[key] == task {
+            inFlight[key] = nil
+        }
+        return result
+    }
+}
+
 struct VDAvatar: View {
     let address: String?
     let name: String
     var size: CGFloat = 40
     var cornerRadius: CGFloat? = nil
 
+    @State private var loadedImage: UIImage?
+    @State private var loadedKey: String = ""
+
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius ?? size / 2, style: .continuous)
-        let trimmed = address?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let imageURL = (trimmed?.isEmpty == false) ? trimmed.flatMap(URL.init(string:)) : nil
-        AsyncImage(url: imageURL) { phase in
-            if let image = phase.image {
-                image.resizable().scaledToFill()
+        let trimmed = address?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let key = trimmed.isEmpty ? "" : VDAvatarCache.canonicalKey(for: trimmed)
+        let displayedImage: UIImage? = {
+            if !key.isEmpty, let cached = VDAvatarCache.shared.cachedImage(forKey: key) {
+                return cached
+            }
+            if !key.isEmpty && loadedKey == key {
+                return loadedImage
+            }
+            return nil
+        }()
+        // Only trigger reload when canonical key changes OR when image hasn't loaded yet and a fresher signed URL arrives.
+        let loadToken = displayedImage != nil ? key : trimmed
+
+        Group {
+            if let img = displayedImage {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
             } else {
                 ZStack {
                     LinearGradient(
@@ -94,11 +199,28 @@ struct VDAvatar: View {
                 }
             }
         }
-        .id(trimmed ?? "")
         .frame(width: size, height: size)
         .clipShape(shape)
         .overlay(shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
         .accessibilityHidden(true)
+        .task(id: loadToken) {
+            guard !trimmed.isEmpty, !key.isEmpty else {
+                if loadedImage != nil {
+                    loadedImage = nil
+                    loadedKey = ""
+                }
+                return
+            }
+            if let cached = VDAvatarCache.shared.cachedImage(forKey: key) {
+                loadedImage = cached
+                loadedKey = key
+                return
+            }
+            if let fetched = await VDAvatarCache.shared.load(urlString: trimmed, canonicalKey: key) {
+                loadedImage = fetched
+                loadedKey = key
+            }
+        }
     }
 }
 
