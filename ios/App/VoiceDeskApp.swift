@@ -83,7 +83,7 @@ struct VoiceDeskApp: App {
                 ), presenting: store.pendingStealthJoin, actions: { pending in
                     Button(pending.channel.count > 0 ? "仍然短暂取票并进入" : "短暂取票并隐身进入",
                            role: pending.channel.count > 0 ? .destructive : nil) {
-                        Task { await store.confirmPendingStealthJoin() }
+                        Task { await store.confirmPendingStealthJoin(pending) }
                     }
                     Button("取消", role: .cancel) { store.pendingStealthJoin = nil }
                 }, message: { pending in
@@ -97,13 +97,13 @@ struct VoiceDeskApp: App {
                 })
                 .alert("输入 Oopz 频道密码", isPresented: Binding(
                     get: { store.pendingPasswordJoin != nil },
-                    set: { if !$0 { store.pendingPasswordJoin = nil; channelPasswordInput = "" } }
-                ), presenting: store.pendingPasswordJoin, actions: { _ in
+                    set: { if !$0 { store.pendingPasswordJoin = nil } }
+                ), presenting: store.pendingPasswordJoin, actions: { pending in
                     SecureField("频道密码", text: $channelPasswordInput)
                     Button("加入频道") {
                         let pwd = channelPasswordInput
                         channelPasswordInput = ""
-                        Task { await store.confirmPendingPasswordJoin(pwd) }
+                        Task { await store.confirmPendingPasswordJoin(pending, password: pwd) }
                     }
                     Button("取消", role: .cancel) {
                         channelPasswordInput = ""
@@ -1892,13 +1892,23 @@ private struct ChannelCard: View {
                             border: VDTheme.border
                         )
                     } else if store.joinInvisible {
-                        VDPill(
-                            text: "暂无缓存 · 严格模式已拦截信令",
-                            icon: "exclamationmark.shield.fill",
-                            fg: VDTheme.amber,
-                            bg: VDTheme.amberSoft,
-                            border: VDTheme.amber.opacity(0.35)
-                        )
+                        if room.platform == .oopz {
+                            VDPill(
+                                text: "隐身直连 · 自动退信令并缓存 46h",
+                                icon: "eye.slash.fill",
+                                fg: VDTheme.mint,
+                                bg: VDTheme.mintSoft,
+                                border: VDTheme.mintBorder
+                            )
+                        } else {
+                            VDPill(
+                                text: "暂无缓存 · 严格模式已拦截信令",
+                                icon: "exclamationmark.shield.fill",
+                                fg: VDTheme.amber,
+                                bg: VDTheme.amberSoft,
+                                border: VDTheme.amber.opacity(0.35)
+                            )
+                        }
                     }
                     Spacer(minLength: 0)
                 }
@@ -2596,7 +2606,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.6.4")
+                            Text("v0.6.5")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }

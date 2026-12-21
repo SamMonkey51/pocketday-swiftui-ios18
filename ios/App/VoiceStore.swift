@@ -989,8 +989,7 @@ final class VoiceStore: ObservableObject {
         }
     }
 
-    func confirmPendingStealthJoin() async {
-        guard let pending = pendingStealthJoin else { return }
+    func confirmPendingStealthJoin(_ pending: PendingStealthJoin) async {
         pendingStealthJoin = nil
         if room?.id != pending.room.id {
             room = pending.room
@@ -998,8 +997,7 @@ final class VoiceStore: ObservableObject {
         await join(pending.channel, watching: pending.publisher, allowLiveAcquire: true)
     }
 
-    func confirmPendingPasswordJoin(_ password: String) async {
-        guard let pending = pendingPasswordJoin else { return }
+    func confirmPendingPasswordJoin(_ pending: PendingPasswordJoin, password: String) async {
         pendingPasswordJoin = nil
         if room?.id != pending.room.id {
             room = pending.room
@@ -1012,7 +1010,7 @@ final class VoiceStore: ObservableObject {
         let stealth = joinInvisible
 
         if room.platform == .oopz {
-            await joinOopz(room: room, target: target, watching: publisher, allowLiveAcquire: allowLiveAcquire, password: password, stealth: stealth)
+            await joinOopz(room: room, target: target, watching: publisher, password: password, stealth: stealth)
             return
         }
 
@@ -1105,12 +1103,15 @@ final class VoiceStore: ObservableObject {
     }
 
     private func joinOopz(room: VoiceRoom, target: VoiceChannel, watching publisher: String?,
-                          allowLiveAcquire: Bool, password: String, stealth: Bool) async {
+                          password: String, stealth: Bool) async {
         guard let auth = oopzAuth else {
             error = "请先登录 Oopz 账号"
             return
         }
 
+        // Mirror PC VoiceDesk behavior (MainWindow.Oopz.cs + handlers_oopz.cpp):
+        // Oopz stealth reuses 46h cached credentials with zero signaling when available,
+        // and otherwise enters directly via enter + immediate quitChannel without a blocking confirmation dialog.
         var cachedCredential: Credentials?
         if stealth && password.isEmpty {
             if let local = TicketStore.readOopzTicket(user: auth.uid, area: room.room_id, channel: target.id) {
@@ -1129,9 +1130,6 @@ final class VoiceStore: ObservableObject {
                 )
             } else if target.hasPassword {
                 pendingPasswordJoin = PendingPasswordJoin(room: room, channel: target, publisher: publisher)
-                return
-            } else if !allowLiveAcquire && (strictStealth || target.count > 0) {
-                pendingStealthJoin = PendingStealthJoin(room: room, channel: target, publisher: publisher)
                 return
             }
         } else if target.hasPassword && password.isEmpty {
