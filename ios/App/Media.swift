@@ -325,7 +325,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             }
         case .trtc:
             guard let trtcCloud else { return }
-            let clamped = Int(min(max(volume, 0), 150))
+            let clamped = Int32(min(max(volume, 0), 150))
             trtcCloud.setRemoteAudioVolume(userID, volume: clamped)
             if volume <= 0 {
                 trtcCloud.muteRemoteAudio(userID, mute: true)
