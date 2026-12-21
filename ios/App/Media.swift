@@ -49,6 +49,10 @@ enum VoiceInputMode: String, CaseIterable, Identifiable {
     }
 }
 
+final class MicMeter: ObservableObject {
+    @Published var levelDB: Int = -100
+}
+
 private final class AgoraWatchProxy: NSObject, AgoraRtcEngineDelegate {
     var onRemoteVideoState: ((UInt, AgoraVideoRemoteState, AgoraVideoRemoteReason) -> Void)?
     var onUserJoined: ((UInt) -> Void)?
@@ -148,6 +152,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     private(set) var localLinearVolume: Int = 0
     private(set) var localVAD = false
     private(set) var speakingUsers = Set<String>()
+    let meter = MicMeter()
 
     var changed: () -> Void = {}
     var joined: () -> Void = {}
@@ -323,20 +328,25 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         }
     }
 
+    private func setLocalLevel(_ db: Int, linear: Int, vad: Bool) {
+        localLevelDB = db
+        localLinearVolume = linear
+        localVAD = vad
+        if meter.levelDB != db {
+            meter.levelDB = db
+        }
+    }
+
     private func updateLocalGate(clampedDB: Int, linear: Int, vad: Bool) {
         guard micActive else {
             if localLevelDB != -100 || localLinearVolume != 0 {
-                localLevelDB = -100
-                localLinearVolume = 0
-                localVAD = false
-                changed()
+                setLocalLevel(-100, linear: 0, vad: false)
             }
             return
         }
-        localLevelDB = clampedDB
-        localLinearVolume = linear
-        localVAD = vad
+        setLocalLevel(clampedDB, linear: linear, vad: vad)
 
+        let wasTransmitting = transmitting
         if voiceMode == .freeTalk && voiceGateEnabled {
             let triggered = clampedDB >= Int(gateThresholdDB) && (!gateUseVAD || vad)
             if triggered {
@@ -358,7 +368,9 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
                 DispatchQueue.main.asyncAfter(deadline: .now() + hold, execute: work)
             }
         }
-        changed()
+        if transmitting != wasTransmitting {
+            changed()
+        }
     }
 
     private func applyVolume(_ stream: String) {
@@ -433,8 +445,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         agoraLocalAccount = c.user_id
 
         kit.enableAudio()
-        kit.setAudioFrameDelegate(self)
-        kit.setRecordingAudioFrameParametersWithSampleRate(16000, channel: 1, mode: .readOnly, samplesPerCall: 320)
+        kit.setRecordingAudioFrameParametersWithSampleRate(48000, channel: 1, mode: .readOnly, samplesPerCall: 960)
         kit.setChannelProfile(.liveBroadcasting)
         kit.setClientRole(.broadcaster)
         kit.setAudioProfile(.musicStandard)
@@ -475,7 +486,6 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         trtcCloud = cloud
         trtcLocalUser = c.user_id
         cloud.addDelegate(self)
-        cloud.setAudioFrameDelegate(self)
 
         let params = TRTCParams()
         params.sdkAppId = sdkAppID
@@ -532,9 +542,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             } else {
                 micActive = false
                 transmitting = false
-                localLevelDB = -100
-                localLinearVolume = 0
-                localVAD = false
+                setLocalLevel(-100, linear: 0, vad: false)
                 let published = room.publishStreamAudio(false)
                 let stopped = engine.stopAudioCapture()
                 guard stopped == 0 || published == 0 else { throw VoiceError("关闭麦克风失败，请退出频道") }
@@ -545,6 +553,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             if enabled {
                 applyAgoraAINS()
                 agoraEngine.adjustRecordingSignalVolume(Int(micGain))
+                agoraEngine.setAudioFrameDelegate(self)
                 agoraEngine.enableLocalAudio(true)
                 micActive = true
                 let publishImmediately = (voiceMode == .freeTalk && !voiceGateEnabled)
@@ -556,9 +565,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             } else {
                 micActive = false
                 transmitting = false
-                localLevelDB = -100
-                localLinearVolume = 0
-                localVAD = false
+                setLocalLevel(-100, linear: 0, vad: false)
+                agoraEngine.setAudioFrameDelegate(nil)
                 let opts = AgoraRtcChannelMediaOptions()
                 opts.publishMicrophoneTrack = false
                 agoraEngine.muteLocalAudioStream(true)
@@ -569,6 +577,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         case .trtc:
             guard let trtcCloud else { throw VoiceError("语音已断开") }
             if enabled {
+                trtcCloud.setAudioFrameDelegate(self)
                 trtcCloud.setAudioCaptureVolume(Int(min(micGain, 100)))
                 trtcCloud.startLocalAudio(.default)
                 micActive = true
@@ -578,9 +587,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             } else {
                 micActive = false
                 transmitting = false
-                localLevelDB = -100
-                localLinearVolume = 0
-                localVAD = false
+                setLocalLevel(-100, linear: 0, vad: false)
+                trtcCloud.setAudioFrameDelegate(nil)
                 trtcCloud.muteLocalAudio(true)
                 trtcCloud.stopLocalAudio()
             }
@@ -880,6 +888,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         let opts = AgoraRtcChannelMediaOptions()
         opts.channelProfile = .liveBroadcasting
         opts.clientRoleType = .audience
+        opts.audienceLatencyLevel = .ultraLowLatency
         opts.autoSubscribeVideo = true
         opts.autoSubscribeAudio = sharedSound && (roomID != agoraMainChannel)
         opts.publishMicrophoneTrack = false
@@ -1053,9 +1062,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         transmitting = false
         pttPressed = false
         isMutedPlayback = false
-        localLevelDB = -100
-        localLinearVolume = 0
-        localVAD = false
+        setLocalLevel(-100, linear: 0, vad: false)
     }
 
     // MARK: - VolcEngineRTC Delegates
@@ -1217,8 +1224,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             media.micActive = false
             media.transmitting = false
             media.pttPressed = false
-            media.localLevelDB = -100
-            media.localLinearVolume = 0
+            media.setLocalLevel(-100, linear: 0, vad: false)
             _ = media.engine?.stopAudioCapture()
             media.micStopped()
             media.warning("频道停止了麦克风发布（\(reason.rawValue)）")
@@ -1460,7 +1466,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         if db > rawMicPeakDB { rawMicPeakDB = db }
         if linear > rawMicPeakLinear { rawMicPeakLinear = linear }
         rawMicFrameCount += 1
-        guard rawMicFrameCount >= 3 else { return }
+        guard rawMicFrameCount >= 4 else { return }
         let peakDB = rawMicPeakDB
         let peakLinear = rawMicPeakLinear
         rawMicPeakDB = -100
@@ -1480,10 +1486,10 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
 
     func getRecordAudioParams() -> AgoraAudioParams {
         let params = AgoraAudioParams()
-        params.sampleRate = 16000
+        params.sampleRate = 48000
         params.channel = 1
         params.mode = .readOnly
-        params.samplesPerCall = 320
+        params.samplesPerCall = 960
         return params
     }
 

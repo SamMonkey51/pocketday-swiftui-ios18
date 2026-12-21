@@ -720,44 +720,54 @@ final class VoiceStore: ObservableObject {
         let activeOopzUID = oopzAuth?.uid
         let selectedRoom = room
         let connID = connectionID
+        let shouldIncludeRooms = includeRooms && !(showVoiceStage && media.selected != nil)
         do {
             if let selectedRoom {
                 if selectedRoom.platform == .oopz {
                     if let auth = oopzAuth {
-                        let updated = try await Signal.oopzChannels(auth: auth, areaID: selectedRoom.room_id).map { $0.toVoiceChannel() }
+                        let updated = try await Signal.oopzChannels(auth: auth, areaID: selectedRoom.room_id, priority: .utility).map { $0.toVoiceChannel() }
                         guard oopzAuth?.uid == activeOopzUID, room?.id == selectedRoom.id, !loading, connectionID == connID else { return }
-                        channels = updated
+                        if channels != updated { channels = updated }
                         registerOopzMemberAliases(from: updated)
                         if let current = channel, selectedRoom.id == joinedRoomID {
-                            if let match = updated.first(where: { $0.id == current.id }) { channel = match }
-                            else { rosterStale = true; return }
+                            if let match = updated.first(where: { $0.id == current.id }) {
+                                if channel != match { channel = match }
+                            } else {
+                                if !rosterStale { rosterStale = true }
+                                return
+                            }
                         }
-                        rosterStale = false
+                        if rosterStale { rosterStale = false }
                     }
                 } else if didLoadRooms {
-                    let updated = try await Signal.channels(in: selectedRoom.room_id, cookie: account.trimmingCharacters(in: .whitespacesAndNewlines))
+                    let updated = try await Signal.channels(in: selectedRoom.room_id, cookie: account.trimmingCharacters(in: .whitespacesAndNewlines), priority: .utility)
                     guard cookie == account, room?.id == selectedRoom.id, !loading, connectionID == connID else { return }
-                    channels = updated
+                    if channels != updated { channels = updated }
                     if let current = channel, selectedRoom.id == joinedRoomID {
-                        if let match = updated.first(where: { $0.id == current.id }) { channel = match }
-                        else { rosterStale = true; return }
+                        if let match = updated.first(where: { $0.id == current.id }) {
+                            if channel != match { channel = match }
+                        } else {
+                            if !rosterStale { rosterStale = true }
+                            return
+                        }
                     }
-                    rosterStale = false
+                    if rosterStale { rosterStale = false }
                 }
             }
-            if includeRooms {
+            if shouldIncludeRooms {
                 if didLoadRooms && !account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let updated = try await Signal.rooms(cookie: account.trimmingCharacters(in: .whitespacesAndNewlines))
-                    if cookie == account && !loading { rooms = updated }
+                    let updated = try await Signal.rooms(cookie: account.trimmingCharacters(in: .whitespacesAndNewlines), priority: .utility)
+                    if cookie == account && !loading && rooms != updated { rooms = updated }
                 }
                 if let auth = oopzAuth, didLoadOopzAreas {
-                    if let updatedAreas = try? await Signal.oopzAreas(auth: auth), oopzAuth?.uid == auth.uid {
-                        oopzRooms = updatedAreas.map { $0.toVoiceRoom() }
+                    if let updatedAreas = try? await Signal.oopzAreas(auth: auth, priority: .utility), oopzAuth?.uid == auth.uid {
+                        let mapped = updatedAreas.map { $0.toVoiceRoom() }
+                        if oopzRooms != mapped { oopzRooms = mapped }
                     }
                 }
             }
         } catch {
-            if room?.id == selectedRoom?.id { rosterStale = true }
+            if room?.id == selectedRoom?.id && !rosterStale { rosterStale = true }
         }
     }
 

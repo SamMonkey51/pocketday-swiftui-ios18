@@ -14,7 +14,7 @@ struct VoiceError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-struct VoiceRoom: Decodable, Sendable, Identifiable {
+struct VoiceRoom: Decodable, Sendable, Identifiable, Equatable {
     let room_id: String
     let avatar: String?
     let name: String
@@ -41,14 +41,14 @@ struct VoiceRoom: Decodable, Sendable, Identifiable {
     }
 }
 
-struct VoiceChannel: Decodable, Sendable, Identifiable {
+struct VoiceChannel: Decodable, Sendable, Identifiable, Equatable {
     let channel_id: String
     let name: String
     let count: Int
     let members: [Member]?
     var hasPassword: Bool = false
 
-    struct Member: Decodable, Sendable {
+    struct Member: Decodable, Sendable, Equatable {
         let user_id: String
         let nickname: String
         let avatar: String?
@@ -403,8 +403,8 @@ enum Signal {
         let error: String?
     }
 
-    private static func call<T: Decodable & Sendable>(_ input: Request, as type: T.Type) async throws -> T? {
-        try await Task.detached(priority: .userInitiated) {
+    private static func call<T: Decodable & Sendable>(_ input: Request, as type: T.Type, priority: TaskPriority = .userInitiated) async throws -> T? {
+        try await Task.detached(priority: priority) {
             let data = try JSONEncoder().encode(input)
             let json = String(decoding: data, as: UTF8.self)
             guard let pointer = json.withCString({ VDVoiceCall($0) }) else {
@@ -420,12 +420,12 @@ enum Signal {
 
     // MARK: - Heybox
 
-    static func rooms(cookie: String) async throws -> [VoiceRoom] {
-        try await call(Request(action: "rooms", cookie: cookie), as: [VoiceRoom].self) ?? []
+    static func rooms(cookie: String, priority: TaskPriority = .userInitiated) async throws -> [VoiceRoom] {
+        try await call(Request(action: "rooms", cookie: cookie), as: [VoiceRoom].self, priority: priority) ?? []
     }
 
-    static func channels(in room: String, cookie: String) async throws -> [VoiceChannel] {
-        try await call(Request(action: "channels", cookie: cookie, room: room), as: [VoiceChannel].self) ?? []
+    static func channels(in room: String, cookie: String, priority: TaskPriority = .userInitiated) async throws -> [VoiceChannel] {
+        try await call(Request(action: "channels", cookie: cookie, room: room), as: [VoiceChannel].self, priority: priority) ?? []
     }
 
     static func profile(cookie: String, rooms: [String]) async throws -> AccountProfile? {
@@ -491,12 +491,12 @@ enum Signal {
 
     static func rosterChanged(_ session: String) async -> Bool {
         guard !session.isEmpty else { return false }
-        return (try? await call(Request(action: "changed", session: session), as: Bool.self)) == true
+        return (try? await call(Request(action: "changed", session: session), as: Bool.self, priority: .utility)) == true
     }
 
     static func active(_ session: String) async -> Bool {
         guard !session.isEmpty else { return false }
-        return (try? await call(Request(action: "status", session: session), as: Bool.self)) == true
+        return (try? await call(Request(action: "status", session: session), as: Bool.self, priority: .utility)) == true
     }
 
     static func leave(_ session: String) async {
@@ -565,10 +565,10 @@ enum Signal {
         ) ?? [:]
     }
 
-    static func oopzAreas(auth: OopzAuthRecord) async throws -> [OopzArea] {
+    static func oopzAreas(auth: OopzAuthRecord, priority: TaskPriority = .userInitiated) async throws -> [OopzArea] {
         try await call(
             Request(action: "oopz_areas", uid: auth.uid, signature: auth.signature, device_id: auth.device_id),
-            as: [OopzArea].self
+            as: [OopzArea].self, priority: priority
         ) ?? []
     }
 
@@ -581,10 +581,10 @@ enum Signal {
         return value
     }
 
-    static func oopzChannels(auth: OopzAuthRecord, areaID: String) async throws -> [OopzChannel] {
+    static func oopzChannels(auth: OopzAuthRecord, areaID: String, priority: TaskPriority = .userInitiated) async throws -> [OopzChannel] {
         try await call(
             Request(action: "oopz_channels", room: areaID, uid: auth.uid, signature: auth.signature, device_id: auth.device_id),
-            as: [OopzChannel].self
+            as: [OopzChannel].self, priority: priority
         ) ?? []
     }
 

@@ -65,7 +65,8 @@ struct VoiceDeskApp: App {
                     while !Task.isCancelled {
                         await store.refreshRoster(includeRooms: tick % 3 == 0)
                         tick += 1
-                        do { try await Task.sleep(for: .seconds(12)) } catch { return }
+                        let interval = (store.showVoiceStage && store.media.selected != nil) ? 20 : 12
+                        do { try await Task.sleep(for: .seconds(interval)) } catch { return }
                     }
                 }
                 .onChange(of: scenePhase == .active && store.media.selected != nil, initial: true) { _, watching in
@@ -2595,7 +2596,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.6.2")
+                            Text("v0.6.3")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
@@ -3392,7 +3393,7 @@ private struct AudioProcessingCard: View {
 
                 if showLiveMeter {
                     MicLevelMeter(
-                        levelDB: store.mic ? media.localLevelDB : -100,
+                        meter: media.meter,
                         thresholdDB: media.gateThresholdDB,
                         showGate: media.voiceMode == .freeTalk && media.voiceGateEnabled,
                         micActive: store.mic,
@@ -3588,11 +3589,15 @@ private struct AudioProcessingCard: View {
 }
 
 private struct MicLevelMeter: View {
-    let levelDB: Int
+    @ObservedObject var meter: MicMeter
     let thresholdDB: Double
     let showGate: Bool
     let micActive: Bool
     let transmitting: Bool
+
+    private var levelDB: Int {
+        micActive ? meter.levelDB : -100
+    }
 
     private var normalizedLevel: CGFloat {
         guard micActive else { return 0 }

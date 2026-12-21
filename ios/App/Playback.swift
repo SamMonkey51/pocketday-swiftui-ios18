@@ -61,7 +61,7 @@ final class SharePicture: NSObject, AVPictureInPictureControllerDelegate {
             schedulePiPSetup(for: host)
         } else {
             attach(to: host)
-            if configuredHost !== host || controller == nil {
+            if (configuredHost !== host || controller == nil) && setupTask == nil {
                 schedulePiPSetup(for: host)
             }
         }
@@ -127,15 +127,20 @@ final class SharePicture: NSObject, AVPictureInPictureControllerDelegate {
 
     private func attach(to parent: UIView) {
         guard let surface else { return }
+        var needsLayout = false
         if surface.superview !== parent {
             surface.removeFromSuperview()
             parent.addSubview(surface)
+            needsLayout = true
         }
         if surface.frame != parent.bounds {
             surface.frame = parent.bounds
+            needsLayout = true
         }
         surface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        surface.setNeedsLayout()
+        if needsLayout {
+            surface.setNeedsLayout()
+        }
     }
 
     func toggle() {
@@ -298,8 +303,11 @@ struct VideoSurface: UIViewRepresentable {
         uiView.onSurfaceReady = { [weak store] in
             store?.media.rebindVideoCanvas()
         }
+        let needsAttach = store.media.surface.superview !== uiView.canvas || store.media.surface.frame != uiView.canvas.bounds
         store.picture.ensureAttached(store.media.surface, host: uiView.canvas)
-        uiView.setNeedsLayout()
+        if needsAttach {
+            uiView.setNeedsLayout()
+        }
     }
 
     static func dismantleUIView(_ uiView: ShareScrollView, coordinator: Coordinator) {
