@@ -71,7 +71,7 @@ private final class AgoraWatchProxy: NSObject, AgoraRtcEngineDelegate {
 
 // All mutations and UI notifications run on the main queue. A callback queued by
 // a previous room must never attach a stream to the next room's canvas.
-final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRtcEngineDelegate, TRTCCloudDelegate {
+final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRtcEngineDelegate, AgoraAudioFrameDelegate, TRTCCloudDelegate, TRTCAudioFrameDelegate {
     private(set) var activeProvider: RTCProvider = .volc
     private var sessionToken = UUID()
 
@@ -115,6 +115,14 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     private var graceTimer: DispatchWorkItem?
     private var gateCloseTimer: DispatchWorkItem?
     private var isMutedPlayback = false
+
+    // Raw PCM mic metering for Agora & TRTC (pre-mute so voice gate never deadlocks while muted)
+    private var rawMicPeakDB: Int = -100
+    private var rawMicPeakLinear: Int = 0
+    private var rawMicFrameCount: Int = 0
+    private var lastRawMicFrameAt: CFTimeInterval = 0
+    private var lastSDKLocalReportAt: CFTimeInterval = 0
+    private var lastSDKLocalVAD = false
 
     private var voiceVolume = UserDefaults.standard.object(forKey: "voiceVolume") as? Double ?? 100
     private var shareVolume = UserDefaults.standard.object(forKey: "shareVolume") as? Double ?? 100
@@ -306,10 +314,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             }
         case .agora:
             guard let agoraEngine else { return }
-            let opts = AgoraRtcChannelMediaOptions()
-            opts.publishMicrophoneTrack = enabled
             _ = agoraEngine.muteLocalAudioStream(!enabled)
-            _ = agoraEngine.updateChannel(with: opts)
             transmitting = enabled
         case .trtc:
             guard let trtcCloud else { return }
@@ -428,6 +433,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         agoraLocalAccount = c.user_id
 
         kit.enableAudio()
+        kit.setAudioFrameDelegate(self)
+        kit.setRecordingAudioFrameParametersWithSampleRate(16000, channel: 1, mode: .readOnly, samplesPerCall: 320)
         kit.setChannelProfile(.liveBroadcasting)
         kit.setClientRole(.broadcaster)
         kit.setAudioProfile(.musicStandard)
@@ -468,6 +475,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         trtcCloud = cloud
         trtcLocalUser = c.user_id
         cloud.addDelegate(self)
+        cloud.setAudioFrameDelegate(self)
 
         let params = TRTCParams()
         params.sdkAppId = sdkAppID
@@ -541,7 +549,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
                 micActive = true
                 let publishImmediately = (voiceMode == .freeTalk && !voiceGateEnabled)
                 let opts = AgoraRtcChannelMediaOptions()
-                opts.publishMicrophoneTrack = publishImmediately
+                opts.publishMicrophoneTrack = true
                 agoraEngine.muteLocalAudioStream(!publishImmediately)
                 _ = agoraEngine.updateChannel(with: opts)
                 transmitting = publishImmediately
@@ -1002,6 +1010,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         // Agora teardown
         stopAgoraWatchInternal()
         if let agoraEngine {
+            agoraEngine.setAudioFrameDelegate(nil)
             agoraEngine.leaveChannel(nil)
             AgoraRtcEngineKit.destroy()
             self.agoraEngine = nil
@@ -1017,12 +1026,19 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
                 trtcCloud.stopRemoteView(prev, streamType: .sub)
                 trtcActiveSubWatchUser = nil
             }
+            trtcCloud.setAudioFrameDelegate(nil)
             trtcCloud.stopLocalAudio()
             trtcCloud.exitRoom()
             trtcCloud.removeDelegate(self)
             self.trtcCloud = nil
         }
         trtcLocalUser = ""
+        rawMicPeakDB = -100
+        rawMicPeakLinear = 0
+        rawMicFrameCount = 0
+        lastRawMicFrameAt = 0
+        lastSDKLocalReportAt = 0
+        lastSDKLocalVAD = false
 
         voiceTracks.removeAll()
         subscribedAudio.removeAll()
@@ -1383,26 +1399,121 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         DispatchQueue.main.async { [weak self] in
             guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
             var nextSpeaking = Set<String>()
+            var sawLocal = false
+            var sawRemote = false
             var localVol = 0
             var localVad = false
             for sp in speakers {
                 let vol = Int(sp.volume)
                 if sp.uid == 0 {
+                    sawLocal = true
                     localVol = vol
                     localVad = sp.vad != 0
-                } else if vol >= 15 {
-                    let key = self.agoraUIDToAccount[sp.uid] ?? String(sp.uid)
-                    nextSpeaking.insert(key)
-                    nextSpeaking.insert(String(sp.uid))
+                } else {
+                    sawRemote = true
+                    if vol >= 15 {
+                        let key = self.agoraUIDToAccount[sp.uid] ?? String(sp.uid)
+                        nextSpeaking.insert(key)
+                        nextSpeaking.insert(String(sp.uid))
+                    }
                 }
             }
-            let db = localVol <= 0 ? -100 : max(-70, min(0, Int(20.0 * log10(Double(localVol) / 255.0))))
-            self.updateLocalGate(clampedDB: db, linear: localVol, vad: localVad)
-            if self.speakingUsers != nextSpeaking {
-                self.speakingUsers = nextSpeaking
-                self.changed()
+            let now = CACurrentMediaTime()
+            if sawLocal {
+                if localVol > 0 {
+                    self.lastSDKLocalReportAt = now
+                    self.lastSDKLocalVAD = localVad
+                }
+                let hasRawPCM = (now - self.lastRawMicFrameAt) < 0.5
+                if !hasRawPCM && (localVol > 0 || self.transmitting) {
+                    let db = localVol <= 0 ? -100 : max(-70, min(0, Int(20.0 * log10(Double(localVol) / 255.0))))
+                    self.updateLocalGate(clampedDB: db, linear: localVol, vad: localVad)
+                }
+            }
+            if sawRemote || !sawLocal {
+                if self.speakingUsers != nextSpeaking {
+                    self.speakingUsers = nextSpeaking
+                    self.changed()
+                }
             }
         }
+    }
+
+    // MARK: - Raw PCM Mic Metering (AgoraAudioFrameDelegate + TRTCAudioFrameDelegate)
+
+    private static func computePCMLevel(bytes: UnsafeRawPointer, sampleCount: Int) -> (db: Int, linear: Int) {
+        guard sampleCount > 0 else { return (-100, 0) }
+        var sumSq: Double = 0
+        for i in 0..<sampleCount {
+            let sample = bytes.loadUnaligned(fromByteOffset: i * MemoryLayout<Int16>.size, as: Int16.self)
+            let s = Double(sample) / 32768.0
+            sumSq += s * s
+        }
+        let rms = sqrt(sumSq / Double(sampleCount))
+        guard rms > 1e-6 else { return (-100, 0) }
+        let db = max(-100, min(0, Int((20.0 * log10(rms)).rounded())))
+        let linear = min(255, Int((rms * 255.0).rounded()))
+        return (db, linear)
+    }
+
+    private func ingestRawMicFrame(db: Int, linear: Int, provider: RTCProvider) {
+        if db > rawMicPeakDB { rawMicPeakDB = db }
+        if linear > rawMicPeakLinear { rawMicPeakLinear = linear }
+        rawMicFrameCount += 1
+        guard rawMicFrameCount >= 3 else { return }
+        let peakDB = rawMicPeakDB
+        let peakLinear = rawMicPeakLinear
+        rawMicPeakDB = -100
+        rawMicPeakLinear = 0
+        rawMicFrameCount = 0
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.activeProvider == provider, self.micActive else { return }
+            let now = CACurrentMediaTime()
+            self.lastRawMicFrameAt = now
+            let sdkVadLive = (now - self.lastSDKLocalReportAt) < 0.6
+            let vad = sdkVadLive ? self.lastSDKLocalVAD : (peakDB >= Int(self.gateThresholdDB))
+            self.updateLocalGate(clampedDB: peakDB, linear: peakLinear, vad: vad)
+        }
+    }
+
+    func getObservedAudioFramePosition() -> AgoraAudioFramePosition { .record }
+
+    func getRecordAudioParams() -> AgoraAudioParams {
+        let params = AgoraAudioParams()
+        params.sampleRate = 16000
+        params.channel = 1
+        params.mode = .readOnly
+        params.samplesPerCall = 320
+        return params
+    }
+
+    func getPlaybackAudioParams() -> AgoraAudioParams { AgoraAudioParams() }
+    func getMixedAudioParams() -> AgoraAudioParams { AgoraAudioParams() }
+    func getEarMonitoringAudioParams() -> AgoraAudioParams { AgoraAudioParams() }
+
+    func onRecordAudioFrame(_ frame: AgoraAudioFrame, channelId: String) -> Bool {
+        guard let buffer = frame.buffer, frame.bytesPerSample == 2 else { return true }
+        let count = frame.samplesPerChannel * frame.channels
+        guard count > 0 else { return true }
+        let (db, linear) = Self.computePCMLevel(bytes: buffer, sampleCount: count)
+        ingestRawMicFrame(db: db, linear: linear, provider: .agora)
+        return true
+    }
+
+    func onPlaybackAudioFrame(_ frame: AgoraAudioFrame, channelId: String) -> Bool { true }
+    func onMixedAudioFrame(_ frame: AgoraAudioFrame, channelId: String) -> Bool { true }
+    func onPlaybackAudioFrame(beforeMixing frame: AgoraAudioFrame, channelId: String, uid: UInt) -> Bool { true }
+    func onEarMonitoringAudioFrame(_ frame: AgoraAudioFrame) -> Bool { true }
+
+    func onCapturedAudioFrame(_ frame: TRTCAudioFrame) {
+        let pcmData: Data? = frame.data
+        guard let data = pcmData, data.count >= 2 else { return }
+        let sampleCount = data.count / MemoryLayout<Int16>.size
+        let (db, linear) = data.withUnsafeBytes { raw -> (Int, Int) in
+            guard let base = raw.baseAddress else { return (-100, 0) }
+            return Self.computePCMLevel(bytes: base, sampleCount: sampleCount)
+        }
+        ingestRawMicFrame(db: db, linear: linear, provider: .trtc)
     }
 
     // MARK: - TRTCCloudDelegate (OOPZ TRTC)
@@ -1485,8 +1596,12 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
                     nextSpeaking.insert(uid)
                 }
             }
-            let db = localVol <= 0 ? -100 : max(-70, min(0, Int(20.0 * log10(Double(localVol) / 100.0))))
-            self.updateLocalGate(clampedDB: db, linear: localVol * 255 / 100, vad: localVol >= 8)
+            let now = CACurrentMediaTime()
+            let hasRawPCM = (now - self.lastRawMicFrameAt) < 0.5
+            if !hasRawPCM {
+                let db = localVol <= 0 ? -100 : max(-70, min(0, Int(20.0 * log10(Double(localVol) / 100.0))))
+                self.updateLocalGate(clampedDB: db, linear: localVol * 255 / 100, vad: localVol >= 8)
+            }
             if self.speakingUsers != nextSpeaking {
                 self.speakingUsers = nextSpeaking
                 self.changed()
