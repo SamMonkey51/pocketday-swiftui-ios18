@@ -5,6 +5,6 @@ project 'VoiceDesk.xcodeproj'
 target 'VoiceDesk' do
   use_frameworks!
   pod 'VolcEngineRTC', '3.60.108.2300', :subspecs => %w[Core RealXBase RTCFFmpeg]
-  pod 'AgoraRtcEngine_iOS', :subspecs => %w[RtcBasic]
+  pod 'AgoraRtcEngine_iOS', :subspecs => %w[RtcBasic AINS AIAEC]
   pod 'TXLiteAVSDK_TRTC'
 end

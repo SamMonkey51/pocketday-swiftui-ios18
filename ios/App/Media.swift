@@ -49,6 +49,58 @@ enum VoiceInputMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum OopzNoiseModel: String, CaseIterable, Identifiable {
+    case common = "common"
+    case deep = "deep"
+    case extreme = "extreme"
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .common: return "通用降噪"
+        case .deep: return "深度降噪"
+        case .extreme: return "极致 (Beta)"
+        }
+    }
+    var summary: String {
+        switch self {
+        case .common: return "第一代降噪，在各种噪音环境下保持稳定自然的人声表现。"
+        case .deep: return "第二代降噪，在嘈杂环境下表现更出色，更好消除键盘声。"
+        case .extreme: return "第三代多噪音源 AI 降噪；若遇吞字或声音忽大忽小建议切回通用或深度。"
+        }
+    }
+}
+
+enum OopzAgcMode: String, CaseIterable, Identifiable {
+    case off = "off"
+    case weak = "weak"
+    case strong = "strong"
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .off: return "关闭"
+        case .weak: return "标准"
+        case .strong: return "增强"
+        }
+    }
+}
+
+enum OopzAudioQuality: Int, CaseIterable, Identifiable {
+    case high64 = 64
+    case ultra128 = 128
+    case lossless192 = 192
+
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .high64: return "高 64k"
+        case .ultra128: return "极高 128k"
+        case .lossless192: return "无损 192k"
+        }
+    }
+}
+
 final class MicMeter: ObservableObject {
     @Published var levelDB: Int = -100
 }
@@ -135,6 +187,20 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         let raw = UserDefaults.standard.object(forKey: "ansLevel") as? Int ?? AnsLevel.automatic.rawValue
         return AnsLevel(rawValue: raw) ?? .automatic
     }()
+    private(set) var oopzAiNoiseEnabled: Bool = UserDefaults.standard.object(forKey: "oopzAiNoiseEnabled") as? Bool ?? true
+    private(set) var oopzNoiseModel: OopzNoiseModel = {
+        let raw = UserDefaults.standard.string(forKey: "oopzNoiseModel") ?? OopzNoiseModel.deep.rawValue
+        return OopzNoiseModel(rawValue: raw) ?? .deep
+    }()
+    private(set) var oopzAecEnabled: Bool = UserDefaults.standard.object(forKey: "oopzAecEnabled") as? Bool ?? true
+    private(set) var oopzAgcMode: OopzAgcMode = {
+        let raw = UserDefaults.standard.string(forKey: "oopzAgcMode") ?? OopzAgcMode.weak.rawValue
+        return OopzAgcMode(rawValue: raw) ?? .weak
+    }()
+    private(set) var oopzAudioQuality: OopzAudioQuality = {
+        let raw = UserDefaults.standard.object(forKey: "oopzAudioQuality") as? Int ?? OopzAudioQuality.ultra128.rawValue
+        return OopzAudioQuality(rawValue: raw) ?? .ultra128
+    }()
     private(set) var micGain: Double = UserDefaults.standard.object(forKey: "micGain") as? Double ?? 100
     private(set) var voiceMode: VoiceInputMode = {
         let raw = UserDefaults.standard.string(forKey: "voiceMode") ?? VoiceInputMode.freeTalk.rawValue
@@ -210,26 +276,182 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     func setAnsLevel(_ level: AnsLevel) {
         ansLevel = level
         UserDefaults.standard.set(level.rawValue, forKey: "ansLevel")
-        switch activeProvider {
-        case .volc:
-            if let mode = ByteRTCAnsMode(rawValue: level.rawValue) {
-                _ = engine?.setAnsMode(mode)
-            }
-        case .agora:
-            applyAgoraAINS()
-        case .trtc:
-            break
+        if activeProvider == .volc, let mode = ByteRTCAnsMode(rawValue: level.rawValue) {
+            _ = engine?.setAnsMode(mode)
         }
         changed()
     }
 
-    private func applyAgoraAINS() {
-        guard let agoraEngine else { return }
-        let enabled = ansLevel != .disable
-        let rawMode: Int = (ansLevel == .high) ? 1 : 0
-        if let mode = AUDIO_AINS_MODE(rawValue: rawMode) {
-            agoraEngine.setAINSMode(enabled, mode: mode)
+    func setOopzAiNoiseEnabled(_ enabled: Bool) {
+        oopzAiNoiseEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "oopzAiNoiseEnabled")
+        applyOopzAudioProcessing()
+        changed()
+    }
+
+    func setOopzNoiseModel(_ model: OopzNoiseModel) {
+        oopzNoiseModel = model
+        UserDefaults.standard.set(model.rawValue, forKey: "oopzNoiseModel")
+        applyOopzAudioProcessing()
+        changed()
+    }
+
+    func setOopzAecEnabled(_ enabled: Bool) {
+        oopzAecEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "oopzAecEnabled")
+        applyOopzAudioProcessing()
+        changed()
+    }
+
+    func setOopzAgcMode(_ mode: OopzAgcMode) {
+        oopzAgcMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "oopzAgcMode")
+        applyOopzAudioProcessing()
+        changed()
+    }
+
+    func setOopzAudioQuality(_ quality: OopzAudioQuality) {
+        oopzAudioQuality = quality
+        UserDefaults.standard.set(quality.rawValue, forKey: "oopzAudioQuality")
+        applyOopzAudioQuality()
+        changed()
+    }
+
+    // Exact BGNS presets extracted from Oopz desktop client (app.so)
+    private static let oopzBgnsCommonJSON = #"{"che.audio.bgns_config":{"bgNSpreset":1,"bgNSmode":0,"bgNSThreshold":25,"bgNSAttackTime":400,"bgNSAttackHoldTime":150,"bgNSReleaseTime":80,"bgNSReleaseHoldTime":10,"bgNSThreshold_releaselevel":18,"bgNSThreshold_releasetime":5000,"bgNSMiniThreshold":0,"bgNSThreshold_startuptime":30}}"#
+    private static let oopzBgnsDeepJSON = #"{"che.audio.bgns_config":{"bgNSpreset":2,"bgNSmode":2,"bgNSThreshold":500,"bgNSAttackTime":400,"bgNSAttackHoldTime":150,"bgNSReleaseTime":20,"bgNSReleaseHoldTime":10,"bgNSThreshold_releaselevel":18,"bgNSThreshold_releasetime":8000,"bgNSMiniThreshold":200,"bgNSThreshold_startuptime":30,"bgNSnoise_detect_time":3000}}"#
+    private static let oopzBgnsExtremeJSON = #"{"che.audio.bgns_config":{"bgNSpreset":3,"bgNSmode":3,"bgNSThreshold":500,"bgNSAttackTime":400,"bgNSAttackHoldTime":150,"bgNSReleaseTime":1000,"bgNSReleaseHoldTime":2,"bgNSThreshold_releaselevel":18,"bgNSThreshold_releasetime":8000,"bgNSMiniThreshold":200,"bgNSThreshold_startuptime":30,"bgNSratio_section1":2,"bgNSratio_section2":2,"bgNSratio_section3":2,"bgNSratio_section4":2,"bgNSratio_section5":2,"bgNSratio_section6":2,"bgNSratio_section7":3,"bgNSratio_section8":5,"bgNSratio_section9":5,"bgNSratio_section10":6,"bgNSratio_section11":6,"bgNSratio_section12":10,"bgNSratio_section13":15,"bgNSratio_section14":15,"bgNSratio_section15":15,"bgNSratio_section16":15,"bgNSratio_section17":15,"bgNSratio_section18":60,"bgNSnoise_detect_time":200,"bgns_ns_estimate_low_freq":1500,"bgns_ns_estimate_high_freq":8000}}"#
+
+    private func applyOopzAudioProcessing() {
+        switch activeProvider {
+        case .agora:
+            applyAgoraOopzAudioProcessing()
+        case .trtc:
+            applyTRTCOopzAudioProcessing()
+        case .volc:
+            break
         }
+    }
+
+    private func applyOopzAudioQuality() {
+        switch activeProvider {
+        case .agora:
+            guard let agoraEngine else { return }
+            switch oopzAudioQuality {
+            case .high64:
+                agoraEngine.setAudioProfile(.musicStandard)
+                agoraEngine.setParameters(#"{"che.audio.custom_channel_num":1,"che.audio.custom_bitrate":64000}"#)
+                agoraEngine.setParameters(#"{"che.audio.music_high_quality":false}"#)
+            case .ultra128:
+                agoraEngine.setAudioProfile(.musicHighQuality)
+                agoraEngine.setParameters(#"{"che.audio.custom_channel_num":1,"che.audio.custom_bitrate":128000}"#)
+                agoraEngine.setParameters(#"{"che.audio.music_high_quality":true}"#)
+            case .lossless192:
+                agoraEngine.setAudioProfile(.musicHighQualityStereo)
+                agoraEngine.setParameters(#"{"che.audio.custom_channel_num":2,"che.audio.custom_bitrate":192000}"#)
+                agoraEngine.setParameters(#"{"che.audio.music_high_quality":true}"#)
+            }
+        case .trtc:
+            guard let trtcCloud, micActive else { return }
+            let quality: TRTCAudioQuality = (oopzAudioQuality == .high64) ? .default : .music
+            trtcCloud.startLocalAudio(quality)
+        case .volc:
+            break
+        }
+    }
+
+    private func applyAgoraOopzAudioProcessing() {
+        guard let agoraEngine else { return }
+        // Oopz desktop low-latency & packet-loss resilience defaults
+        agoraEngine.setParameters(#"{"che.audio.rsfec":true}"#)
+        agoraEngine.setParameters(#"{"che.audio.max_target_delay":100}"#)
+        agoraEngine.setParameters(#"{"che.audio.only_report_micvolume":true}"#)
+        agoraEngine.setParameters(#"{"che.audio.mute_microphone_only":true}"#)
+
+        // 1. AI Noise Suppression (3-generation Oopz models + BGNS presets)
+        if oopzAiNoiseEnabled {
+            let rawMode: Int = (oopzNoiseModel == .extreme) ? 1 : 0
+            if let ainsMode = AUDIO_AINS_MODE(rawValue: rawMode) {
+                agoraEngine.setAINSMode(true, mode: ainsMode)
+            }
+            agoraEngine.setParameters(#"{"che.audio.ans.enable":true}"#)
+            agoraEngine.setParameters(#"{"che.audio.sf.enabled":true}"#)
+            switch oopzNoiseModel {
+            case .common:
+                agoraEngine.setParameters(#"{"che.audio.sf.ainsModelPref":0}"#)
+                agoraEngine.setParameters(Self.oopzBgnsCommonJSON)
+            case .deep:
+                agoraEngine.setParameters(#"{"che.audio.sf.ainsModelPref":10}"#)
+                agoraEngine.setParameters(#"{"che.audio.sf.nsngAlgRoute":12}"#)
+                agoraEngine.setParameters(Self.oopzBgnsDeepJSON)
+            case .extreme:
+                agoraEngine.setParameters(#"{"che.audio.sf.ainsModelPref":10}"#)
+                agoraEngine.setParameters(#"{"che.audio.sf.nsngAlgRoute":12}"#)
+                agoraEngine.setParameters(Self.oopzBgnsExtremeJSON)
+            }
+        } else {
+            if let ainsMode = AUDIO_AINS_MODE(rawValue: 0) {
+                agoraEngine.setAINSMode(false, mode: ainsMode)
+            }
+            agoraEngine.setParameters(#"{"che.audio.sf.enabled":false}"#)
+            agoraEngine.setParameters(#"{"che.audio.ans.enable":false}"#)
+        }
+
+        // 2. Echo Cancellation (AEC)
+        agoraEngine.setParameters("{\"che.audio.aec.enable\":\(oopzAecEnabled ? "true" : "false")}")
+        if oopzAecEnabled {
+            agoraEngine.setParameters(#"{"che.audio.aec.split_srate_for_48k":16000}"#)
+        }
+
+        // 3. Automatic Gain Control (AGC — off / weak / strong per agora_agc_only.dart)
+        switch oopzAgcMode {
+        case .off:
+            agoraEngine.setParameters(#"{"che.audio.agc.enable":false}"#)
+        case .weak:
+            agoraEngine.setParameters(#"{"che.audio.agc.enable":true}"#)
+            agoraEngine.setParameters(#"{"che.audio.agc.mode":1}"#)
+            agoraEngine.setParameters(#"{"che.audio.agc.compressionGain":6}"#)
+            agoraEngine.setParameters(#"{"che.audio.agc.compressionMaxGain":9}"#)
+        case .strong:
+            agoraEngine.setParameters(#"{"che.audio.agc.enable":true}"#)
+            agoraEngine.setParameters(#"{"che.audio.agc.mode":1}"#)
+            agoraEngine.setParameters(#"{"che.audio.agc.compressionGain":12}"#)
+            agoraEngine.setParameters(#"{"che.audio.agc.compressionMaxGain":18}"#)
+        }
+    }
+
+    private func applyTRTCOopzAudioProcessing() {
+        guard let trtcCloud else { return }
+        trtcCloud.callExperimentalAPI(#"{"api":"setLowLatencyModeEnabled","params":{"enable":true}}"#)
+
+        // 1. TRTC ANS + Tianlai AI Noise Suppression (level 120 = AINS, style 0/1/2)
+        if oopzAiNoiseEnabled {
+            let level: Int
+            let style: Int
+            switch oopzNoiseModel {
+            case .common:
+                level = 100
+                style = 0
+            case .deep:
+                level = 120
+                style = 1
+            case .extreme:
+                level = 120
+                style = 2
+            }
+            trtcCloud.callExperimentalAPI("{\"api\":\"enableAudioANS\",\"params\":{\"enable\":1,\"level\":\(level)}}")
+            trtcCloud.callExperimentalAPI("{\"api\":\"setAudioAINSStyle\",\"params\":{\"style\":\(style)}}")
+        } else {
+            trtcCloud.callExperimentalAPI(#"{"api":"enableAudioANS","params":{"enable":0,"level":0}}"#)
+        }
+
+        // 2. TRTC AEC
+        trtcCloud.callExperimentalAPI("{\"api\":\"enableAudioAEC\",\"params\":{\"enable\":\(oopzAecEnabled ? 1 : 0),\"level\":\(oopzAecEnabled ? 100 : 0)}}")
+
+        // 3. TRTC AGC
+        let agcEnable = (oopzAgcMode != .off) ? 1 : 0
+        let agcLevel = (oopzAgcMode == .strong) ? 100 : ((oopzAgcMode == .weak) ? 60 : 0)
+        trtcCloud.callExperimentalAPI("{\"api\":\"enableAudioAGC\",\"params\":{\"enable\":\(agcEnable),\"level\":\(agcLevel)}}")
     }
 
     func setMicGain(_ value: Double) {
@@ -448,14 +670,14 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         kit.setRecordingAudioFrameParametersWithSampleRate(48000, channel: 1, mode: .readOnly, samplesPerCall: 960)
         kit.setChannelProfile(.liveBroadcasting)
         kit.setClientRole(.broadcaster)
-        kit.setAudioProfile(.musicStandard)
         kit.setAudioScenario(.gameStreaming)
+        applyOopzAudioQuality()
+        applyAgoraOopzAudioProcessing()
         kit.enableAudioVolumeIndication(200, smooth: 3, reportVad: true)
         kit.muteLocalAudioStream(true)
         kit.enableLocalAudio(false)
         kit.adjustRecordingSignalVolume(Int(micGain))
         kit.adjustPlaybackSignalVolume(Int(min(max(voiceVolume, 0), 400)))
-        applyAgoraAINS()
 
         let opts = AgoraRtcChannelMediaOptions()
         opts.channelProfile = .liveBroadcasting
@@ -503,6 +725,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         cloud.muteLocalAudio(true)
         cloud.setAudioCaptureVolume(Int(min(micGain, 100)))
         cloud.setAudioPlayoutVolume(Int(min(voiceVolume, 100)))
+        applyTRTCOopzAudioProcessing()
         cloud.enterRoom(params, appScene: .audioCall)
     }
 
@@ -551,7 +774,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         case .agora:
             guard let agoraEngine else { throw VoiceError("语音已断开") }
             if enabled {
-                applyAgoraAINS()
+                applyOopzAudioQuality()
+                applyAgoraOopzAudioProcessing()
                 agoraEngine.adjustRecordingSignalVolume(Int(micGain))
                 agoraEngine.setAudioFrameDelegate(self)
                 agoraEngine.enableLocalAudio(true)
@@ -577,9 +801,11 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         case .trtc:
             guard let trtcCloud else { throw VoiceError("语音已断开") }
             if enabled {
+                applyTRTCOopzAudioProcessing()
                 trtcCloud.setAudioFrameDelegate(self)
                 trtcCloud.setAudioCaptureVolume(Int(min(micGain, 100)))
-                trtcCloud.startLocalAudio(.default)
+                let quality: TRTCAudioQuality = (oopzAudioQuality == .high64) ? .default : .music
+                trtcCloud.startLocalAudio(quality)
                 micActive = true
                 let publishImmediately = (voiceMode == .freeTalk && !voiceGateEnabled)
                 trtcCloud.muteLocalAudio(!publishImmediately)
@@ -1294,6 +1520,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
                 self.agoraUIDToAccount[uid] = self.agoraLocalAccount
                 self.agoraAccountToUID[self.agoraLocalAccount] = uid
             }
+            // Re-apply Oopz audio processing right after channel join (mirrors Oopz desktop fix for first-join AINS).
+            self.applyAgoraOopzAudioProcessing()
             self.joined()
         }
     }
@@ -1529,6 +1757,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         DispatchQueue.main.async { [weak self] in
             guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
             if result > 0 {
+                self.applyTRTCOopzAudioProcessing()
                 self.joined()
             } else {
                 self.failed(result < 0 ? result : -1000, "Oopz TRTC 入房失败（\(result)）")

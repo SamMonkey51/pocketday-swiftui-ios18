@@ -2596,7 +2596,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.6.3")
+                            Text("v0.6.4")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
@@ -3401,33 +3401,170 @@ private struct AudioProcessingCard: View {
                     )
                 }
 
-                // ANS Noise Suppression picker
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("AI 降噪档位（ANS）")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(VDTheme.textSecondary)
-                    HStack(spacing: 6) {
-                        ForEach(AnsLevel.allCases) { level in
-                            let selected = media.ansLevel == level
-                            Button {
-                                media.setAnsLevel(level)
-                            } label: {
-                                Text(level.label)
-                                    .font(.caption.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 7)
-                                    .foregroundStyle(selected ? Color.black : VDTheme.textPrimary)
-                                    .background(selected ? VDTheme.mint : Color.white.opacity(0.06),
-                                                in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                            .strokeBorder(selected ? VDTheme.mint : VDTheme.border, lineWidth: 0.8)
-                                    )
+                let showXhhAudio = !showLiveMeter || store.joinedPlatform == .xhh
+                let showOopzAudio = !showLiveMeter || store.joinedPlatform == .oopz
+
+                if showXhhAudio {
+                    // Heybox VolcEngineRTC ANS Noise Suppression picker
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("小黑盒 AI 降噪档位（Volc ANS）")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(VDTheme.textSecondary)
+                        HStack(spacing: 6) {
+                            ForEach(AnsLevel.allCases) { level in
+                                let selected = media.ansLevel == level
+                                Button {
+                                    media.setAnsLevel(level)
+                                } label: {
+                                    Text(level.label)
+                                        .font(.caption.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 7)
+                                        .foregroundStyle(selected ? Color.black : VDTheme.textPrimary)
+                                        .background(selected ? VDTheme.mint : Color.white.opacity(0.06),
+                                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                .strokeBorder(selected ? VDTheme.mint : VDTheme.border, lineWidth: 0.8)
+                                        )
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
+
+                if showXhhAudio && showOopzAudio {
+                    Divider().overlay(VDTheme.border)
+                }
+
+                if showOopzAudio {
+                    // Oopz dedicated audio processing (mirrors Oopz desktop Agora/TRTC stack)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VDTheme.accent)
+                            Text("Oopz 音频处理（Agora / TRTC）")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VDTheme.accent)
+                        }
+
+                        Toggle(isOn: Binding(
+                            get: { media.oopzAiNoiseEnabled },
+                            set: { media.setOopzAiNoiseEnabled($0) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("AI 智能降噪")
+                                    .font(.subheadline.weight(.medium))
+                                Text("采用 Oopz 同款 AINS / BGNS 降噪管线，过滤键盘声与环境杂音")
+                                    .font(.caption2)
+                                    .foregroundStyle(VDTheme.textSecondary)
+                            }
+                        }
+
+                        if media.oopzAiNoiseEnabled {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("降噪模型")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(VDTheme.textSecondary)
+                                HStack(spacing: 6) {
+                                    ForEach(OopzNoiseModel.allCases) { model in
+                                        let selected = media.oopzNoiseModel == model
+                                        Button {
+                                            media.setOopzNoiseModel(model)
+                                        } label: {
+                                            Text(model.label)
+                                                .font(.caption.weight(.semibold))
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 7)
+                                                .foregroundStyle(selected ? Color.black : VDTheme.textPrimary)
+                                                .background(selected ? VDTheme.accent : Color.white.opacity(0.06),
+                                                            in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                        .strokeBorder(selected ? VDTheme.accent : VDTheme.border, lineWidth: 0.8)
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                Text(media.oopzNoiseModel.summary)
+                                    .font(.caption2)
+                                    .foregroundStyle(VDTheme.textSecondary)
+                            }
+                        }
+
+                        Toggle(isOn: Binding(
+                            get: { media.oopzAecEnabled },
+                            set: { media.setOopzAecEnabled($0) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("回声消除（AEC）")
+                                    .font(.subheadline.weight(.medium))
+                                Text("消除扬声器外放回传，保持语音清晰干净")
+                                    .font(.caption2)
+                                    .foregroundStyle(VDTheme.textSecondary)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("麦克风自动增益（AGC）")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(VDTheme.textSecondary)
+                            HStack(spacing: 6) {
+                                ForEach(OopzAgcMode.allCases) { mode in
+                                    let selected = media.oopzAgcMode == mode
+                                    Button {
+                                        media.setOopzAgcMode(mode)
+                                    } label: {
+                                        Text(mode.label)
+                                            .font(.caption.weight(.semibold))
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 7)
+                                            .foregroundStyle(selected ? Color.black : VDTheme.textPrimary)
+                                            .background(selected ? VDTheme.accent : Color.white.opacity(0.06),
+                                                        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                    .strokeBorder(selected ? VDTheme.accent : VDTheme.border, lineWidth: 0.8)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Oopz 语音音质")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(VDTheme.textSecondary)
+                            HStack(spacing: 6) {
+                                ForEach(OopzAudioQuality.allCases) { q in
+                                    let selected = media.oopzAudioQuality == q
+                                    Button {
+                                        media.setOopzAudioQuality(q)
+                                    } label: {
+                                        Text(q.label)
+                                            .font(.caption.weight(.semibold))
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 7)
+                                            .foregroundStyle(selected ? Color.black : VDTheme.textPrimary)
+                                            .background(selected ? VDTheme.accent : Color.white.opacity(0.06),
+                                                        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                    .strokeBorder(selected ? VDTheme.accent : VDTheme.border, lineWidth: 0.8)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Divider().overlay(VDTheme.border)
 
                 // Input mode picker: Free Talk vs Push-to-Talk
                 VStack(alignment: .leading, spacing: 6) {
