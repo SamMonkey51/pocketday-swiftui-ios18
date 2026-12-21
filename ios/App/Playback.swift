@@ -36,10 +36,12 @@ final class PlaybackControls {
 
 @MainActor
 final class SharePicture: NSObject, AVPictureInPictureControllerDelegate {
-    private let destination = AVPictureInPictureVideoCallViewController()
+    private var destination: AVPictureInPictureVideoCallViewController?
     private var controller: AVPictureInPictureController?
     private weak var surface: UIView?
     private weak var host: UIView?
+    private weak var configuredHost: UIView?
+    private var setupTask: Task<Void, Never>?
     var failure: ((String) -> Void)?
 
     func prepare(_ view: UIView, host: UIView) {
@@ -47,12 +49,7 @@ final class SharePicture: NSObject, AVPictureInPictureControllerDelegate {
         surface = view
         if controller?.isPictureInPictureActive == true { return }
         attach(to: host)
-        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-        destination.preferredContentSize = CGSize(width: 640, height: 360)
-        let source = AVPictureInPictureController.ContentSource(activeVideoCallSourceView: host, contentViewController: destination)
-        controller = AVPictureInPictureController(contentSource: source)
-        controller?.delegate = self
-        controller?.canStartPictureInPictureAutomaticallyFromInline = true
+        schedulePiPSetup(for: host)
     }
 
     func ensureAttached(_ view: UIView, host: UIView) {
@@ -60,10 +57,72 @@ final class SharePicture: NSObject, AVPictureInPictureControllerDelegate {
         surface = view
         if controller?.isPictureInPictureActive == true { return }
         if view.superview !== host {
-            prepare(view, host: host)
+            attach(to: host)
+            schedulePiPSetup(for: host)
         } else {
             attach(to: host)
+            if configuredHost !== host || controller == nil {
+                schedulePiPSetup(for: host)
+            }
         }
+    }
+
+    func releaseIfCurrent(host: UIView) {
+        guard self.host === host else { return }
+        setupTask?.cancel()
+        setupTask = nil
+        if controller?.isPictureInPictureActive != true {
+            tearDownController()
+            if surface?.superview === host {
+                surface?.removeFromSuperview()
+            }
+        }
+        self.host = nil
+    }
+
+    private func schedulePiPSetup(for targetHost: UIView) {
+        setupTask?.cancel()
+        setupTask = nil
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        setupTask = Task { @MainActor [weak self, weak targetHost] in
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            guard let self, let targetHost, self.host === targetHost else { return }
+            self.rebuildControllerIfReady(for: targetHost)
+        }
+    }
+
+    private func rebuildControllerIfReady(for targetHost: UIView) {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        guard controller?.isPictureInPictureActive != true else { return }
+        guard targetHost.window != nil, targetHost.bounds.width > 1, targetHost.bounds.height > 1 else { return }
+        if controller != nil && configuredHost === targetHost { return }
+
+        tearDownController()
+
+        let vc = AVPictureInPictureVideoCallViewController()
+        vc.preferredContentSize = CGSize(width: 640, height: 360)
+        let source = AVPictureInPictureController.ContentSource(
+            activeVideoCallSourceView: targetHost,
+            contentViewController: vc
+        )
+        let pip = AVPictureInPictureController(contentSource: source)
+        pip.delegate = self
+        pip.canStartPictureInPictureAutomaticallyFromInline = true
+        destination = vc
+        controller = pip
+        configuredHost = targetHost
+    }
+
+    private func tearDownController() {
+        setupTask?.cancel()
+        setupTask = nil
+        if let existing = controller {
+            existing.delegate = nil
+            existing.contentSource = nil
+        }
+        controller = nil
+        destination = nil
+        configuredHost = nil
     }
 
     private func attach(to parent: UIView) {
@@ -72,14 +131,21 @@ final class SharePicture: NSObject, AVPictureInPictureControllerDelegate {
             surface.removeFromSuperview()
             parent.addSubview(surface)
         }
-        surface.frame = parent.bounds
+        if surface.frame != parent.bounds {
+            surface.frame = parent.bounds
+        }
         surface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         surface.setNeedsLayout()
-        surface.layoutIfNeeded()
     }
 
     func toggle() {
-        guard let controller else { return }
+        if controller == nil, let host {
+            rebuildControllerIfReady(for: host)
+        }
+        guard let controller else {
+            failure?("画中画暂不可用，请检查系统设置并稍后重试")
+            return
+        }
         if controller.isPictureInPictureActive { controller.stopPictureInPicture() }
         else if controller.isPictureInPicturePossible { controller.startPictureInPicture() }
         else { failure?("画中画暂不可用，请检查系统设置并稍后重试") }
@@ -87,15 +153,16 @@ final class SharePicture: NSObject, AVPictureInPictureControllerDelegate {
 
     func stop() {
         controller?.stopPictureInPicture()
-        controller?.delegate = nil
-        controller = nil
+        tearDownController()
         surface?.removeFromSuperview()
         surface = nil
         host = nil
     }
 
     func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
-        attach(to: destination.view)
+        if let destView = destination?.view {
+            attach(to: destView)
+        }
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
@@ -112,6 +179,7 @@ final class SharePicture: NSObject, AVPictureInPictureControllerDelegate {
 final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
     let canvas = UIView()
     private var lastSize = CGSize.zero
+    private var readyTask: Task<Void, Never>?
     var tapped: (() -> Void)?
     var onSurfaceReady: (() -> Void)?
 
@@ -137,10 +205,31 @@ final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    func cancelPendingReady() {
+        readyTask?.cancel()
+        readyTask = nil
+    }
+
+    private func scheduleSurfaceReady() {
+        readyTask?.cancel()
+        readyTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            guard let self, self.window != nil, self.bounds.width > 1, self.bounds.height > 1 else { return }
+            self.onSurfaceReady?()
+        }
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            cancelPendingReady()
+        }
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil && bounds.width > 1 && bounds.height > 1 {
-            onSurfaceReady?()
+            scheduleSurfaceReady()
         }
     }
 
@@ -151,7 +240,9 @@ final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
         let sizeChanged = size != lastSize
         if sizeChanged {
             lastSize = size
-            zoomScale = 1
+            if abs(zoomScale - 1) > 0.001 {
+                zoomScale = 1
+            }
             canvas.frame = CGRect(origin: .zero, size: size)
             contentSize = size
             contentOffset = .zero
@@ -159,10 +250,9 @@ final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
         for child in canvas.subviews where child.frame != canvas.bounds {
             child.frame = canvas.bounds
             child.setNeedsLayout()
-            child.layoutIfNeeded()
         }
         if sizeChanged && window != nil {
-            onSurfaceReady?()
+            scheduleSurfaceReady()
         }
     }
 
@@ -183,6 +273,15 @@ struct VideoSurface: UIViewRepresentable {
     let store: VoiceStore
     var tapped: (() -> Void)? = nil
 
+    final class Coordinator {
+        weak var store: VoiceStore?
+        init(store: VoiceStore) { self.store = store }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(store: store)
+    }
+
     func makeUIView(context: Context) -> ShareScrollView {
         let scroll = ShareScrollView()
         scroll.tapped = tapped
@@ -194,11 +293,19 @@ struct VideoSurface: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: ShareScrollView, context: Context) {
+        context.coordinator.store = store
         uiView.tapped = tapped
         uiView.onSurfaceReady = { [weak store] in
             store?.media.rebindVideoCanvas()
         }
         store.picture.ensureAttached(store.media.surface, host: uiView.canvas)
         uiView.setNeedsLayout()
+    }
+
+    static func dismantleUIView(_ uiView: ShareScrollView, coordinator: Coordinator) {
+        uiView.cancelPendingReady()
+        uiView.onSurfaceReady = nil
+        uiView.tapped = nil
+        coordinator.store?.picture.releaseIfCurrent(host: uiView.canvas)
     }
 }

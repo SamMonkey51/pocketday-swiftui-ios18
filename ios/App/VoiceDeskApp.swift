@@ -21,13 +21,19 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         let mask: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
         let target: UIInterfaceOrientationMask = preferred ?? (landscape ? .landscapeRight : .portrait)
         orientationMask = mask
-        for scene in UIApplication.shared.connectedScenes {
-            guard let windowScene = scene as? UIWindowScene else { continue }
-            for window in windowScene.windows {
-                var vc = window.rootViewController
-                while let current = vc {
-                    current.setNeedsUpdateOfSupportedInterfaceOrientations()
-                    vc = current.presentedViewController
+        let appScenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .filter { $0.session.role == .windowApplication }
+        let activeScenes = appScenes.filter { $0.activationState == .foregroundActive }
+        for windowScene in (activeScenes.isEmpty ? appScenes : activeScenes) {
+            if let root = windowScene.keyWindow?.rootViewController {
+                var top: UIViewController = root
+                while let presented = top.presentedViewController, !presented.isBeingDismissed {
+                    top = presented
+                }
+                top.setNeedsUpdateOfSupportedInterfaceOrientations()
+                if top !== root {
+                    root.setNeedsUpdateOfSupportedInterfaceOrientations()
                 }
             }
             windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
@@ -105,7 +111,13 @@ struct VoiceDeskApp: App {
                 }, message: { pending in
                     Text("「\(pending.channel.name)」需要密码才能进入。")
                 })
-                .onReceive(NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)) { _ in
+                .onReceive(NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)) { notification in
+                    guard let scene = notification.object as? UIWindowScene,
+                          scene.session.role == .windowApplication else { return }
+                    let remaining = UIApplication.shared.connectedScenes.contains {
+                        ($0 as? UIWindowScene)?.session.role == .windowApplication && $0 !== scene
+                    }
+                    guard !remaining else { return }
                     Task { await store.leave() }
                 }
         }
@@ -2583,7 +2595,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.6.0")
+                            Text("v0.6.1")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
@@ -2623,25 +2635,37 @@ private struct VoiceStageView: View {
     @State private var hideControlsTask: Task<Void, Never>?
     @State private var confirmMic = false
     @State private var waitExpired = false
+    @State private var lastExitFullscreenAt = Date.distantPast
+
+    private var isFullscreen: Bool {
+        expanded && store.phase == .listening && store.media.selected != nil
+    }
 
     var body: some View {
         ZStack {
-            if expanded && store.phase == .listening && store.media.selected != nil {
+            standardStage
+                .opacity(isFullscreen ? 0 : 1)
+                .allowsHitTesting(!isFullscreen)
+
+            if isFullscreen {
                 fullscreenViewer
-            } else {
-                standardStage
+                    .zIndex(1)
             }
         }
         .background(Color.black.ignoresSafeArea())
-        .statusBarHidden(expanded)
-        .persistentSystemOverlays(expanded ? .hidden : .automatic)
+        .statusBarHidden(isFullscreen)
+        .persistentSystemOverlays(isFullscreen ? .hidden : .automatic)
         .alert("VoiceDesk", isPresented: Binding(
             get: { store.error != nil && store.showVoiceStage },
             set: { if !$0 { store.error = nil } }
         ), actions: { Button("好") { store.error = nil } },
            message: { Text(store.error ?? "") })
+        .onAppear {
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
             guard store.phase == .listening, store.media.selected != nil, !expanded else { return }
+            guard Date().timeIntervalSince(lastExitFullscreenAt) > 1.0 else { return }
             switch UIDevice.current.orientation {
             case .landscapeLeft:
                 enterFullscreen(preferred: .landscapeRight)
@@ -2658,12 +2682,15 @@ private struct VoiceStageView: View {
             if phase != .listening && expanded { exitFullscreen() }
         }
         .onDisappear {
+            UIDevice.current.endGeneratingDeviceOrientationNotifications()
             hideControlsTask?.cancel()
             hideControlsTask = nil
             if expanded {
                 expanded = false
             }
-            AppDelegate.setOrientation(landscape: false)
+            Task { @MainActor in
+                AppDelegate.setOrientation(landscape: false, preferred: .portrait)
+            }
         }
     }
 
@@ -2672,21 +2699,35 @@ private struct VoiceStageView: View {
         landscapeFullscreen = true
         controlsVisible = true
         expanded = true
-        AppDelegate.setOrientation(landscape: true, preferred: preferred)
+        Task { @MainActor in
+            await Task.yield()
+            guard expanded, store.phase == .listening, store.media.selected != nil else { return }
+            AppDelegate.setOrientation(landscape: true, preferred: preferred)
+        }
         scheduleAutoHideControls()
     }
 
     private func exitFullscreen() {
         hideControlsTask?.cancel()
         hideControlsTask = nil
+        lastExitFullscreenAt = Date()
         controlsVisible = true
         expanded = false
-        AppDelegate.setOrientation(landscape: false, preferred: .portrait)
+        Task { @MainActor in
+            await Task.yield()
+            guard !expanded else { return }
+            AppDelegate.setOrientation(landscape: false, preferred: .portrait)
+        }
     }
 
     private func toggleFullscreenOrientation() {
         landscapeFullscreen.toggle()
-        AppDelegate.setOrientation(landscape: landscapeFullscreen)
+        let wantLandscape = landscapeFullscreen
+        Task { @MainActor in
+            await Task.yield()
+            guard expanded else { return }
+            AppDelegate.setOrientation(landscape: wantLandscape)
+        }
         scheduleAutoHideControls()
     }
 
@@ -2961,10 +3002,16 @@ private struct VoiceStageView: View {
 
                                     if store.media.selected != nil {
                                         ZStack(alignment: .bottomTrailing) {
-                                            VideoSurface(store: store) { enterFullscreen() }
-                                                .aspectRatio(16 / 9, contentMode: .fit)
-                                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+                                            Group {
+                                                if !isFullscreen {
+                                                    VideoSurface(store: store) { enterFullscreen() }
+                                                } else {
+                                                    Color.black
+                                                }
+                                            }
+                                            .aspectRatio(16 / 9, contentMode: .fit)
+                                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
 
                                             if let status = store.media.videoStatusText {
                                                 HStack(spacing: 6) {
