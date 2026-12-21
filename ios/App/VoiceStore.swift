@@ -67,6 +67,14 @@ final class VoiceStore: ObservableObject {
     @Published private(set) var didLoadOopzAreas = false
     @Published private(set) var oopzRooms = [VoiceRoom]()
     @Published private(set) var oopzManualRooms = [VoiceRoom]()
+    @Published private(set) var oopzGroups = [OopzChannelGroup]()
+    @Published private(set) var oopzTextChannels = [VoiceChannel]()
+    @Published private(set) var oopzAreaMembers = [OopzAreaMember]()
+    @Published private(set) var oopzAreaMembersLoading = false
+    @Published private(set) var oopzChatMessages = [OopzChatMessage]()
+    @Published private(set) var oopzChatLoading = false
+    @Published private(set) var oopzChatSending = false
+    @Published var activeOopzTextChannel: VoiceChannel?
     @Published private(set) var oopzLoading = false
     @Published private(set) var oopzStealthBusy = false
     @Published private(set) var oopzWatchBusy = false
@@ -205,8 +213,10 @@ final class VoiceStore: ObservableObject {
     private(set) var joinedPlatform: VoicePlatform = .xhh
     private var usedCache = false
     private var didAutoReconnect = false
+    private var didAutoRefreshOopzCache = false
     private var signalMonitor: Task<Void, Never>?
     private var credentialWatcher: Task<Void, Never>?
+    private var oopzConnectedPoller: Task<Void, Never>?
     private var waitingForSignal = false
     private var timeout: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
@@ -216,7 +226,17 @@ final class VoiceStore: ObservableObject {
 
     private var favoritesKey: String? {
         let uid = currentUserID
-        return uid.isEmpty ? nil : "favorites.user_heybox_id=" + uid
+        if !uid.isEmpty { return "favorites.user_heybox_id=" + uid }
+        if let oopzUID = oopzAuth?.uid, !oopzUID.isEmpty { return "favorites.oopz_uid=" + oopzUID }
+        return nil
+    }
+
+    private func loadFavorites() {
+        if let key = favoritesKey, let data = UserDefaults.standard.data(forKey: key) {
+            favorites = (try? JSONDecoder().decode([Favorite].self, from: data)) ?? []
+        } else {
+            favorites = []
+        }
     }
 
     private func profileKey(for uid: String) -> String {
@@ -392,6 +412,7 @@ final class VoiceStore: ObservableObject {
     func restoreOopzLogin() async {
         guard oopzAuth == nil, let saved = TicketStore.readOopzAuth() else { return }
         oopzAuth = saved
+        if favorites.isEmpty { loadFavorites() }
         refreshLocalTickets()
         await discoverOopzAreas()
         await refreshOopzProfileIfNeeded()
@@ -407,6 +428,7 @@ final class VoiceStore: ObservableObject {
         }
         oopzAuth = merged
         _ = TicketStore.saveOopzAuth(merged)
+        if favorites.isEmpty { loadFavorites() }
         refreshLocalTickets()
         await discoverOopzAreas()
         await refreshOopzProfileIfNeeded()
@@ -471,18 +493,102 @@ final class VoiceStore: ObservableObject {
     }
 
     private func mergeOopzRooms(_ fresh: [VoiceRoom], previous: [VoiceRoom]) -> [VoiceRoom] {
-        let prevAvatars = Dictionary(uniqueKeysWithValues: previous.compactMap { r -> (String, String)? in
-            guard let av = r.avatar, !av.isEmpty else { return nil }
-            return (r.id, av)
-        })
+        let prevByID = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
         return fresh.map { room in
-            if (room.avatar ?? "").isEmpty, let oldAvatar = prevAvatars[room.id] {
-                return VoiceRoom(
-                    room_id: room.room_id, avatar: oldAvatar, name: room.name,
-                    count: room.count, members: room.members, platform: room.platform, areaCode: room.areaCode
-                )
+            let old = prevByID[room.id]
+            let avatar = (room.avatar ?? "").isEmpty ? old?.avatar : room.avatar
+            return VoiceRoom(
+                room_id: room.room_id, avatar: avatar, name: room.name,
+                count: room.count ?? old?.count, members: room.members ?? old?.members,
+                platform: room.platform, areaCode: room.areaCode ?? old?.areaCode
+            )
+        }
+    }
+
+    private func updateOopzRoomSummary(areaID: String, voiceChannels: [VoiceChannel]) {
+        let allMembers = voiceChannels.flatMap { $0.members ?? [] }
+        var seen = Set<String>()
+        let uniqueMembers = allMembers.filter { seen.insert($0.user_id).inserted }
+        let total = uniqueMembers.count
+        let targetID = "oopz:" + areaID
+        if let idx = oopzRooms.firstIndex(where: { $0.id == targetID }) {
+            let r = oopzRooms[idx]
+            oopzRooms[idx] = VoiceRoom(room_id: r.room_id, avatar: r.avatar, name: r.name,
+                                       count: total, members: uniqueMembers, platform: .oopz, areaCode: r.areaCode)
+        }
+        if let idx = oopzManualRooms.firstIndex(where: { $0.id == targetID }) {
+            let r = oopzManualRooms[idx]
+            oopzManualRooms[idx] = VoiceRoom(room_id: r.room_id, avatar: r.avatar, name: r.name,
+                                             count: total, members: uniqueMembers, platform: .oopz, areaCode: r.areaCode)
+        }
+    }
+
+    func loadOopzAreaMembers(areaID: String) async {
+        guard let auth = oopzAuth, !oopzAreaMembersLoading else { return }
+        oopzAreaMembersLoading = true
+        defer { oopzAreaMembersLoading = false }
+        do {
+            let res = try await Signal.oopzAreaMembers(auth: auth, areaID: areaID, offsetStart: 0, offsetEnd: 99)
+            guard oopzAuth?.uid == auth.uid, room?.room_id == areaID else { return }
+            let sorted = (res.members ?? []).sorted { lhs, rhs in
+                if lhs.online != rhs.online { return lhs.online && !rhs.online }
+                return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
             }
-            return room
+            oopzAreaMembers = sorted
+            for m in sorted {
+                if let cid = m.common_id, !cid.isEmpty {
+                    media.registerAlias(commonID: cid, userID: m.user_id)
+                }
+            }
+        } catch {
+            // Keep prior member list silently if background fetch fails
+        }
+    }
+
+    func loadOopzChatMessages(areaID: String, channelID: String, beforeID: String = "") async {
+        guard let auth = oopzAuth, !oopzChatLoading else { return }
+        oopzChatLoading = true
+        defer { oopzChatLoading = false }
+        do {
+            let res = try await Signal.oopzChatMessages(auth: auth, areaID: areaID, channelID: channelID, beforeID: beforeID, size: 40)
+            guard oopzAuth?.uid == auth.uid, activeOopzTextChannel?.id == channelID else { return }
+            let incoming = res.messages ?? []
+            if beforeID.isEmpty {
+                oopzChatMessages = incoming
+            } else {
+                let existingIDs = Set(oopzChatMessages.map(\.msg_id))
+                let prepended = incoming.filter { !existingIDs.contains($0.msg_id) }
+                oopzChatMessages = prepended + oopzChatMessages
+            }
+        } catch {
+            self.error = "读取 Oopz 聊天消息失败：\(error.localizedDescription)"
+        }
+    }
+
+    func sendOopzChatMessage(areaID: String, channelID: String, content: String, replyID: String = "") async -> Bool {
+        guard let auth = oopzAuth, !oopzChatSending else { return false }
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        oopzChatSending = true
+        defer { oopzChatSending = false }
+        do {
+            _ = try await Signal.oopzChatSend(auth: auth, areaID: areaID, channelID: channelID, content: trimmed, replyID: replyID)
+            await loadOopzChatMessages(areaID: areaID, channelID: channelID)
+            return true
+        } catch {
+            self.error = "发送 Oopz 消息失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func recallOopzChatMessage(_ msg: OopzChatMessage) async {
+        guard let auth = oopzAuth else { return }
+        do {
+            try await Signal.oopzChatRecall(auth: auth, areaID: msg.area_id, channelID: msg.channel_id,
+                                            messageID: msg.msg_id, timestampMS: msg.send_time_ms)
+            await loadOopzChatMessages(areaID: msg.area_id, channelID: msg.channel_id)
+        } catch {
+            self.error = "撤回消息失败：\(error.localizedDescription)"
         }
     }
 
@@ -741,9 +847,15 @@ final class VoiceStore: ObservableObject {
             if let selectedRoom {
                 if selectedRoom.platform == .oopz {
                     if let auth = oopzAuth {
-                        let updated = try await Signal.oopzChannels(auth: auth, areaID: selectedRoom.room_id, priority: .utility).map { $0.toVoiceChannel() }
+                        let snap = try await Signal.oopzAreaSnapshot(auth: auth, areaID: selectedRoom.room_id, priority: .utility)
+                        let updated = (snap.voice_channels ?? []).map { $0.toVoiceChannel() }
+                        let updatedGroups = snap.groups ?? []
+                        let updatedText = (snap.text_channels ?? []).map { $0.toVoiceChannel() }
                         guard oopzAuth?.uid == activeOopzUID, room?.id == selectedRoom.id, !loading, connectionID == connID else { return }
                         if channels != updated { channels = updated }
+                        if oopzGroups != updatedGroups { oopzGroups = updatedGroups }
+                        if oopzTextChannels != updatedText { oopzTextChannels = updatedText }
+                        updateOopzRoomSummary(areaID: selectedRoom.room_id, voiceChannels: updated)
                         registerOopzMemberAliases(from: updated)
                         if let current = channel, selectedRoom.id == joinedRoomID {
                             if let match = updated.first(where: { $0.id == current.id }) {
@@ -821,6 +933,10 @@ final class VoiceStore: ObservableObject {
             } else {
                 self.startCredentialWatcher()
             }
+            if self.joinedPlatform == .oopz {
+                self.didAutoRefreshOopzCache = false
+                self.startOopzConnectedPoller()
+            }
             self.watchRequestedScreen()
             self.startPlaybackControls()
             Task { await self.refreshRoster(includeRooms: false) }
@@ -840,6 +956,21 @@ final class VoiceStore: ObservableObject {
                     TicketStore.removeTicket(user: user, room: rawRoomID, channel: channelID)
                 }
                 self.refreshLocalTickets()
+                // Mirror PC VoiceDesk (MainWindow.Oopz.cs:1110-1126): auto-refresh Oopz expired cache once
+                // if the channel does not require a password.
+                if isOopz, !self.didAutoRefreshOopzCache, let target = self.channel, !target.hasPassword,
+                   let joinedRoom = self.findRoom(by: "oopz:" + rawRoomID) {
+                    self.didAutoRefreshOopzCache = true
+                    let pub = self.media.selected.flatMap { self.media.screens[$0] } ?? self.requestedPublisher
+                    let wasStealth = self.invisible
+                    self.notice = "Oopz 缓存凭据已失效，正在自动获取新凭据..."
+                    Task {
+                        guard self.connectionID == connID else { return }
+                        await self.finishLeaving(keepStage: true)
+                        await self.joinOopz(room: joinedRoom, target: target, watching: pub, password: "", stealth: wasStealth, forceRefresh: true)
+                    }
+                    return
+                }
                 self.error = "缓存凭据已失效（RTC \(code)），已自动清除缓存。请重新加入获取最新凭据。"
                 Task {
                     guard self.connectionID == connID else { return }
@@ -899,13 +1030,23 @@ final class VoiceStore: ObservableObject {
         rosterStale = false
         room = choice
         channels = []
+        oopzGroups = []
+        oopzTextChannels = []
+        oopzAreaMembers = []
+        oopzChatMessages = []
+        activeOopzTextChannel = nil
         refreshLocalTickets()
         do {
             if choice.platform == .oopz {
                 guard let auth = oopzAuth else { throw VoiceError("请先登录 Oopz 账号") }
-                let updated = try await Signal.oopzChannels(auth: auth, areaID: choice.room_id).map { $0.toVoiceChannel() }
-                channels = updated
-                registerOopzMemberAliases(from: updated)
+                let snap = try await Signal.oopzAreaSnapshot(auth: auth, areaID: choice.room_id)
+                let voice = (snap.voice_channels ?? []).map { $0.toVoiceChannel() }
+                channels = voice
+                oopzGroups = snap.groups ?? []
+                oopzTextChannels = (snap.text_channels ?? []).map { $0.toVoiceChannel() }
+                updateOopzRoomSummary(areaID: choice.room_id, voiceChannels: voice)
+                registerOopzMemberAliases(from: voice)
+                Task { await self.loadOopzAreaMembers(areaID: choice.room_id) }
             } else {
                 channels = try await Signal.channels(in: choice.room_id, cookie: cookie.trimmingCharacters(in: .whitespacesAndNewlines))
                 if hasRemoteConfigured && remoteStatus == nil {
@@ -941,6 +1082,21 @@ final class VoiceStore: ObservableObject {
         media.select(stream)
     }
 
+    func watchChannelMember(_ member: VoiceChannel.Member) async {
+        guard phase == .listening else { return }
+        if joinedPlatform == .oopz {
+            await watchOopzMember(member)
+            return
+        }
+        if let stream = media.screens.first(where: { $0.value == member.user_id })?.key {
+            requestedPublisher = nil
+            media.select(stream)
+        } else {
+            requestedPublisher = member.user_id
+            watchRequestedScreen()
+        }
+    }
+
     func reconnectCurrentScreen() {
         guard let current = media.selected else { return }
         if joinedPlatform == .oopz && media.activeProvider == .agora {
@@ -969,6 +1125,10 @@ final class VoiceStore: ObservableObject {
         oopzWatchBusy = true
         defer { oopzWatchBusy = false }
         let connID = connectionID
+        let anchorUID: UInt = {
+            if let cid = member.commonID, let parsed = UInt(cid), parsed > 0 { return parsed }
+            return media.resolveAgoraUID(for: member.user_id)
+        }()
         do {
             let signRes = try await Signal.oopzScreenSign(auth: auth, optType: "RECEIVE", channelID: ch.id, anchor: member.user_id)
             guard phase == .listening, connectionID == connID else { return }
@@ -977,14 +1137,9 @@ final class VoiceStore: ObservableObject {
                 sign: signRes.sign,
                 signPid: signRes.sign_pid,
                 fallbackPid: credentials?.pid ?? auth.uid,
-                avoidUid1: selfUID
+                avoidUid1: selfUID,
+                avoidUid2: anchorUID
             )
-            let anchorUID: UInt
-            if let cid = member.commonID, let parsed = UInt(cid), parsed > 0 {
-                anchorUID = parsed
-            } else {
-                anchorUID = media.resolveAgoraUID(for: member.user_id)
-            }
             if !token.isEmpty && !signRes.room_id.isEmpty && localUID > 0 {
                 media.selectOopzAgoraWatchEx(
                     streamID: streamKey,
@@ -994,14 +1149,22 @@ final class VoiceStore: ObservableObject {
                     localUID: localUID,
                     anchorUID: anchorUID
                 )
+            } else if let directKey = media.screens.first(where: { $0.value == member.user_id || $0.key == member.commonID })?.key {
+                media.select(directKey)
             } else {
-                media.select(member.user_id)
+                self.error = "Oopz 未返回有效的观看屏幕共享凭据"
             }
         } catch {
             guard phase == .listening, connectionID == connID else { return }
-            // Fallback to main voice channel video if dedicated watch sign fails.
-            let mainKey = media.screens.first(where: { $0.value == member.user_id || $0.key == member.commonID })?.key ?? member.user_id
-            media.select(mainKey)
+            // Fallback to main voice channel video only if that sharer is actually publishing on the main channel.
+            if let directKey = media.screens.first(where: {
+                !$0.key.hasPrefix("oopz-watch:") && ($0.value == member.user_id || $0.key == member.commonID)
+            })?.key {
+                notice = "获取独立观看凭据失败，尝试主频道直连"
+                media.select(directKey)
+            } else {
+                self.error = "获取 Oopz 观看凭据失败：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -1119,7 +1282,7 @@ final class VoiceStore: ObservableObject {
     }
 
     private func joinOopz(room: VoiceRoom, target: VoiceChannel, watching publisher: String?,
-                          password: String, stealth: Bool) async {
+                          password: String, stealth: Bool, forceRefresh: Bool = false) async {
         guard let auth = oopzAuth else {
             error = "请先登录 Oopz 账号"
             return
@@ -1129,7 +1292,7 @@ final class VoiceStore: ObservableObject {
         // Oopz stealth reuses 46h cached credentials with zero signaling when available,
         // and otherwise enters directly via enter + immediate quitChannel without a blocking confirmation dialog.
         var cachedCredential: Credentials?
-        if stealth && password.isEmpty {
+        if stealth && password.isEmpty && !forceRefresh {
             if let local = TicketStore.readOopzTicket(user: auth.uid, area: room.room_id, channel: target.id) {
                 cachedCredential = Credentials(
                     session_id: "",
@@ -1247,6 +1410,37 @@ final class VoiceStore: ObservableObject {
         }
     }
 
+    // Dedicated 5-second background poller for the connected Oopz area (mirrors PC PollBackgroundOopzAreaAsync),
+    // ensuring screen-sharing indicators, member joins/leaves, and commonID aliases update rapidly even if another room is open.
+    private func startOopzConnectedPoller() {
+        oopzConnectedPoller?.cancel()
+        guard let areaID = joinedRawRoomID, let activeChannelID = channel?.id, let connID = connectionID else { return }
+        oopzConnectedPoller = Task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                guard phase == .listening, joinedPlatform == .oopz, connectionID == connID,
+                      let auth = oopzAuth else { return }
+                if let snap = try? await Signal.oopzAreaSnapshot(auth: auth, areaID: areaID, priority: .utility) {
+                    guard phase == .listening, connectionID == connID, oopzAuth?.uid == auth.uid else { return }
+                    let voice = (snap.voice_channels ?? []).map { $0.toVoiceChannel() }
+                    registerOopzMemberAliases(from: voice)
+                    updateOopzRoomSummary(areaID: areaID, voiceChannels: voice)
+                    if let match = voice.first(where: { $0.id == activeChannelID }), channel != match {
+                        channel = match
+                        watchRequestedScreen()
+                    }
+                    if room?.id == "oopz:" + areaID {
+                        if channels != voice { channels = voice }
+                        let groups = snap.groups ?? []
+                        if oopzGroups != groups { oopzGroups = groups }
+                        let texts = (snap.text_channels ?? []).map { $0.toVoiceChannel() }
+                        if oopzTextChannels != texts { oopzTextChannels = texts }
+                    }
+                }
+            }
+        }
+    }
+
     private func startCredentialWatcher() {
         credentialWatcher?.cancel()
         credentialWatcher = Task {
@@ -1322,6 +1516,8 @@ final class VoiceStore: ObservableObject {
         signalMonitor = nil
         credentialWatcher?.cancel()
         credentialWatcher = nil
+        oopzConnectedPoller?.cancel()
+        oopzConnectedPoller = nil
         timeout?.cancel()
         timeout = nil
         connectionID = nil

@@ -7,8 +7,8 @@ settings:
     PRODUCT_BUNDLE_IDENTIFIER: org.voicedesk.mobile
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "0.6.6"
-    CURRENT_PROJECT_VERSION: "17"
+    MARKETING_VERSION: "0.7.0"
+    CURRENT_PROJECT_VERSION: "18"
 targets:
   VoiceDesk:
     type: application
@@ -24,6 +24,7 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         NSMicrophoneUsageDescription: 开麦时将你的声音发送到当前语音频道。
+        NSCameraUsageDescription: 观看屏幕共享时初始化音视频解码引擎所需（本地摄像头始终关闭）。
         UIBackgroundModes: [audio]
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

@@ -103,6 +103,14 @@ func TestOopzFlowEndToEnd(t *testing.T) {
 			_, _ = w.Write([]byte(`{"code":"0","data":{}}`))
 		case "/screenSharing/v2/sign":
 			_, _ = w.Write([]byte(`{"code":"0","data":{"sign":"007tok_watch_acct","signPid":"007tok_watch_wildcard","roomId":"rtc-screen-1"}}`))
+		case "/area/v3/members":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"totalCount":2,"members":[{"uid":"oopz-u9","online":true,"playingState":{"name":"Valorant"}},{"uid":"oopz-u2","online":false,"musicState":{"songName":"晴天","artist":"周杰伦"}}]}}`))
+		case "/im/session/v2/messageBefore":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"messages":[{"messageId":"m-1","person":"oopz-u9","content":"开黑啦","timestamp":1700000000000},{"messageId":"m-2","person":"oopz-u2","content":"来了","referenceMessageId":"m-1","timestamp":1700000005000}]}}`))
+		case "/im/session/v2/sendGimMessage":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"messageId":"m-3","timestamp":1700000010000}}`))
+		case "/im/session/v1/recallGim":
+			_, _ = w.Write([]byte(`{"code":"0","data":{}}`))
 		default:
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -178,5 +186,33 @@ func TestOopzFlowEndToEnd(t *testing.T) {
 	ss, err := fetchOopzScreenShareSign(ctx, auth, "RECEIVE", "ch-v1", "oopz-u9")
 	if err != nil || ss.SignPID != "007tok_watch_wildcard" || ss.RoomID != "rtc-screen-1" {
 		t.Fatalf("screen share sign failed: %+v err=%v", ss, err)
+	}
+
+	// 8. Area snapshot (both voice and text channels preserved)
+	snap, err := fetchOopzAreaSnapshot(ctx, auth, "area-1")
+	if err != nil || len(snap.VoiceChannels) != 1 || len(snap.TextChannels) != 1 || snap.TextChannels[0].ChannelID != "ch-t1" {
+		t.Fatalf("area snapshot failed: %+v err=%v", snap, err)
+	}
+
+	// 9. Area members (online + game/music activity + personInfos backfill)
+	memRes, err := fetchOopzAreaMembers(ctx, auth, "area-1", 0, 99)
+	if err != nil || len(memRes.Members) != 2 || memRes.Members[0].Nickname != "主播小王" ||
+		memRes.Members[0].ActivityKind != "game" || memRes.Members[0].ActivityLabel != "Valorant" ||
+		memRes.Members[1].ActivityKind != "music" || !strings.Contains(memRes.Members[1].ActivityLabel, "晴天") {
+		t.Fatalf("area members failed: %+v err=%v", memRes, err)
+	}
+
+	// 10. Chat messages + reply resolution + send + recall
+	chatRes, err := fetchOopzChatMessages(ctx, auth, "area-1", "ch-t1", "", 40)
+	if err != nil || len(chatRes.Messages) != 2 || chatRes.Messages[0].Nickname != "主播小王" ||
+		chatRes.Messages[1].ReplyID != "m-1" || chatRes.Messages[1].ReplyMsg != "开黑啦" {
+		t.Fatalf("chat messages failed: %+v err=%v", chatRes, err)
+	}
+	sent, err := sendOopzChatMessage(ctx, auth, "area-1", "ch-t1", "我来了", "m-1")
+	if err != nil || sent.MessageID != "m-3" {
+		t.Fatalf("send chat failed: %+v err=%v", sent, err)
+	}
+	if err := recallOopzChatMessage(ctx, auth, "area-1", "ch-t1", "m-3", sent.TimestampMS); err != nil {
+		t.Fatalf("recall chat failed: %v", err)
 	}
 }

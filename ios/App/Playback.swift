@@ -184,6 +184,7 @@ final class SharePicture: NSObject, AVPictureInPictureControllerDelegate {
 final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
     let canvas = UIView()
     private var lastSize = CGSize.zero
+    private var hasNotifiedMount = false
     private var readyTask: Task<Void, Never>?
     var tapped: (() -> Void)?
     var onSurfaceReady: (() -> Void)?
@@ -215,11 +216,21 @@ final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
         readyTask = nil
     }
 
-    private func scheduleSurfaceReady() {
+    private func scheduleSurfaceReady(immediate: Bool = false) {
         readyTask?.cancel()
+        if immediate {
+            readyTask = Task { @MainActor [weak self] in
+                await Task.yield()
+                guard let self, self.window != nil, self.bounds.width > 1, self.bounds.height > 1 else { return }
+                self.hasNotifiedMount = true
+                self.onSurfaceReady?()
+            }
+            return
+        }
         readyTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
             guard let self, self.window != nil, self.bounds.width > 1, self.bounds.height > 1 else { return }
+            self.hasNotifiedMount = true
             self.onSurfaceReady?()
         }
     }
@@ -227,6 +238,7 @@ final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
     override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
         if newWindow == nil {
+            hasNotifiedMount = false
             cancelPendingReady()
         }
     }
@@ -234,7 +246,7 @@ final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil && bounds.width > 1 && bounds.height > 1 {
-            scheduleSurfaceReady()
+            scheduleSurfaceReady(immediate: !hasNotifiedMount)
         }
     }
 
@@ -242,6 +254,7 @@ final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
         super.layoutSubviews()
         let size = bounds.size
         guard size.width > 0, size.height > 0 else { return }
+        let wasZero = lastSize == .zero
         let sizeChanged = size != lastSize
         if sizeChanged {
             lastSize = size
@@ -257,7 +270,7 @@ final class ShareScrollView: UIScrollView, UIScrollViewDelegate {
             child.setNeedsLayout()
         }
         if sizeChanged && window != nil {
-            scheduleSurfaceReady()
+            scheduleSurfaceReady(immediate: wasZero || !hasNotifiedMount)
         }
     }
 

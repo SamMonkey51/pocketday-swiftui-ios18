@@ -47,6 +47,7 @@ struct VoiceChannel: Decodable, Sendable, Identifiable, Equatable {
     let count: Int
     let members: [Member]?
     var hasPassword: Bool = false
+    var groupID: String? = nil
 
     struct Member: Decodable, Sendable, Equatable {
         let user_id: String
@@ -82,12 +83,13 @@ struct VoiceChannel: Decodable, Sendable, Identifiable, Equatable {
         case channel_id, name, count, members
     }
 
-    init(channel_id: String, name: String, count: Int, members: [Member]?, hasPassword: Bool = false) {
+    init(channel_id: String, name: String, count: Int, members: [Member]?, hasPassword: Bool = false, groupID: String? = nil) {
         self.channel_id = channel_id
         self.name = name
         self.count = count
         self.members = members
         self.hasPassword = hasPassword
+        self.groupID = groupID
     }
 }
 
@@ -236,6 +238,7 @@ struct OopzArea: Decodable, Sendable {
     let code: String?
     let name: String
     let avatar: String?
+    let banner: String?
     let owner: String?
     let group_id: String?
     let group_name: String?
@@ -243,7 +246,7 @@ struct OopzArea: Decodable, Sendable {
     func toVoiceRoom() -> VoiceRoom {
         VoiceRoom(
             room_id: area_id,
-            avatar: avatar,
+            avatar: (avatar?.isEmpty == false) ? avatar : banner,
             name: name.isEmpty ? "Oopz 域 \(area_id)" : name,
             count: nil,
             members: nil,
@@ -251,6 +254,83 @@ struct OopzArea: Decodable, Sendable {
             areaCode: code
         )
     }
+}
+
+struct OopzChannelGroup: Decodable, Sendable, Identifiable, Equatable {
+    let group_id: String
+    let name: String
+    let sort: Int64?
+    var id: String { group_id }
+}
+
+struct OopzAreaSnapshot: Decodable, Sendable {
+    let area_id: String
+    let area_name: String?
+    let groups: [OopzChannelGroup]?
+    let voice_channels: [OopzChannel]?
+    let text_channels: [OopzChannel]?
+}
+
+struct OopzAreaMember: Decodable, Sendable, Identifiable, Equatable {
+    let user_id: String
+    let common_id: String?
+    let nickname: String
+    let avatar: String?
+    let online: Bool
+    let activity_kind: String?
+    let activity_label: String?
+
+    var id: String { user_id }
+    var displayName: String { nickname.isEmpty ? user_id : nickname }
+}
+
+struct OopzAreaMembersResult: Decodable, Sendable {
+    let area_id: String
+    let total_count: Int64?
+    let raw_count: Int64?
+    let members: [OopzAreaMember]?
+}
+
+struct OopzChatImage: Decodable, Sendable, Equatable {
+    let url: String
+    let width: Int64?
+    let height: Int64?
+}
+
+struct OopzChatMessage: Decodable, Sendable, Identifiable, Equatable {
+    let msg_id: String
+    let area_id: String
+    let channel_id: String
+    let user_id: String
+    let nickname: String?
+    let avatar: String?
+    let msg: String
+    let send_time_ms: Int64
+    let is_revoke: Bool
+    let reply_id: String?
+    let reply_nickname: String?
+    let reply_msg: String?
+    let imgs: [OopzChatImage]?
+    let file_url: String?
+    let file_name: String?
+    let file_size: Int64?
+
+    var id: String { msg_id }
+    var displayName: String {
+        if let n = nickname, !n.isEmpty { return n }
+        return user_id
+    }
+}
+
+struct OopzChatMessagesResult: Decodable, Sendable {
+    let area_id: String
+    let channel_id: String
+    let messages: [OopzChatMessage]?
+}
+
+struct OopzSendChatResult: Decodable, Sendable {
+    let msg_id: String
+    let timestamp_ms: Int64
 }
 
 struct OopzChannelMember: Decodable, Sendable {
@@ -293,7 +373,8 @@ struct OopzChannel: Decodable, Sendable {
             name: name,
             count: max(count, converted.count),
             members: converted,
-            hasPassword: has_password
+            hasPassword: has_password,
+            groupID: group_id
         )
     }
 }
@@ -396,6 +477,14 @@ enum Signal {
         var anchor: String? = nil
         var opt_type: String? = nil
         var uids: [String]? = nil
+        var before_id: String? = nil
+        var size: Int64? = nil
+        var offset_start: Int64? = nil
+        var offset_end: Int64? = nil
+        var content: String? = nil
+        var message_id: String? = nil
+        var reference_id: String? = nil
+        var timestamp_ms: Int64? = nil
     }
 
     private struct Reply<T: Decodable>: Decodable {
@@ -586,6 +675,56 @@ enum Signal {
             Request(action: "oopz_channels", room: areaID, uid: auth.uid, signature: auth.signature, device_id: auth.device_id),
             as: [OopzChannel].self, priority: priority
         ) ?? []
+    }
+
+    static func oopzAreaSnapshot(auth: OopzAuthRecord, areaID: String, priority: TaskPriority = .userInitiated) async throws -> OopzAreaSnapshot {
+        guard let value = try await call(
+            Request(action: "oopz_area_snapshot", room: areaID, uid: auth.uid, signature: auth.signature, device_id: auth.device_id),
+            as: OopzAreaSnapshot.self, priority: priority
+        ) else { throw VoiceError("读取 Oopz 域频道无响应") }
+        return value
+    }
+
+    static func oopzAreaMembers(auth: OopzAuthRecord, areaID: String, offsetStart: Int64 = 0, offsetEnd: Int64 = 99,
+                                priority: TaskPriority = .utility) async throws -> OopzAreaMembersResult {
+        guard let value = try await call(
+            Request(action: "oopz_members", room: areaID, uid: auth.uid, signature: auth.signature,
+                    device_id: auth.device_id, offset_start: offsetStart, offset_end: offsetEnd),
+            as: OopzAreaMembersResult.self, priority: priority
+        ) else { throw VoiceError("读取 Oopz 成员列表无响应") }
+        return value
+    }
+
+    static func oopzChatMessages(auth: OopzAuthRecord, areaID: String, channelID: String, beforeID: String = "",
+                                 size: Int64 = 40, priority: TaskPriority = .userInitiated) async throws -> OopzChatMessagesResult {
+        guard let value = try await call(
+            Request(action: "oopz_chat_messages", room: areaID, channel: channelID, uid: auth.uid,
+                    signature: auth.signature, device_id: auth.device_id,
+                    before_id: beforeID.isEmpty ? nil : beforeID, size: size),
+            as: OopzChatMessagesResult.self, priority: priority
+        ) else { throw VoiceError("读取 Oopz 频道消息无响应") }
+        return value
+    }
+
+    static func oopzChatSend(auth: OopzAuthRecord, areaID: String, channelID: String, content: String,
+                             replyID: String = "") async throws -> OopzSendChatResult {
+        guard let value = try await call(
+            Request(action: "oopz_chat_send", room: areaID, channel: channelID, uid: auth.uid,
+                    signature: auth.signature, device_id: auth.device_id, content: content,
+                    reference_id: replyID.isEmpty ? nil : replyID),
+            as: OopzSendChatResult.self
+        ) else { throw VoiceError("发送 Oopz 消息无响应") }
+        return value
+    }
+
+    static func oopzChatRecall(auth: OopzAuthRecord, areaID: String, channelID: String, messageID: String,
+                               timestampMS: Int64) async throws {
+        _ = try await call(
+            Request(action: "oopz_chat_recall", room: areaID, channel: channelID, uid: auth.uid,
+                    signature: auth.signature, device_id: auth.device_id, message_id: messageID,
+                    timestamp_ms: timestampMS),
+            as: Bool.self
+        )
     }
 
     static func oopzEnter(auth: OopzAuthRecord, areaID: String, channelID: String, password: String = "", rtcOnly: Bool = true) async throws -> OopzEnterVoiceResult {

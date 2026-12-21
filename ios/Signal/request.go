@@ -33,6 +33,14 @@ type mobileRequest struct {
 	Anchor       string   `json:"anchor"`
 	OptType      string   `json:"opt_type"`
 	UIDs         []string `json:"uids"`
+	BeforeID     string   `json:"before_id"`
+	Size         int64    `json:"size"`
+	OffsetStart  int64    `json:"offset_start"`
+	OffsetEnd    int64    `json:"offset_end"`
+	Content      string   `json:"content"`
+	MessageID    string   `json:"message_id"`
+	ReferenceID  string   `json:"reference_id"`
+	TimestampMS  int64    `json:"timestamp_ms"`
 }
 
 func mobileCall(req mobileRequest) (any, error) {
@@ -107,6 +115,16 @@ func mobileCall(req mobileRequest) (any, error) {
 		return findOopzArea(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.Code, req.IsInvite)
 	case "oopz_channels":
 		return fetchOopzChannels(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.Room)
+	case "oopz_area_snapshot":
+		return fetchOopzAreaSnapshot(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.Room)
+	case "oopz_members":
+		return fetchOopzAreaMembers(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.Room, req.OffsetStart, req.OffsetEnd)
+	case "oopz_chat_messages":
+		return fetchOopzChatMessages(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.Room, req.Channel, req.BeforeID, req.Size)
+	case "oopz_chat_send":
+		return sendOopzChatMessage(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.Room, req.Channel, req.Content, req.ReferenceID)
+	case "oopz_chat_recall":
+		return true, recallOopzChatMessage(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.Room, req.Channel, req.MessageID, req.TimestampMS)
 	case "oopz_enter":
 		return enterOopzVoiceChannel(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.Room, req.Channel, req.Password, req.RTCOnly)
 	case "oopz_quit":

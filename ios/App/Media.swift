@@ -106,12 +106,25 @@ final class MicMeter: ObservableObject {
 }
 
 private final class AgoraWatchProxy: NSObject, AgoraRtcEngineDelegate {
+    var onJoinSuccess: ((String, UInt) -> Void)?
     var onRemoteVideoState: ((UInt, AgoraVideoRemoteState, AgoraVideoRemoteReason) -> Void)?
+    var onFirstRemoteVideoDecoded: ((UInt) -> Void)?
+    var onFirstRemoteVideoFrame: ((UInt) -> Void)?
     var onUserJoined: ((UInt) -> Void)?
+    var onUserOffline: ((UInt) -> Void)?
     var onConnectionChanged: ((AgoraConnectionState, AgoraConnectionChangedReason) -> Void)?
+    var onError: ((AgoraErrorCode) -> Void)?
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, didJoinChannel channel: String, withUid uid: UInt, elapsed: Int) {
+        onJoinSuccess?(channel, uid)
+    }
 
     func rtcEngine(_ engine: AgoraRtcEngineKit, didJoinedOfUid uid: UInt, elapsed: Int) {
         onUserJoined?(uid)
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, didOfflineOfUid uid: UInt, reason: AgoraUserOfflineReason) {
+        onUserOffline?(uid)
     }
 
     func rtcEngine(_ engine: AgoraRtcEngineKit, remoteVideoStateChangedOfUid uid: UInt,
@@ -119,9 +132,21 @@ private final class AgoraWatchProxy: NSObject, AgoraRtcEngineDelegate {
         onRemoteVideoState?(uid, state, reason)
     }
 
+    func rtcEngine(_ engine: AgoraRtcEngineKit, firstRemoteVideoDecodedOfUid uid: UInt, size: CGSize, elapsed: Int) {
+        onFirstRemoteVideoDecoded?(uid)
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, firstRemoteVideoFrameOfUid uid: UInt, size: CGSize, elapsed: Int) {
+        onFirstRemoteVideoFrame?(uid)
+    }
+
     func rtcEngine(_ engine: AgoraRtcEngineKit, connectionChangedTo state: AgoraConnectionState,
                    reason: AgoraConnectionChangedReason) {
         onConnectionChanged?(state, reason)
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, didOccurError errorCode: AgoraErrorCode) {
+        onError?(errorCode)
     }
 }
 
@@ -134,6 +159,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     // VolcEngine RTC (Heybox)
     private var engine: ByteRTCEngine?
     private var room: ByteRTCRoom?
+    private var volcLocalUser = ""
     private var voiceTracks: [String: String] = [:]
     private var screenAudio: [String: String] = [:]
     private var subscribedAudio = Set<String>()
@@ -146,7 +172,9 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     private var agoraAccountToUID: [String: UInt] = [:]
     private var agoraWatchConn: AgoraRtcConnection?
     private var agoraWatchProxy: AgoraWatchProxy?
+    private var agoraWatchAnchorUID: UInt = 0
     private var agoraWatchRemoteUID: UInt = 0
+    private var agoraWatchVideoReceived = false
     private var agoraWatchExJoined = false
     private var agoraMainWatchUID: UInt = 0
 
@@ -154,6 +182,11 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     private var trtcCloud: TRTCCloud?
     private var trtcLocalUser = ""
     private var trtcActiveSubWatchUser: String?
+    private var trtcSubViewStarted = false
+
+    // Per-member playback volume (0...200, default 100)
+    private(set) var userVolumes: [String: Double] = [:]
+    private var canvasBoundInWindow = false
 
     // Unified media state
     private(set) var screens: [String: String] = [:] // stream ID -> publisher userID
@@ -244,6 +277,62 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             return info.uid
         }
         return 0
+    }
+
+    func isUserSpeaking(userID: String, commonID: String? = nil) -> Bool {
+        if speakingUsers.contains(userID) { return true }
+        if let cid = commonID, !cid.isEmpty, speakingUsers.contains(cid) { return true }
+        if let mapped = agoraAccountToUID[userID], speakingUsers.contains(String(mapped)) { return true }
+        return false
+    }
+
+    func userVolume(for userID: String, commonID: String? = nil) -> Double {
+        if let v = userVolumes[userID] { return v }
+        if let cid = commonID, !cid.isEmpty, let v = userVolumes[cid] { return v }
+        return 100
+    }
+
+    func setUserVolume(userID: String, commonID: String? = nil, value: Double) {
+        let clamped = min(max(value, 0), 200)
+        userVolumes[userID] = clamped
+        if let cid = commonID, !cid.isEmpty {
+            userVolumes[cid] = clamped
+        }
+        applyPerUserVolume(userID: userID, commonID: commonID, volume: clamped)
+        changed()
+    }
+
+    private func applyPerUserVolume(userID: String, commonID: String?, volume: Double) {
+        switch activeProvider {
+        case .volc:
+            let scaled = Int32(min(max(voiceVolume * volume / 100.0, 0), 400))
+            for (stream, pub) in voiceTracks where pub == userID {
+                _ = engine?.setRemoteAudioPlaybackVolume(stream, volume: scaled)
+            }
+        case .agora:
+            guard let agoraEngine else { return }
+            let targetUID: UInt = {
+                if let cid = commonID, let parsed = UInt(cid), parsed > 0 { return parsed }
+                return resolveAgoraUID(for: userID)
+            }()
+            guard targetUID > 0 else { return }
+            let vol32 = Int32(min(max(volume, 0), 400))
+            _ = agoraEngine.adjustUserPlaybackSignalVolume(targetUID, volume: vol32)
+            if volume <= 0 {
+                _ = agoraEngine.muteRemoteAudioStream(targetUID, mute: true)
+            } else if !isMutedPlayback {
+                _ = agoraEngine.muteRemoteAudioStream(targetUID, mute: false)
+            }
+        case .trtc:
+            guard let trtcCloud else { return }
+            let clamped = Int(min(max(volume, 0), 150))
+            trtcCloud.setRemoteAudioVolume(userID, volume: clamped)
+            if volume <= 0 {
+                trtcCloud.muteRemoteAudio(userID, mute: true)
+            } else if !isMutedPlayback {
+                trtcCloud.muteRemoteAudio(userID, mute: false)
+            }
+        }
     }
 
     func volume(screen: Bool) -> Double { screen ? shareVolume : voiceVolume }
@@ -596,7 +685,13 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     }
 
     private func applyVolume(_ stream: String) {
-        let level = volume(screen: screenAudio[stream] != nil)
+        if screenAudio[stream] != nil {
+            _ = engine?.setRemoteAudioPlaybackVolume(stream, volume: Int32(shareVolume))
+            return
+        }
+        let pub = voiceTracks[stream]
+        let userScale = pub.flatMap { userVolumes[$0] } ?? 100
+        let level = min(max(voiceVolume * userScale / 100.0, 0), 400)
         _ = engine?.setRemoteAudioPlaybackVolume(stream, volume: Int32(level))
     }
 
@@ -644,6 +739,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         _ = engine.enableAudioPropertiesReport(propConfig)
 
         room = target
+        volcLocalUser = c.user_id
         target.delegate = self
         let user = ByteRTCUserInfo()
         user.userId = c.user_id
@@ -832,12 +928,19 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             agoraEngine.muteAllRemoteAudioStreams(muted)
             if !muted {
                 agoraEngine.adjustPlaybackSignalVolume(Int(min(max(voiceVolume, 0), 400)))
+                for (key, vol) in userVolumes where vol <= 0 {
+                    let uid = resolveAgoraUID(for: key)
+                    if uid > 0 { _ = agoraEngine.muteRemoteAudioStream(uid, mute: true) }
+                }
             }
         case .trtc:
             guard let trtcCloud else { throw VoiceError("语音已断开") }
             trtcCloud.muteAllRemoteAudio(muted)
             if !muted {
                 trtcCloud.setAudioPlayoutVolume(Int(min(max(voiceVolume, 0), 100)))
+                for (key, vol) in userVolumes where vol <= 0 {
+                    trtcCloud.muteRemoteAudio(key, mute: true)
+                }
             }
         }
     }
@@ -849,32 +952,50 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         changed()
     }
 
+    private var surfaceReadyForRender: Bool {
+        surface.window != nil && surface.bounds.width > 1 && surface.bounds.height > 1
+    }
+
+    private func enableAgoraVideoForWatch(_ kit: AgoraRtcEngineKit) {
+        kit.setParameters(#"{"engine.video.enable_hw_decoder":true}"#)
+        kit.enableLocalVideo(false)
+        kit.enableVideo()
+    }
+
     // Re-binds the active video renderer to `surface` once it is mounted in a UIWindow with valid bounds,
     // or after inline <-> fullscreen transitions / foreground recovery.
     func rebindVideoCanvas() {
         guard let stream = selected else { return }
-        guard surface.window != nil, surface.bounds.width > 1, surface.bounds.height > 1 else { return }
+        guard surfaceReadyForRender else { return }
         switch activeProvider {
         case .volc:
             guard let engine else { return }
+            if !canvasBoundInWindow {
+                _ = engine.setRemoteVideoCanvas(stream, withCanvas: nil)
+            }
             let canvas = ByteRTCVideoCanvas()
             canvas.view = surface
             canvas.renderMode = fillScreen ? .hidden : .fit
             _ = engine.setRemoteVideoCanvas(stream, withCanvas: canvas)
+            canvasBoundInWindow = true
         case .agora:
             guard let agoraEngine else { return }
             if agoraWatchExJoined, let conn = agoraWatchConn, agoraWatchRemoteUID > 0 {
+                agoraEngine.muteRemoteVideoStreamEx(agoraWatchRemoteUID, mute: false, connection: conn)
                 let canvas = AgoraRtcVideoCanvas()
                 canvas.uid = agoraWatchRemoteUID
                 canvas.view = surface
                 canvas.renderMode = fillScreen ? .hidden : .fit
                 agoraEngine.setupRemoteVideoEx(canvas, connection: conn)
+                canvasBoundInWindow = true
             } else if agoraMainWatchUID > 0 {
+                agoraEngine.muteRemoteVideoStream(agoraMainWatchUID, mute: false)
                 let canvas = AgoraRtcVideoCanvas()
                 canvas.uid = agoraMainWatchUID
                 canvas.view = surface
                 canvas.renderMode = fillScreen ? .hidden : .fit
                 agoraEngine.setupRemoteVideo(canvas)
+                canvasBoundInWindow = true
             }
         case .trtc:
             guard let trtcCloud, let targetUID = trtcActiveSubWatchUser else { return }
@@ -882,7 +1003,13 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             rp.fillMode = fillScreen ? .fill : .fit
             rp.rotation = ._0
             trtcCloud.setRemoteRenderParams(targetUID, streamType: .sub, params: rp)
-            trtcCloud.startRemoteView(targetUID, streamType: .sub, view: surface)
+            if trtcSubViewStarted {
+                trtcCloud.updateRemoteView(surface, streamType: .sub, forUser: targetUID)
+            } else {
+                trtcCloud.startRemoteView(targetUID, streamType: .sub, view: surface)
+                trtcSubViewStarted = true
+            }
+            canvasBoundInWindow = true
         }
     }
 
@@ -949,6 +1076,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         }
 
         selected = stream
+        canvasBoundInWindow = false
         videoStatusText = attempt > 0 ? "正在重连共享画面（第 \(attempt) 次）..." : "正在接收共享画面..."
         syncAudio()
         changed()
@@ -961,8 +1089,14 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             let canvas = ByteRTCVideoCanvas()
             canvas.view = self.surface
             canvas.renderMode = self.fillScreen ? .hidden : .fit
-            if engine.setRemoteVideoCanvas(stream, withCanvas: canvas) == 0 &&
-                room.subscribeStreamVideo(stream, subscribe: true) == 0 {
+            if self.surfaceReadyForRender {
+                _ = engine.setRemoteVideoCanvas(stream, withCanvas: canvas)
+                self.canvasBoundInWindow = true
+            } else {
+                _ = engine.setRemoteVideoCanvas(stream, withCanvas: canvas)
+                self.canvasBoundInWindow = false
+            }
+            if room.subscribeStreamVideo(stream, subscribe: true) == 0 {
                 let waitSeconds: Double = attempt == 0 ? 6 : (attempt == 1 ? 8 : 10)
                 let timer = DispatchWorkItem { [weak self] in
                     guard let self, self.selectGeneration == gen, self.selected == stream else { return }
@@ -1015,9 +1149,12 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         }
         agoraWatchConn = nil
         agoraWatchProxy = nil
+        agoraWatchAnchorUID = 0
         agoraWatchRemoteUID = 0
+        agoraWatchVideoReceived = false
         agoraWatchExJoined = false
         agoraMainWatchUID = 0
+        canvasBoundInWindow = false
     }
 
     private func selectAgoraMain(_ stream: String?, gen: UInt64) {
@@ -1028,13 +1165,15 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             changed()
             return
         }
-        let targetUID = resolveAgoraUID(for: stream)
+        let cleanKey = stream.hasPrefix("oopz-watch:") ? String(stream.dropFirst("oopz-watch:".count)) : stream
+        let targetUID = resolveAgoraUID(for: cleanKey)
         guard targetUID > 0 else {
             warning("未能解析 Oopz 主播视频 UID")
             changed()
             return
         }
-        agoraEngine.enableVideo()
+        enableAgoraVideoForWatch(agoraEngine)
+        agoraEngine.muteAllRemoteVideoStreams(false)
         agoraEngine.muteRemoteVideoStream(targetUID, mute: false)
         agoraMainWatchUID = targetUID
         selected = stream
@@ -1044,6 +1183,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         canvas.view = surface
         canvas.renderMode = fillScreen ? .hidden : .fit
         agoraEngine.setupRemoteVideo(canvas)
+        canvasBoundInWindow = surfaceReadyForRender
 
         let timer = DispatchWorkItem { [weak self] in
             guard let self, self.selectGeneration == gen, self.selected == stream else { return }
@@ -1065,14 +1205,50 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
 
         screens[streamID] = publisher
         selected = streamID
+        agoraWatchAnchorUID = anchorUID
+        agoraWatchVideoReceived = false
         videoStatusText = "正在连接 Oopz 共享通道..."
-        agoraEngine.enableVideo()
+        enableAgoraVideoForWatch(agoraEngine)
 
         let conn = AgoraRtcConnection()
         conn.channelId = roomID
         conn.localUid = localUID
 
+        let adoptVideoUID: (UInt, Bool) -> Void = { [weak self] uid, markDecoded in
+            guard let self, self.selectGeneration == gen, self.agoraWatchExJoined else { return }
+            guard uid != 0, uid != localUID else { return }
+            // Oopz screen-share Ex senders join with a random numeric UID (often distinct from their voice commonID)
+            // and may share the same channelId as the main voice room. Always adopt the real video sender UID
+            // before any video has decoded, or whenever it matches the active remote UID / dedicated screen room.
+            let shouldAdopt = !self.agoraWatchVideoReceived ||
+                self.agoraWatchRemoteUID == 0 ||
+                self.agoraWatchRemoteUID == uid ||
+                roomID != self.agoraMainChannel
+            if shouldAdopt {
+                self.bindAgoraExRemoteVideo(uid: uid, conn: conn)
+                if markDecoded {
+                    self.agoraWatchVideoReceived = true
+                    self.firstFrameTimer?.cancel()
+                    self.firstFrameTimer = nil
+                    if self.videoStatusText != nil {
+                        self.videoStatusText = nil
+                        self.changed()
+                    }
+                }
+            }
+        }
+
         let proxy = AgoraWatchProxy()
+        proxy.onJoinSuccess = { [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self, self.selectGeneration == gen, self.agoraWatchExJoined,
+                      let engine = self.agoraEngine else { return }
+                engine.muteAllRemoteVideoStreamsEx(false, connection: conn)
+                if self.agoraWatchRemoteUID > 0 {
+                    self.bindAgoraExRemoteVideo(uid: self.agoraWatchRemoteUID, conn: conn)
+                }
+            }
+        }
         proxy.onUserJoined = { [weak self] uid in
             DispatchQueue.main.async {
                 guard let self, self.selectGeneration == gen, self.agoraWatchExJoined else { return }
@@ -1081,25 +1257,38 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
                 }
             }
         }
+        proxy.onUserOffline = { [weak self] uid in
+            DispatchQueue.main.async {
+                guard let self, self.selectGeneration == gen, self.agoraWatchExJoined else { return }
+                if self.agoraWatchRemoteUID == uid {
+                    self.agoraWatchRemoteUID = 0
+                    self.agoraWatchVideoReceived = false
+                    self.videoStatusText = "等待对方恢复共享画面..."
+                    self.changed()
+                }
+            }
+        }
         proxy.onRemoteVideoState = { [weak self] uid, state, _ in
             DispatchQueue.main.async {
                 guard let self, self.selectGeneration == gen, self.agoraWatchExJoined else { return }
                 guard uid != localUID else { return }
                 if state == .starting || state == .decoding {
-                    if self.agoraWatchRemoteUID == 0 || self.agoraWatchRemoteUID == uid || roomID != self.agoraMainChannel {
-                        self.bindAgoraExRemoteVideo(uid: uid, conn: conn)
-                    }
-                    if state == .decoding {
-                        self.firstFrameTimer?.cancel()
-                        self.firstFrameTimer = nil
-                        self.videoStatusText = nil
-                        self.changed()
-                    }
+                    adoptVideoUID(uid, state == .decoding)
                 } else if state == .failed && (self.agoraWatchRemoteUID == 0 || self.agoraWatchRemoteUID == uid) {
                     self.videoStatusText = "Oopz 共享画面接收异常，可点击重连"
                     self.changed()
+                } else if state == .stopped && self.agoraWatchRemoteUID == uid {
+                    self.agoraWatchVideoReceived = false
+                    self.videoStatusText = "对方已暂停共享画面"
+                    self.changed()
                 }
             }
+        }
+        proxy.onFirstRemoteVideoDecoded = { uid in
+            DispatchQueue.main.async { adoptVideoUID(uid, true) }
+        }
+        proxy.onFirstRemoteVideoFrame = { uid in
+            DispatchQueue.main.async { adoptVideoUID(uid, true) }
         }
         proxy.onConnectionChanged = { [weak self] state, _ in
             DispatchQueue.main.async {
@@ -1110,11 +1299,20 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
                 }
             }
         }
+        proxy.onError = { [weak self] errCode in
+            DispatchQueue.main.async {
+                guard let self, self.selectGeneration == gen, self.agoraWatchExJoined else { return }
+                let code = errCode.rawValue
+                if code == 109 || code == 110 {
+                    self.videoStatusText = "Oopz 共享观看凭据已失效，请点击重连"
+                    self.changed()
+                }
+            }
+        }
 
         let opts = AgoraRtcChannelMediaOptions()
         opts.channelProfile = .liveBroadcasting
         opts.clientRoleType = .audience
-        opts.audienceLatencyLevel = .ultraLowLatency
         opts.autoSubscribeVideo = true
         opts.autoSubscribeAudio = sharedSound && (roomID != agoraMainChannel)
         opts.publishMicrophoneTrack = false
@@ -1125,6 +1323,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             agoraWatchConn = conn
             agoraWatchProxy = proxy
             agoraWatchExJoined = true
+            agoraEngine.muteAllRemoteVideoStreamsEx(false, connection: conn)
             if anchorUID > 0 {
                 bindAgoraExRemoteVideo(uid: anchorUID, conn: conn)
             }
@@ -1146,13 +1345,21 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     }
 
     private func bindAgoraExRemoteVideo(uid: UInt, conn: AgoraRtcConnection) {
-        guard let agoraEngine else { return }
+        guard let agoraEngine, uid > 0 else { return }
+        if agoraWatchRemoteUID != 0 && agoraWatchRemoteUID != uid {
+            let clear = AgoraRtcVideoCanvas()
+            clear.uid = agoraWatchRemoteUID
+            clear.view = nil
+            agoraEngine.setupRemoteVideoEx(clear, connection: conn)
+        }
         agoraWatchRemoteUID = uid
+        agoraEngine.muteRemoteVideoStreamEx(uid, mute: false, connection: conn)
         let canvas = AgoraRtcVideoCanvas()
         canvas.uid = uid
         canvas.view = surface
         canvas.renderMode = fillScreen ? .hidden : .fit
         agoraEngine.setupRemoteVideoEx(canvas, connection: conn)
+        canvasBoundInWindow = surfaceReadyForRender
         if conn.channelId != agoraMainChannel {
             let vol = sharedSound ? Int(min(max(shareVolume, 0), 400)) : 0
             agoraEngine.adjustUserPlaybackSignalVolumeEx(uid, volume: vol, connection: conn)
@@ -1164,6 +1371,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             trtcCloud?.stopRemoteView(prev, streamType: .sub)
             trtcActiveSubWatchUser = nil
         }
+        trtcSubViewStarted = false
+        canvasBoundInWindow = false
         selected = nil
         videoStatusText = nil
         guard let stream, let trtcCloud else {
@@ -1174,19 +1383,24 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         selected = stream
         trtcActiveSubWatchUser = targetUID
         videoStatusText = "正在接收 Oopz 共享画面..."
+        trtcCloud.muteRemoteVideoStream(targetUID, streamType: .sub, mute: false)
         let rp = TRTCRenderParams()
         rp.fillMode = fillScreen ? .fill : .fit
         rp.rotation = ._0
         trtcCloud.setRemoteRenderParams(targetUID, streamType: .sub, params: rp)
         trtcCloud.startRemoteView(targetUID, streamType: .sub, view: surface)
+        trtcSubViewStarted = true
+        canvasBoundInWindow = surfaceReadyForRender
 
         let timer = DispatchWorkItem { [weak self] in
             guard let self, self.selectGeneration == gen, self.selected == stream else { return }
-            self.videoStatusText = nil
-            self.changed()
+            if self.videoStatusText != nil {
+                self.videoStatusText = "尚未收到画面，可点击「重连画面」重试"
+                self.changed()
+            }
         }
         firstFrameTimer = timer
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: timer)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timer)
         changed()
     }
 
@@ -1268,6 +1482,10 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             self.trtcCloud = nil
         }
         trtcLocalUser = ""
+        trtcSubViewStarted = false
+        volcLocalUser = ""
+        canvasBoundInWindow = false
+        userVolumes.removeAll()
         rawMicPeakDB = -100
         rawMicPeakLinear = 0
         rawMicFrameCount = 0
@@ -1399,6 +1617,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
                  info: ByteRTCStreamInfo, isPublish: Bool) {
         guard info.isScreen || info.streamIndex == 1 else { return }
         let publisher = info.userId
+        guard volcLocalUser.isEmpty || publisher != volcLocalUser else { return }
         receive(rtcRoom) { media in
             if isPublish {
                 let wasSelected = (media.selected == id)
@@ -1563,6 +1782,24 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         }
     }
 
+    func rtcEngine(_ engine: AgoraRtcEngineKit, didJoinedOfUid uid: UInt, elapsed: Int) {
+        let token = sessionToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
+            let numKey = String(uid)
+            if let info = engine.getUserInfo(byUid: uid, withError: nil),
+               let acct = info.userAccount, !acct.isEmpty {
+                self.agoraUIDToAccount[uid] = acct
+                self.agoraAccountToUID[acct] = uid
+                if let pending = self.userVolumes[acct] ?? self.userVolumes[numKey] {
+                    self.applyPerUserVolume(userID: acct, commonID: numKey, volume: pending)
+                }
+            } else if let pending = self.userVolumes[numKey] {
+                self.applyPerUserVolume(userID: numKey, commonID: numKey, volume: pending)
+            }
+        }
+    }
+
     func rtcEngine(_ engine: AgoraRtcEngineKit, didUpdatedUserInfo userInfo: AgoraUserInfo, withUid uid: UInt) {
         let token = sessionToken
         let account = userInfo.userAccount ?? ""
@@ -1572,6 +1809,9 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             self.agoraUIDToAccount[uid] = account
             self.agoraAccountToUID[account] = uid
             let numKey = String(uid)
+            if let pending = self.userVolumes[account] ?? self.userVolumes[numKey] {
+                self.applyPerUserVolume(userID: account, commonID: numKey, volume: pending)
+            }
             if self.screens[numKey] == numKey {
                 self.screens[numKey] = account
                 self.changed()
@@ -1623,6 +1863,21 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
                     self.select(nil)
                 }
                 self.changed()
+            }
+        }
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, firstRemoteVideoDecodedOfUid uid: UInt, size: CGSize, elapsed: Int) {
+        let token = sessionToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
+            if self.agoraMainWatchUID == uid {
+                self.firstFrameTimer?.cancel()
+                self.firstFrameTimer = nil
+                if self.videoStatusText != nil {
+                    self.videoStatusText = nil
+                    self.changed()
+                }
             }
         }
     }
@@ -1793,6 +2048,15 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
             if available {
                 self.screens[userId] = userId
+                if self.trtcActiveSubWatchUser == userId, let trtcCloud = self.trtcCloud {
+                    trtcCloud.muteRemoteVideoStream(userId, streamType: .sub, mute: false)
+                    let rp = TRTCRenderParams()
+                    rp.fillMode = self.fillScreen ? .fill : .fit
+                    rp.rotation = ._0
+                    trtcCloud.setRemoteRenderParams(userId, streamType: .sub, params: rp)
+                    trtcCloud.startRemoteView(userId, streamType: .sub, view: self.surface)
+                    self.trtcSubViewStarted = true
+                }
             } else {
                 self.screens.removeValue(forKey: userId)
                 if self.trtcActiveSubWatchUser == userId {
@@ -1800,6 +2064,22 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
                 }
             }
             self.changed()
+        }
+    }
+
+    func onFirstVideoFrame(_ userId: String, streamType: TRTCVideoStreamType, width: Int32, height: Int32) {
+        guard streamType == .sub else { return }
+        let token = sessionToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
+            if self.trtcActiveSubWatchUser == userId {
+                self.firstFrameTimer?.cancel()
+                self.firstFrameTimer = nil
+                if self.videoStatusText != nil {
+                    self.videoStatusText = nil
+                    self.changed()
+                }
+            }
         }
     }
 

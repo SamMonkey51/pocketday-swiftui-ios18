@@ -151,9 +151,77 @@ type oopzArea struct {
 	Code      string `json:"code,omitempty"`
 	Name      string `json:"name"`
 	Avatar    string `json:"avatar,omitempty"`
+	Banner    string `json:"banner,omitempty"`
 	Owner     string `json:"owner,omitempty"`
 	GroupID   string `json:"group_id,omitempty"`
 	GroupName string `json:"group_name,omitempty"`
+}
+
+type oopzChannelGroup struct {
+	GroupID string `json:"group_id"`
+	Name    string `json:"name"`
+	Sort    int64  `json:"sort"`
+}
+
+type oopzAreaSnapshot struct {
+	AreaID        string             `json:"area_id"`
+	AreaName      string             `json:"area_name,omitempty"`
+	Groups        []oopzChannelGroup `json:"groups"`
+	VoiceChannels []oopzChannel      `json:"voice_channels"`
+	TextChannels  []oopzChannel      `json:"text_channels"`
+}
+
+type oopzAreaMember struct {
+	UserID        string `json:"user_id"`
+	CommonID      string `json:"common_id,omitempty"`
+	Nickname      string `json:"nickname"`
+	Avatar        string `json:"avatar,omitempty"`
+	Online        bool   `json:"online"`
+	ActivityKind  string `json:"activity_kind,omitempty"`
+	ActivityLabel string `json:"activity_label,omitempty"`
+}
+
+type oopzAreaMembersResult struct {
+	AreaID     string           `json:"area_id"`
+	TotalCount int64            `json:"total_count"`
+	RawCount   int64            `json:"raw_count"`
+	Members    []oopzAreaMember `json:"members"`
+}
+
+type oopzChatImage struct {
+	URL    string `json:"url"`
+	Width  int64  `json:"width,omitempty"`
+	Height int64  `json:"height,omitempty"`
+}
+
+type oopzChatMessage struct {
+	MessageID     string          `json:"msg_id"`
+	AreaID        string          `json:"area_id"`
+	ChannelID     string          `json:"channel_id"`
+	UserID        string          `json:"user_id"`
+	Nickname      string          `json:"nickname,omitempty"`
+	Avatar        string          `json:"avatar,omitempty"`
+	Msg           string          `json:"msg"`
+	SendTimeMS    int64           `json:"send_time_ms"`
+	IsRevoke      bool            `json:"is_revoke"`
+	ReplyID       string          `json:"reply_id,omitempty"`
+	ReplyNickname string          `json:"reply_nickname,omitempty"`
+	ReplyMsg      string          `json:"reply_msg,omitempty"`
+	Images        []oopzChatImage `json:"imgs,omitempty"`
+	FileURL       string          `json:"file_url,omitempty"`
+	FileName      string          `json:"file_name,omitempty"`
+	FileSize      int64           `json:"file_size,omitempty"`
+}
+
+type oopzChatMessagesResult struct {
+	AreaID    string            `json:"area_id"`
+	ChannelID string            `json:"channel_id"`
+	Messages  []oopzChatMessage `json:"messages"`
+}
+
+type oopzSendChatResult struct {
+	MessageID   string `json:"msg_id"`
+	TimestampMS int64  `json:"timestamp_ms"`
 }
 
 type oopzChannelMember struct {
@@ -526,21 +594,42 @@ func oopzFirstSlice(obj map[string]any, keys ...string) []any {
 	return nil
 }
 
+func oopzSanitizeURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 4096 {
+		return ""
+	}
+	if strings.HasPrefix(raw, "//") {
+		raw = "https:" + raw
+	}
+	if u, err := url.Parse(raw); err == nil && u.Hostname() != "" && u.User == nil && (u.Scheme == "https" || u.Scheme == "http") {
+		u.Scheme = "https"
+		return u.String()
+	}
+	return ""
+}
+
 func oopzAvatarURL(obj map[string]any, nested map[string]any) string {
 	for _, src := range []map[string]any{obj, nested} {
 		if src == nil {
 			continue
 		}
 		raw := oopzFirstString(src, "avatar", "avatarUrl", "headImg", "icon", "cover", "img")
-		if raw == "" {
+		if cleaned := oopzSanitizeURL(raw); cleaned != "" {
+			return cleaned
+		}
+	}
+	return ""
+}
+
+func oopzBannerURL(obj map[string]any, nested map[string]any) string {
+	for _, src := range []map[string]any{obj, nested} {
+		if src == nil {
 			continue
 		}
-		if strings.HasPrefix(raw, "//") {
-			raw = "https:" + raw
-		}
-		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" && u.User == nil && (u.Scheme == "https" || u.Scheme == "http") {
-			u.Scheme = "https"
-			return u.String()
+		raw := oopzFirstString(src, "banner", "background", "bg", "bgImg", "bg_img", "cover", "bannerUrl", "backgroundUrl", "backImg")
+		if cleaned := oopzSanitizeURL(raw); cleaned != "" {
+			return cleaned
 		}
 	}
 	return ""
@@ -1204,11 +1293,17 @@ func parseOopzAreaObj(obj map[string]any, fallbackGroupID, fallbackGroupName str
 	if gname == "" {
 		gname = fallbackGroupName
 	}
+	avatar := oopzAvatarURL(src, obj)
+	banner := oopzBannerURL(src, obj)
+	if avatar == "" && banner != "" {
+		avatar = banner
+	}
 	return oopzArea{
 		AreaID:    id,
 		Code:      oopzFirstString(src, "code", "areaCode", "area_code", "inviteCode"),
 		Name:      name,
-		Avatar:    oopzAvatarURL(src, obj),
+		Avatar:    avatar,
+		Banner:    banner,
 		Owner:     oopzFirstString(src, "owner", "ownerId", "owner_id", "creator"),
 		GroupID:   gid,
 		GroupName: gname,
@@ -1475,32 +1570,51 @@ func fetchOopzChannelMembers(ctx context.Context, auth oopzAuth, areaID string, 
 	return merged, nil
 }
 
-func fetchOopzChannels(ctx context.Context, auth oopzAuth, areaID string) ([]oopzChannel, error) {
+func fetchOopzAreaSnapshot(ctx context.Context, auth oopzAuth, areaID string) (oopzAreaSnapshot, error) {
 	areaID = strings.TrimSpace(areaID)
 	if areaID == "" {
-		return nil, errors.New("缺少 Oopz 域 ID")
+		return oopzAreaSnapshot{}, errors.New("缺少 Oopz 域 ID")
 	}
 	path := "/client/v1/area/v1/detail/v1/channels?area=" + url.QueryEscape(areaID)
 	data, _, _, err := requestOopzAPI(ctx, http.MethodGet, path, "", &auth, auth.DeviceID)
 	if err != nil {
-		return nil, err
+		return oopzAreaSnapshot{}, err
 	}
 
-	channels := make([]oopzChannel, 0)
-	seen := make(map[string]bool)
+	out := oopzAreaSnapshot{
+		AreaID:        areaID,
+		Groups:        make([]oopzChannelGroup, 0),
+		VoiceChannels: make([]oopzChannel, 0),
+		TextChannels:  make([]oopzChannel, 0),
+	}
+	seenGroups := make(map[string]bool)
+	seenChannels := make(map[string]bool)
+
+	addGroup := func(g oopzChannelGroup) {
+		if g.GroupID == "" || seenGroups[g.GroupID] {
+			return
+		}
+		seenGroups[g.GroupID] = true
+		if g.Name == "" {
+			g.Name = "频道分组"
+		}
+		out.Groups = append(out.Groups, g)
+	}
+
 	addCh := func(ch oopzChannel) {
-		if ch.ChannelID == "" || seen[ch.ChannelID] {
+		if ch.ChannelID == "" || seenChannels[ch.ChannelID] {
 			return
 		}
-		if !strings.EqualFold(ch.Type, "VOICE") {
-			return
+		seenChannels[ch.ChannelID] = true
+		if strings.EqualFold(ch.Type, "TEXT") {
+			out.TextChannels = append(out.TextChannels, ch)
+		} else if strings.EqualFold(ch.Type, "VOICE") {
+			out.VoiceChannels = append(out.VoiceChannels, ch)
 		}
-		seen[ch.ChannelID] = true
-		channels = append(channels, ch)
 	}
 
 	parseArray := func(arr []any) {
-		for _, item := range arr {
+		for idx, item := range arr {
 			m, _ := item.(map[string]any)
 			if m == nil {
 				continue
@@ -1509,6 +1623,9 @@ func fetchOopzChannels(ctx context.Context, auth oopzAuth, areaID string) ([]oop
 			rawType := strings.ToUpper(oopzFirstString(m, "type", "channelType"))
 			if len(nested) > 0 || rawType == "GROUP" || rawType == "CATEGORY" {
 				gid := oopzFirstString(m, "group_id", "groupId", "id", "channelId", "channel")
+				gname := oopzFirstString(m, "name", "groupName", "group_name", "title")
+				gsort := oopzFirstInt64(m, int64(idx), "sort", "order", "index")
+				addGroup(oopzChannelGroup{GroupID: gid, Name: gname, Sort: gsort})
 				for _, child := range nested {
 					if cm, ok := child.(map[string]any); ok {
 						addCh(parseOopzChannelObj(cm, gid))
@@ -1523,6 +1640,12 @@ func fetchOopzChannels(ctx context.Context, auth oopzAuth, areaID string) ([]oop
 	if arr, ok := data.([]any); ok {
 		parseArray(arr)
 	} else if obj, ok := data.(map[string]any); ok {
+		out.AreaName = oopzFirstString(obj, "area_name", "areaName", "name", "title")
+		if out.AreaName == "" {
+			if areaObj := oopzFirstMap(obj, "area"); areaObj != nil {
+				out.AreaName = oopzFirstString(areaObj, "name", "areaName", "title")
+			}
+		}
 		for _, gkey := range []string{"groups", "channelGroups", "categories"} {
 			if garr := oopzFirstSlice(obj, gkey); len(garr) > 0 {
 				parseArray(garr)
@@ -1535,20 +1658,27 @@ func fetchOopzChannels(ctx context.Context, auth oopzAuth, areaID string) ([]oop
 		}
 	}
 
+	sort.SliceStable(out.Groups, func(i, j int) bool {
+		if out.Groups[i].Sort != out.Groups[j].Sort {
+			return out.Groups[i].Sort < out.Groups[j].Sort
+		}
+		return out.Groups[i].GroupID < out.Groups[j].GroupID
+	})
+
 	// Fetch live channel members for all voice channels.
-	ids := make([]string, 0, len(channels))
-	for _, ch := range channels {
+	ids := make([]string, 0, len(out.VoiceChannels))
+	for _, ch := range out.VoiceChannels {
 		ids = append(ids, ch.ChannelID)
 	}
 	if len(ids) > 0 {
 		if membersMap, err := fetchOopzChannelMembers(ctx, auth, areaID, ids); err == nil {
 			missingProfiles := make([]string, 0)
-			for i := range channels {
-				if list, ok := membersMap[channels[i].ChannelID]; ok {
-					channels[i].Members = list
-					channels[i].Count = len(list)
+			for i := range out.VoiceChannels {
+				if list, ok := membersMap[out.VoiceChannels[i].ChannelID]; ok {
+					out.VoiceChannels[i].Members = list
+					out.VoiceChannels[i].Count = len(list)
 				}
-				for _, m := range channels[i].Members {
+				for _, m := range out.VoiceChannels[i].Members {
 					if m.Nickname == "" || m.Avatar == "" || m.CommonID == "" {
 						missingProfiles = append(missingProfiles, m.UserID)
 					}
@@ -1556,9 +1686,9 @@ func fetchOopzChannels(ctx context.Context, auth oopzAuth, areaID string) ([]oop
 			}
 			if len(missingProfiles) > 0 {
 				if profs, err := fetchOopzPersonInfos(ctx, auth, missingProfiles); err == nil && len(profs) > 0 {
-					for i := range channels {
-						for j := range channels[i].Members {
-							m := &channels[i].Members[j]
+					for i := range out.VoiceChannels {
+						for j := range out.VoiceChannels[i].Members {
+							m := &out.VoiceChannels[i].Members[j]
 							if p, ok := profs[m.UserID]; ok {
 								if m.Nickname == "" {
 									m.Nickname = p.Nickname
@@ -1577,6 +1707,15 @@ func fetchOopzChannels(ctx context.Context, auth oopzAuth, areaID string) ([]oop
 		}
 	}
 
+	return out, nil
+}
+
+func fetchOopzChannels(ctx context.Context, auth oopzAuth, areaID string) ([]oopzChannel, error) {
+	snap, err := fetchOopzAreaSnapshot(ctx, auth, areaID)
+	if err != nil {
+		return nil, err
+	}
+	channels := snap.VoiceChannels
 	sort.SliceStable(channels, func(i, j int) bool {
 		if channels[i].Count != channels[j].Count {
 			return channels[i].Count > channels[j].Count
@@ -1584,6 +1723,540 @@ func fetchOopzChannels(ctx context.Context, auth oopzAuth, areaID string) ([]oop
 		return channels[i].Name < channels[j].Name
 	})
 	return channels, nil
+}
+
+func oopzExtractActivityText(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case map[string]any:
+		primary := oopzFirstString(x, "name", "title", "gameName", "game_name", "songName", "song_name", "label", "text", "processName", "appName")
+		artist := oopzFirstString(x, "artist", "singer", "author", "detail", "subTitle")
+		if primary != "" && artist != "" {
+			return primary + " · " + artist
+		}
+		return primary
+	default:
+		return ""
+	}
+}
+
+func fetchOopzAreaMembers(ctx context.Context, auth oopzAuth, areaID string, offsetStart, offsetEnd int64) (oopzAreaMembersResult, error) {
+	areaID = strings.TrimSpace(areaID)
+	if areaID == "" {
+		return oopzAreaMembersResult{}, errors.New("缺少 Oopz 域 ID")
+	}
+	if offsetStart < 0 {
+		offsetStart = 0
+	}
+	if offsetEnd < offsetStart {
+		offsetEnd = offsetStart + 99
+	}
+	if offsetEnd-offsetStart > 200 {
+		offsetEnd = offsetStart + 200
+	}
+
+	path := "/area/v3/members?area=" + url.QueryEscape(areaID) +
+		"&offsetStart=" + strconv.FormatInt(offsetStart, 10) +
+		"&offsetEnd=" + strconv.FormatInt(offsetEnd, 10)
+	data, status, _, err := requestOopzAPI(ctx, http.MethodGet, path, "", &auth, auth.DeviceID)
+	if err != nil && (status == 404 || status == 405) {
+		body := oopzMarshalCompact(map[string]any{
+			"area":        areaID,
+			"offsetStart": offsetStart,
+			"offsetEnd":   offsetEnd,
+		})
+		data, status, _, err = requestOopzAPI(ctx, http.MethodPost, "/area/v3/members", body, &auth, auth.DeviceID)
+	}
+	if err != nil && (status == 404 || status == 405) {
+		fb := "/client/v1/area/v1/member/v1/list?area=" + url.QueryEscape(areaID) +
+			"&offsetStart=" + strconv.FormatInt(offsetStart, 10) +
+			"&offsetEnd=" + strconv.FormatInt(offsetEnd, 10)
+		data, _, _, err = requestOopzAPI(ctx, http.MethodGet, fb, "", &auth, auth.DeviceID)
+	}
+	if err != nil {
+		return oopzAreaMembersResult{}, err
+	}
+
+	out := oopzAreaMembersResult{
+		AreaID:  areaID,
+		Members: make([]oopzAreaMember, 0),
+	}
+	indexByUID := make(map[string]int)
+
+	parseArr := func(arr []any) {
+		out.RawCount += int64(len(arr))
+		for _, item := range arr {
+			mobj, _ := item.(map[string]any)
+			if mobj == nil {
+				continue
+			}
+			nested := oopzFirstMap(mobj, "person", "user", "member")
+			uid := oopzFirstString(mobj, "uid", "user_id", "userId", "personId", "person", "id")
+			if uid == "" && nested != nil {
+				uid = oopzFirstString(nested, "uid", "user_id", "userId", "personId", "id")
+			}
+			if uid == "" {
+				continue
+			}
+			cid := oopzFirstString(mobj, "userCommonId", "common_id", "commonId", "agoraUid")
+			if cid == "" && nested != nil {
+				cid = oopzFirstString(nested, "userCommonId", "common_id", "commonId", "agoraUid")
+			}
+			nick := oopzFirstString(mobj, "nickname", "nickName", "name", "personName", "displayName")
+			if nick == "" && nested != nil {
+				nick = oopzFirstString(nested, "nickname", "nickName", "name", "personName", "displayName")
+			}
+			avatar := oopzAvatarURL(mobj, nested)
+
+			online := false
+			hasOnline := false
+			for _, k := range []string{"online", "isOnline", "is_online"} {
+				if v, ok := oopzFindCI(mobj, k); ok && v != nil {
+					online = oopzFirstBool(mobj, false, k)
+					hasOnline = true
+					break
+				}
+			}
+			if !hasOnline && nested != nil {
+				for _, k := range []string{"online", "isOnline", "is_online"} {
+					if v, ok := oopzFindCI(nested, k); ok && v != nil {
+						online = oopzFirstBool(nested, false, k)
+						hasOnline = true
+						break
+					}
+				}
+			}
+			if !hasOnline {
+				st := strings.ToUpper(oopzFirstString(mobj, "onlineStatus", "online_status", "status"))
+				if st == "ONLINE" || st == "BUSY" || st == "AWAY" || st == "1" {
+					online = true
+				}
+			}
+
+			displayType := strings.ToUpper(oopzFirstString(mobj, "displayType", "display_type"))
+			var gameText, musicText string
+			for _, gk := range []string{"playingState", "playing_state", "game"} {
+				if v, ok := oopzFindCI(mobj, gk); ok {
+					if s := oopzExtractActivityText(v); s != "" {
+						gameText = s
+						break
+					}
+				}
+			}
+			for _, mk := range []string{"musicState", "music_state", "songState", "song_state"} {
+				if v, ok := oopzFindCI(mobj, mk); ok {
+					if s := oopzExtractActivityText(v); s != "" {
+						musicText = s
+						break
+					}
+				}
+			}
+			actKind := ""
+			actLabel := ""
+			if displayType == "MUSIC" && musicText != "" {
+				actKind, actLabel = "music", musicText
+			} else if displayType == "GAME" && gameText != "" {
+				actKind, actLabel = "game", gameText
+			} else if gameText != "" {
+				actKind, actLabel = "game", gameText
+			} else if musicText != "" {
+				actKind, actLabel = "music", musicText
+			}
+
+			if idx, exists := indexByUID[uid]; exists {
+				prev := &out.Members[idx]
+				if online {
+					prev.Online = true
+				}
+				if prev.CommonID == "" {
+					prev.CommonID = cid
+				}
+				if prev.Nickname == "" {
+					prev.Nickname = nick
+				}
+				if prev.Avatar == "" {
+					prev.Avatar = avatar
+				}
+				if prev.ActivityLabel == "" && actLabel != "" {
+					prev.ActivityKind = actKind
+					prev.ActivityLabel = actLabel
+				}
+			} else {
+				indexByUID[uid] = len(out.Members)
+				out.Members = append(out.Members, oopzAreaMember{
+					UserID:        uid,
+					CommonID:      cid,
+					Nickname:      nick,
+					Avatar:        avatar,
+					Online:        online,
+					ActivityKind:  actKind,
+					ActivityLabel: actLabel,
+				})
+			}
+		}
+	}
+
+	if arr, ok := data.([]any); ok {
+		parseArr(arr)
+	} else if obj, ok := data.(map[string]any); ok {
+		out.TotalCount = max(int64(0), oopzFirstInt64(obj, 0, "totalCount", "total_count", "total", "memberCount"))
+		for _, k := range []string{"members", "list", "items", "records", "users"} {
+			if arr := oopzFirstSlice(obj, k); len(arr) > 0 {
+				parseArr(arr)
+				break
+			}
+		}
+	}
+
+	missingOnline := make([]string, 0)
+	missingOffline := make([]string, 0)
+	for _, m := range out.Members {
+		if m.Nickname == "" || m.Avatar == "" || m.CommonID == "" {
+			if m.Online {
+				missingOnline = append(missingOnline, m.UserID)
+			} else {
+				missingOffline = append(missingOffline, m.UserID)
+			}
+		}
+	}
+	missing := append(missingOnline, missingOffline...)
+	if len(missing) > 0 {
+		if profs, err := fetchOopzPersonInfos(ctx, auth, missing); err == nil && len(profs) > 0 {
+			for i := range out.Members {
+				m := &out.Members[i]
+				if p, ok := profs[m.UserID]; ok {
+					if m.Nickname == "" {
+						m.Nickname = p.Nickname
+					}
+					if m.Avatar == "" {
+						m.Avatar = p.Avatar
+					}
+					if m.CommonID == "" {
+						m.CommonID = p.CommonID
+					}
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func oopzNormalizeTimestampMS(raw int64) int64 {
+	if raw <= 0 {
+		return 0
+	}
+	if raw >= 100000000000000000 {
+		return raw / 1000000
+	}
+	if raw >= 100000000000000 {
+		return raw / 1000
+	}
+	if raw < 100000000000 {
+		return raw * 1000
+	}
+	return raw
+}
+
+func oopzIsImageAttachment(attType, name, rawURL string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(attType))
+	switch upper {
+	case "IMAGE", "THUMBIMAGE", "RAWIMAGE", "PREVIEWIMAGE", "STICKER":
+		return true
+	case "FILE", "DOCUMENT", "VIDEO", "AUDIO":
+		return false
+	}
+	target := strings.ToLower(name)
+	if target == "" {
+		target = strings.ToLower(rawURL)
+	}
+	if q := strings.IndexByte(target, '?'); q >= 0 {
+		target = target[:q]
+	}
+	for _, ext := range []string{".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"} {
+		if strings.HasSuffix(target, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseOopzChatMessage(areaID, channelID string, raw map[string]any) oopzChatMessage {
+	m := oopzChatMessage{
+		AreaID:    areaID,
+		ChannelID: channelID,
+	}
+	if raw == nil {
+		return m
+	}
+	m.MessageID = oopzFirstString(raw, "messageId", "message_id", "msgId", "msg_id", "id")
+	if m.MessageID == "0" {
+		m.MessageID = ""
+	}
+	m.UserID = oopzFirstString(raw, "person", "userId", "user_id", "uid", "senderId")
+	if sender := oopzFirstMap(raw, "sender"); sender != nil {
+		if m.UserID == "" {
+			m.UserID = oopzFirstString(sender, "uid", "userId", "user_id", "id")
+		}
+		m.Nickname = oopzFirstString(sender, "nickname", "nickName", "name", "displayName")
+		m.Avatar = oopzAvatarURL(sender, nil)
+	}
+	if m.Nickname == "" {
+		m.Nickname = oopzFirstString(raw, "nickname", "nickName", "personName", "senderName")
+	}
+	if m.Avatar == "" {
+		m.Avatar = oopzSanitizeURL(oopzFirstString(raw, "avatar", "avatarUrl", "senderAvatar"))
+	}
+	m.SendTimeMS = oopzNormalizeTimestampMS(oopzFirstInt64(raw, 0, "timestamp", "sendTime", "send_time_ms", "createTime"))
+	m.IsRevoke = oopzFirstBool(raw, false, "recall", "recalled", "isRecall", "is_revoke")
+	m.ReplyID = oopzFirstString(raw, "referenceMessageId", "reference_message_id", "replyId", "reply_id")
+	content := oopzFirstString(raw, "content", "msg", "text")
+
+	if !m.IsRevoke {
+		seenImg := make(map[string]bool)
+		handleAtt := func(att map[string]any, defaultType string) {
+			if att == nil {
+				return
+			}
+			aType := oopzFirstString(att, "attachmentType", "attachment_type", "type")
+			if aType == "" {
+				aType = defaultType
+			}
+			u := oopzSanitizeURL(oopzFirstString(att, "url", "originalUrl", "original_url", "src"))
+			if u == "" {
+				return
+			}
+			dispName := oopzFirstString(att, "displayName", "display_name", "fileName", "file_name", "name")
+			w := max(int64(0), oopzFirstInt64(att, 0, "width", "w"))
+			h := max(int64(0), oopzFirstInt64(att, 0, "height", "h"))
+			fsize := max(int64(0), oopzFirstInt64(att, 0, "fileSize", "file_size", "size"))
+			if oopzIsImageAttachment(aType, dispName, u) {
+				key := u
+				if q := strings.IndexByte(key, '?'); q >= 0 {
+					key = key[:q]
+				}
+				if !seenImg[key] {
+					seenImg[key] = true
+					m.Images = append(m.Images, oopzChatImage{URL: u, Width: w, Height: h})
+				}
+			} else if m.FileURL == "" {
+				m.FileURL = u
+				if dispName == "" {
+					dispName = "附件文件"
+				}
+				m.FileName = dispName
+				m.FileSize = fsize
+			}
+		}
+		for _, item := range oopzFirstSlice(raw, "attachments") {
+			if att, ok := item.(map[string]any); ok {
+				handleAtt(att, "")
+			}
+		}
+		for _, sk := range []string{"rawImage", "previewImage", "file", "audio"} {
+			if obj := oopzFirstMap(raw, sk); obj != nil {
+				defType := "File"
+				if sk == "rawImage" || sk == "previewImage" {
+					defType = "IMAGE"
+				} else if sk == "audio" {
+					defType = "AUDIO"
+				}
+				handleAtt(obj, defType)
+			}
+		}
+		m.Msg = content
+	}
+	return m
+}
+
+func fetchOopzChatMessages(ctx context.Context, auth oopzAuth, areaID, channelID, beforeID string, size int64) (oopzChatMessagesResult, error) {
+	areaID = strings.TrimSpace(areaID)
+	channelID = strings.TrimSpace(channelID)
+	if areaID == "" || channelID == "" {
+		return oopzChatMessagesResult{}, errors.New("缺少 Oopz 域或文字频道 ID")
+	}
+	if size <= 0 {
+		size = 40
+	}
+	if size > 50 {
+		size = 50
+	}
+	path := "/im/session/v2/messageBefore?area=" + url.QueryEscape(areaID) +
+		"&channel=" + url.QueryEscape(channelID) +
+		"&size=" + strconv.FormatInt(size, 10)
+	if b := strings.TrimSpace(beforeID); b != "" {
+		path += "&messageId=" + url.QueryEscape(b)
+	}
+	data, _, _, err := requestOopzAPI(ctx, http.MethodGet, path, "", &auth, auth.DeviceID)
+	if err != nil {
+		return oopzChatMessagesResult{}, err
+	}
+
+	out := oopzChatMessagesResult{
+		AreaID:    areaID,
+		ChannelID: channelID,
+		Messages:  make([]oopzChatMessage, 0),
+	}
+	refByID := make(map[string]oopzChatMessage)
+	seen := make(map[string]bool)
+
+	collectRefs := func(arr []any) {
+		for _, item := range arr {
+			if obj, ok := item.(map[string]any); ok {
+				msg := parseOopzChatMessage(areaID, channelID, obj)
+				if msg.MessageID != "" {
+					refByID[msg.MessageID] = msg
+				}
+			}
+		}
+	}
+	collectMsgs := func(arr []any) {
+		for _, item := range arr {
+			if obj, ok := item.(map[string]any); ok {
+				msg := parseOopzChatMessage(areaID, channelID, obj)
+				if msg.MessageID == "" || seen[msg.MessageID] {
+					continue
+				}
+				seen[msg.MessageID] = true
+				if _, exists := refByID[msg.MessageID]; !exists {
+					refByID[msg.MessageID] = msg
+				}
+				out.Messages = append(out.Messages, msg)
+			}
+		}
+	}
+
+	if arr, ok := data.([]any); ok {
+		collectMsgs(arr)
+	} else if obj, ok := data.(map[string]any); ok {
+		for _, rkey := range []string{"referenceMessages", "reference_messages", "references"} {
+			if arr := oopzFirstSlice(obj, rkey); len(arr) > 0 {
+				collectRefs(arr)
+			}
+		}
+		for _, mkey := range []string{"messages", "list", "items", "records"} {
+			if arr := oopzFirstSlice(obj, mkey); len(arr) > 0 {
+				collectMsgs(arr)
+				break
+			}
+		}
+	}
+
+	missingUIDs := make([]string, 0)
+	for i := range out.Messages {
+		m := &out.Messages[i]
+		if m.ReplyID != "" {
+			if ref, ok := refByID[m.ReplyID]; ok {
+				m.ReplyNickname = ref.Nickname
+				if ref.IsRevoke {
+					m.ReplyMsg = "消息已撤回"
+				} else if ref.Msg != "" {
+					m.ReplyMsg = ref.Msg
+				} else if len(ref.Images) > 0 {
+					m.ReplyMsg = "[图片]"
+				} else if ref.FileName != "" {
+					m.ReplyMsg = "[文件] " + ref.FileName
+				}
+				if m.ReplyNickname == "" && ref.UserID != "" {
+					missingUIDs = append(missingUIDs, ref.UserID)
+				}
+			}
+		}
+		if (m.Nickname == "" || m.Avatar == "") && m.UserID != "" {
+			missingUIDs = append(missingUIDs, m.UserID)
+		}
+	}
+
+	if len(missingUIDs) > 0 {
+		if profs, err := fetchOopzPersonInfos(ctx, auth, missingUIDs); err == nil && len(profs) > 0 {
+			for i := range out.Messages {
+				m := &out.Messages[i]
+				if p, ok := profs[m.UserID]; ok {
+					if m.Nickname == "" {
+						m.Nickname = p.Nickname
+					}
+					if m.Avatar == "" {
+						m.Avatar = p.Avatar
+					}
+				}
+				if m.ReplyID != "" && m.ReplyNickname == "" {
+					if ref, ok := refByID[m.ReplyID]; ok {
+						if p, ok := profs[ref.UserID]; ok {
+							m.ReplyNickname = p.Nickname
+						}
+					}
+				}
+			}
+		}
+	}
+
+	sort.SliceStable(out.Messages, func(i, j int) bool {
+		if out.Messages[i].SendTimeMS != out.Messages[j].SendTimeMS {
+			return out.Messages[i].SendTimeMS < out.Messages[j].SendTimeMS
+		}
+		return out.Messages[i].MessageID < out.Messages[j].MessageID
+	})
+	return out, nil
+}
+
+func sendOopzChatMessage(ctx context.Context, auth oopzAuth, areaID, channelID, content, replyID string) (oopzSendChatResult, error) {
+	areaID = strings.TrimSpace(areaID)
+	channelID = strings.TrimSpace(channelID)
+	content = strings.TrimSpace(content)
+	replyID = strings.TrimSpace(replyID)
+	if areaID == "" || channelID == "" {
+		return oopzSendChatResult{}, errors.New("缺少 Oopz 域或频道 ID")
+	}
+	if content == "" {
+		return oopzSendChatResult{}, errors.New("消息内容不能为空")
+	}
+	if len(content) > 8000 {
+		return oopzSendChatResult{}, errors.New("消息内容过长")
+	}
+	nowMS := time.Now().UnixMilli()
+	payload := map[string]any{
+		"area":            areaID,
+		"channel":         channelID,
+		"clientMessageId": oopzGenerateUUIDv4(),
+		"timestamp":       nowMS,
+		"content":         content,
+	}
+	if replyID != "" {
+		payload["referenceMessageId"] = replyID
+	}
+	path := "/im/session/v2/sendGimMessage?a=" + url.QueryEscape(areaID) + "&c=" + url.QueryEscape(channelID)
+	data, _, _, err := requestOopzAPI(ctx, http.MethodPost, path, oopzMarshalCompact(payload), &auth, auth.DeviceID)
+	if err != nil {
+		return oopzSendChatResult{}, err
+	}
+	out := oopzSendChatResult{TimestampMS: nowMS}
+	if obj, ok := data.(map[string]any); ok {
+		out.MessageID = oopzFirstString(obj, "messageId", "message_id", "msgId", "msg_id", "id")
+		if ts := oopzNormalizeTimestampMS(oopzFirstInt64(obj, 0, "timestamp", "sendTime", "send_time_ms")); ts > 0 {
+			out.TimestampMS = ts
+		}
+	}
+	return out, nil
+}
+
+func recallOopzChatMessage(ctx context.Context, auth oopzAuth, areaID, channelID, messageID string, timestampMS int64) error {
+	areaID = strings.TrimSpace(areaID)
+	channelID = strings.TrimSpace(channelID)
+	messageID = strings.TrimSpace(messageID)
+	if areaID == "" || channelID == "" || messageID == "" {
+		return errors.New("缺少撤回消息所需参数")
+	}
+	if timestampMS <= 0 {
+		timestampMS = time.Now().UnixMilli()
+	}
+	payload := map[string]any{
+		"area":      areaID,
+		"channel":   channelID,
+		"messageId": messageID,
+		"timestamp": timestampMS,
+	}
+	_, _, _, err := requestOopzAPI(ctx, http.MethodPost, "/im/session/v1/recallGim", oopzMarshalCompact(payload), &auth, auth.DeviceID)
+	return err
 }
 
 func enterOopzVoiceChannel(ctx context.Context, auth oopzAuth, areaID, channelID, password string, rtcOnly bool) (oopzEnterVoiceResult, error) {
