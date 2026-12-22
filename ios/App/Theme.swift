@@ -10,7 +10,7 @@ enum Appearance: String, CaseIterable, Identifiable {
         switch self {
         case .dark: "深色主题"
         case .light: "浅色主题"
-        case .hoshino: "星野 · 海风"
+        case .hoshino: "星野 · 夏祭"
         case .goldenglow: "澄闪 · 盛夏"
         case .afternoon: "澄闪 · 午后"
         }
@@ -106,11 +106,13 @@ struct ThemeBackdrop: View {
             if let artwork = VDTheme.current.artwork, !opaque {
                 GeometryReader { proxy in
                     let portrait = proxy.size.height > proxy.size.width
+                    let isFestival = VDTheme.current == .hoshino
                     Image(artwork + (portrait ? "-portrait" : "-bg"))
                         .resizable().scaledToFill()
                         .frame(width: proxy.size.width, height: proxy.size.height)
                         .clipped()
-                        .overlay(LinearGradient(colors: [VDTheme.bg.opacity(0.35), VDTheme.bg.opacity(0.8)],
+                        .overlay(LinearGradient(colors: [VDTheme.bg.opacity(isFestival ? 0.08 : 0.35),
+                                                         VDTheme.bg.opacity(isFestival ? 0.28 : 0.8)],
                                                 startPoint: .top, endPoint: .bottom))
                 }
             }
