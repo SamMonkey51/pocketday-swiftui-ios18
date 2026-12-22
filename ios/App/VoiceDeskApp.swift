@@ -51,7 +51,7 @@ struct VoiceDeskApp: App {
     var body: some Scene {
         WindowGroup {
             MainTabShell(store: store)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(VDTheme.scheme)
                 .tint(VDTheme.mint)
                 .task { await store.restoreLogin() }
                 .onChange(of: scenePhase) { _, newPhase in
@@ -189,14 +189,14 @@ private struct MainTabShell: View {
         }
         .fullScreenCover(isPresented: $store.showVoiceStage) {
             VoiceStageView(store: store)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(VDTheme.scheme)
         }
         .sheet(item: Binding(
             get: { (store.showLoginSheet || store.showOopzLoginSheet) ? nil : store.activeCaptcha },
             set: { if $0 == nil { store.activeCaptcha = nil } }
         )) { challenge in
             TencentCaptchaSheet(challenge: challenge)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(VDTheme.scheme)
         }
     }
 }
@@ -237,7 +237,7 @@ private struct FloatingVoiceBar: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(store.muted ? VDTheme.amber : VDTheme.textPrimary)
                         .frame(width: 36, height: 36)
-                        .background(Color.white.opacity(0.08), in: Circle())
+                        .background(VDTheme.textPrimary.opacity(0.08), in: Circle())
                 }
                 .buttonStyle(.plain)
             }
@@ -285,7 +285,7 @@ private struct RoomsTab: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                VDTheme.bg.ignoresSafeArea()
+                ThemeBackdrop()
                 if !store.didLoadAnyPlatform {
                     WelcomeSignInView(store: store, openSettings: openSettings)
                 } else {
@@ -302,7 +302,7 @@ private struct RoomsTab: View {
                                     } label: {
                                         Text(item.rawValue)
                                             .font(.caption.weight(.semibold))
-                                            .foregroundStyle(active ? Color.black : VDTheme.textSecondary)
+                                            .foregroundStyle(active ? VDTheme.onAction : VDTheme.textSecondary)
                                             .padding(.horizontal, 14)
                                             .padding(.vertical, 7)
                                             .background(active ? VDTheme.mint : VDTheme.card, in: Capsule())
@@ -370,7 +370,7 @@ private struct RoomsTab: View {
                                                     store.showOopzLoginSheet = true
                                                 }
                                                 .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(.black)
+                                                .foregroundStyle(VDTheme.onAction)
                                                 .padding(.horizontal, 16)
                                                 .padding(.vertical, 8)
                                                 .background(VDTheme.mint, in: Capsule())
@@ -379,7 +379,7 @@ private struct RoomsTab: View {
                                                     store.showLoginSheet = true
                                                 }
                                                 .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(.black)
+                                                .foregroundStyle(VDTheme.onAction)
                                                 .padding(.horizontal, 16)
                                                 .padding(.vertical, 8)
                                                 .background(VDTheme.mint, in: Capsule())
@@ -726,7 +726,7 @@ private struct LoginPanelView: View {
                         .frame(width: 196, height: 196)
                         .opacity(qrExpired ? 0.25 : 1)
                 } else {
-                    ProgressView().tint(.black)
+                    ProgressView().tint(VDTheme.onAction)
                 }
 
                 if qrExpired {
@@ -792,7 +792,7 @@ private struct LoginPanelView: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 if submitting || store.loading {
-                    ProgressView().tint(.black)
+                    ProgressView().tint(VDTheme.onAction)
                 } else {
                     Image(systemName: icon)
                 }
@@ -800,7 +800,7 @@ private struct LoginPanelView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 12)
-            .foregroundStyle(.black)
+            .foregroundStyle(VDTheme.onAction)
             .background(VDTheme.mint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -1016,7 +1016,7 @@ private struct LoginSheet: View {
                 }
                 .padding(16)
             }
-            .background(VDTheme.bg.ignoresSafeArea())
+            .background(ThemeBackdrop())
             .navigationTitle("登录 / 切换账号")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1025,11 +1025,11 @@ private struct LoginSheet: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(VDTheme.scheme)
         .tint(VDTheme.mint)
         .sheet(item: $store.activeCaptcha) { challenge in
             TencentCaptchaSheet(challenge: challenge)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(VDTheme.scheme)
         }
         .alert("VoiceDesk", isPresented: Binding(
             get: { store.error != nil },
@@ -1282,7 +1282,7 @@ private struct OopzLoginPanelView: View {
                         .frame(width: 196, height: 196)
                         .opacity(qrExpired ? 0.25 : 1)
                 } else {
-                    ProgressView().tint(.black)
+                    ProgressView().tint(VDTheme.onAction)
                 }
 
                 if qrExpired {
@@ -1320,7 +1320,7 @@ private struct OopzLoginPanelView: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 if busy {
-                    ProgressView().tint(.black)
+                    ProgressView().tint(VDTheme.onAction)
                 } else {
                     Image(systemName: icon)
                 }
@@ -1328,7 +1328,7 @@ private struct OopzLoginPanelView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 12)
-            .foregroundStyle(.black)
+            .foregroundStyle(VDTheme.onAction)
             .background(VDTheme.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -1511,7 +1511,7 @@ private struct OopzLoginSheet: View {
                 }
                 .padding(16)
             }
-            .background(VDTheme.bg.ignoresSafeArea())
+            .background(ThemeBackdrop())
             .navigationTitle("登录 Oopz 账号")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1520,11 +1520,11 @@ private struct OopzLoginSheet: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(VDTheme.scheme)
         .tint(VDTheme.accent)
         .sheet(item: $store.activeCaptcha) { challenge in
             TencentCaptchaSheet(challenge: challenge)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(VDTheme.scheme)
         }
         .alert("VoiceDesk", isPresented: Binding(
             get: { store.error != nil },
@@ -1550,7 +1550,7 @@ private struct WelcomeSignInView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                                .strokeBorder(VDTheme.textPrimary.opacity(0.14), lineWidth: 1)
                         )
                         .shadow(color: .black.opacity(0.45), radius: 12, y: 6)
                     Text("VoiceDesk")
@@ -1576,7 +1576,7 @@ private struct WelcomeSignInView: View {
                                 Text(plat == .oopz ? "Oopz 账号" : "小黑盒账号")
                                     .font(.subheadline.weight(.semibold))
                             }
-                            .foregroundStyle(active ? Color.black : VDTheme.textPrimary)
+                            .foregroundStyle(active ? VDTheme.onAction : VDTheme.textPrimary)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 10)
                             .background(
@@ -1643,7 +1643,7 @@ private struct FavoriteCard: View {
                            icon: "checkmark.shield.fill")
                 } else {
                     VDPill(text: "无缓存", icon: "shield", fg: VDTheme.textSecondary,
-                           bg: Color.white.opacity(0.05), border: VDTheme.border)
+                           bg: VDTheme.textPrimary.opacity(0.05), border: VDTheme.border)
                 }
             }
             .padding(12)
@@ -1768,7 +1768,7 @@ private struct RoomDetailView: View {
                         .padding(.bottom, 8)
                     OopzChatSectionView(store: store, areaID: initialRoom.room_id)
                 }
-                .background(VDTheme.bg.ignoresSafeArea())
+                .background(ThemeBackdrop())
             } else {
                 ScrollView {
                     VStack(spacing: 14) {
@@ -1825,7 +1825,7 @@ private struct RoomDetailView: View {
                     .padding(.top, 10)
                     .padding(.bottom, store.phase != .idle ? 84 : 24)
                 }
-                .background(VDTheme.bg.ignoresSafeArea())
+                .background(ThemeBackdrop())
                 .refreshable {
                     if initialRoom.platform == .oopz && oopzSection == .members {
                         await store.loadOopzAreaMembers(areaID: initialRoom.room_id)
@@ -1894,7 +1894,7 @@ private struct RoomDetailView: View {
                 } label: {
                     Text(sec.rawValue + badge)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(active ? Color.black : VDTheme.textSecondary)
+                        .foregroundStyle(active ? VDTheme.onAction : VDTheme.textSecondary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
                         .background(active ? VDTheme.accent : VDTheme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -2036,7 +2036,7 @@ private struct OopzChatSectionView: View {
                                     .font(.caption.weight(.semibold))
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
-                                    .foregroundStyle(active ? Color.black : VDTheme.textPrimary)
+                                    .foregroundStyle(active ? VDTheme.onAction : VDTheme.textPrimary)
                                     .background(active ? VDTheme.accent : VDTheme.card, in: Capsule())
                                     .overlay(Capsule().strokeBorder(active ? Color.clear : VDTheme.border))
                             }
@@ -2138,13 +2138,13 @@ private struct OopzChatSectionView: View {
                         } label: {
                             Group {
                                 if store.oopzChatSending {
-                                    ProgressView().controlSize(.small).tint(.black)
+                                    ProgressView().controlSize(.small).tint(VDTheme.onAction)
                                 } else {
                                     Image(systemName: "paperplane.fill")
                                         .font(.subheadline.weight(.semibold))
                                 }
                             }
-                            .foregroundStyle(.black)
+                            .foregroundStyle(VDTheme.onAction)
                             .frame(width: 40, height: 40)
                             .background(VDTheme.accent, in: Circle())
                         }
@@ -2354,7 +2354,7 @@ private struct ChannelCard: View {
                             text: "当前无人 · 可安全预取凭据",
                             icon: "shield",
                             fg: VDTheme.textSecondary,
-                            bg: Color.white.opacity(0.05),
+                            bg: VDTheme.textPrimary.opacity(0.05),
                             border: VDTheme.border
                         )
                     } else if store.joinInvisible {
@@ -2427,7 +2427,7 @@ private struct ChannelCard: View {
                                             .font(.caption.weight(.semibold))
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 6)
-                                            .foregroundStyle(.white)
+                                            .foregroundStyle(VDTheme.onAction)
                                             .background(VDTheme.accent, in: Capsule())
                                     }
                                     .buttonStyle(.plain)
@@ -2455,7 +2455,7 @@ private struct ChannelCard: View {
                     } label: {
                         HStack(spacing: 6) {
                             if isResolving {
-                                ProgressView().controlSize(.small).tint(.black)
+                                ProgressView().controlSize(.small).tint(VDTheme.onAction)
                             } else {
                                 Image(systemName: isCurrentActive ? "waveform" : (store.joinInvisible ? "eye.slash.fill" : "headphones"))
                                     .font(.subheadline.weight(.semibold))
@@ -2465,7 +2465,7 @@ private struct ChannelCard: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .foregroundStyle(isCurrentActive || store.joinInvisible ? Color.black : Color.white)
+                        .foregroundStyle(VDTheme.onAction)
                         .background(
                             isCurrentActive || store.joinInvisible ? VDTheme.mint : VDTheme.accent,
                             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -2506,7 +2506,7 @@ private struct ChannelCard: View {
                                 .foregroundStyle(scheduled ? VDTheme.mint : VDTheme.textSecondary)
                                 .frame(width: 42, height: 40)
                                 .background(
-                                    scheduled ? VDTheme.mintSoft : Color.white.opacity(0.06),
+                                    scheduled ? VDTheme.mintSoft : VDTheme.textPrimary.opacity(0.06),
                                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 )
                                 .overlay(
@@ -2697,7 +2697,7 @@ private struct CredentialsTab: View {
                 .padding(.top, 10)
                 .padding(.bottom, store.phase != .idle ? 84 : 24)
             }
-            .background(VDTheme.bg.ignoresSafeArea())
+            .background(ThemeBackdrop())
             .navigationTitle("隐身凭据")
             .refreshable {
                 await store.refreshRemoteStatus()
@@ -2777,7 +2777,7 @@ private struct ActionChip: View {
             .foregroundStyle(tint)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 9)
-            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(VDTheme.textPrimary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VDTheme.border))
         }
         .buttonStyle(.plain)
@@ -2796,7 +2796,7 @@ private struct ScheduleStatusPill: View {
         case "error", "no_cookie":
             VDPill(text: status == "no_cookie" ? "缺 Cookie" : "异常", fg: VDTheme.danger, bg: VDTheme.dangerSoft, border: VDTheme.danger.opacity(0.35))
         default:
-            VDPill(text: "待检测", fg: VDTheme.textSecondary, bg: Color.white.opacity(0.06), border: VDTheme.border)
+            VDPill(text: "待检测", fg: VDTheme.textSecondary, bg: VDTheme.textPrimary.opacity(0.06), border: VDTheme.border)
         }
     }
 }
@@ -2813,6 +2813,21 @@ private struct SettingsTab: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
+                    NavigationLink {
+                        ThemePicker()
+                    } label: {
+                        VDCard(padding: 16) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "paintpalette.fill").foregroundStyle(VDTheme.mint)
+                                Text("界面主题").font(.headline).foregroundStyle(VDTheme.textPrimary)
+                                Spacer()
+                                Text(VDTheme.current.title).foregroundStyle(VDTheme.textSecondary)
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(VDTheme.textSecondary)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+
                     VDCard(padding: 16) {
                         VStack(alignment: .leading, spacing: 14) {
                             HStack {
@@ -3015,7 +3030,7 @@ private struct SettingsTab: View {
                                         .font(.subheadline.weight(.semibold))
                                         .frame(maxWidth: .infinity)
                                         .padding(.vertical, 11)
-                                        .foregroundStyle(.black)
+                                        .foregroundStyle(VDTheme.onAction)
                                         .background(VDTheme.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
@@ -3095,12 +3110,12 @@ private struct SettingsTab: View {
                                 .scaledToFill()
                                 .frame(width: 28, height: 28)
                                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8))
+                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(VDTheme.textPrimary.opacity(0.12), lineWidth: 0.8))
                             Text("VoiceDesk iOS")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.7.0")
+                            Text("v0.7.1")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
@@ -3110,7 +3125,7 @@ private struct SettingsTab: View {
                 .padding(.top, 10)
                 .padding(.bottom, store.phase != .idle ? 84 : 24)
             }
-            .background(VDTheme.bg.ignoresSafeArea())
+            .background(ThemeBackdrop())
             .navigationTitle("设置")
             .task(id: store.currentUserID) {
                 await store.refreshProfileIfNeeded()
@@ -3155,6 +3170,7 @@ private struct VoiceStageView: View {
 
             if isFullscreen {
                 fullscreenViewer
+                    .environment(\.colorScheme, .dark)
                     .zIndex(1)
             }
         }
@@ -3383,7 +3399,7 @@ private struct VoiceStageView: View {
                                                 .font(.caption.weight(.semibold))
                                                 .padding(.horizontal, 12)
                                                 .padding(.vertical, 6)
-                                                .foregroundStyle(active ? Color.black : Color.white)
+                                                .foregroundStyle(active ? VDTheme.onAction : Color.white)
                                                 .background(active ? VDTheme.mint : Color.white.opacity(0.16), in: Capsule())
                                         }
                                         .buttonStyle(.plain)
@@ -3399,7 +3415,7 @@ private struct VoiceStageView: View {
                                                 .font(.caption.weight(.semibold))
                                                 .padding(.horizontal, 12)
                                                 .padding(.vertical, 6)
-                                                .foregroundStyle(active ? Color.black : Color.white)
+                                                .foregroundStyle(active ? VDTheme.onAction : Color.white)
                                                 .background(active ? VDTheme.mint : Color.white.opacity(0.16), in: Capsule())
                                         }
                                         .buttonStyle(.plain)
@@ -3474,7 +3490,7 @@ private struct VoiceStageView: View {
     private var standardStage: some View {
         NavigationStack {
             ZStack {
-                VDTheme.bg.ignoresSafeArea()
+                ThemeBackdrop()
                 if store.phase == .listening {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
@@ -3517,14 +3533,14 @@ private struct VoiceStageView: View {
                                                         .font(.subheadline.weight(.semibold))
                                                         .foregroundStyle(VDTheme.textPrimary)
                                                         .frame(width: 32, height: 32)
-                                                        .background(Color.white.opacity(0.08), in: Circle())
+                                                        .background(VDTheme.textPrimary.opacity(0.08), in: Circle())
                                                 }
                                                 .buttonStyle(.plain)
                                             }
                                             Button { enterFullscreen() } label: {
                                                 Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
                                                     .font(.caption.weight(.semibold))
-                                                    .foregroundStyle(.black)
+                                                    .foregroundStyle(VDTheme.onAction)
                                                     .padding(.horizontal, 10)
                                                     .padding(.vertical, 6)
                                                     .background(VDTheme.mint, in: Capsule())
@@ -3640,9 +3656,9 @@ private struct VoiceStageView: View {
                                                         .font(.caption.weight(.semibold))
                                                         .padding(.horizontal, 12)
                                                         .padding(.vertical, 8)
-                                                        .foregroundStyle(active ? Color.black : VDTheme.textPrimary)
+                                                        .foregroundStyle(active ? VDTheme.onAction : VDTheme.textPrimary)
                                                         .background(
-                                                            active ? VDTheme.mint : Color.white.opacity(0.08),
+                                                            active ? VDTheme.mint : VDTheme.textPrimary.opacity(0.08),
                                                             in: Capsule()
                                                         )
                                                     }
@@ -3664,9 +3680,9 @@ private struct VoiceStageView: View {
                                                             .font(.caption.weight(.semibold))
                                                             .padding(.horizontal, 12)
                                                             .padding(.vertical, 8)
-                                                            .foregroundStyle(active ? Color.black : VDTheme.textPrimary)
+                                                            .foregroundStyle(active ? VDTheme.onAction : VDTheme.textPrimary)
                                                             .background(
-                                                                active ? VDTheme.mint : Color.white.opacity(0.08),
+                                                                active ? VDTheme.mint : VDTheme.textPrimary.opacity(0.08),
                                                                 in: Capsule()
                                                             )
                                                         }
@@ -3777,7 +3793,7 @@ private struct VoiceStageView: View {
                                                                 .font(.caption.weight(.semibold))
                                                                 .foregroundStyle(memberVol <= 0 ? VDTheme.amber : (expandedVol ? VDTheme.mint : VDTheme.textSecondary))
                                                                 .frame(width: 28, height: 28)
-                                                                .background(Color.white.opacity(0.06), in: Circle())
+                                                                .background(VDTheme.textPrimary.opacity(0.06), in: Circle())
                                                         }
                                                         .buttonStyle(.plain)
                                                     }
@@ -3894,7 +3910,7 @@ private struct VoiceStageView: View {
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
         }
-        .foregroundStyle(active ? Color.black : VDTheme.textPrimary)
+        .foregroundStyle(active ? VDTheme.onAction : VDTheme.textPrimary)
         .padding(.horizontal, 18)
         .frame(height: 52)
         .background(active ? VDTheme.mint : VDTheme.accentSoft, in: Capsule())
@@ -3918,10 +3934,10 @@ private struct VoiceStageView: View {
         } label: {
             Image(systemName: store.mic ? "mic.fill" : "mic.slash.fill")
                 .font(.title3.weight(.semibold))
-                .foregroundStyle(isLiveTx ? Color.black : (isGated ? VDTheme.amber : VDTheme.textPrimary))
+                .foregroundStyle(isLiveTx ? VDTheme.onAction : (isGated ? VDTheme.amber : VDTheme.textPrimary))
                 .frame(width: 52, height: 52)
                 .background(
-                    isLiveTx ? VDTheme.mint : (isGated ? VDTheme.amberSoft : Color.white.opacity(0.10)),
+                    isLiveTx ? VDTheme.mint : (isGated ? VDTheme.amberSoft : VDTheme.textPrimary.opacity(0.10)),
                     in: Circle()
                 )
                 .overlay(
@@ -3948,9 +3964,9 @@ private struct VoiceStageView: View {
         } label: {
             Image(systemName: store.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                 .font(.title3.weight(.semibold))
-                .foregroundStyle(store.muted ? Color.black : VDTheme.textPrimary)
+                .foregroundStyle(store.muted ? VDTheme.onAction : VDTheme.textPrimary)
                 .frame(width: 52, height: 52)
-                .background(store.muted ? VDTheme.amber : Color.white.opacity(0.10), in: Circle())
+                .background(store.muted ? VDTheme.amber : VDTheme.textPrimary.opacity(0.10), in: Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(store.muted ? "恢复收听" : "静音收听")
@@ -4035,8 +4051,8 @@ private struct AudioProcessingCard: View {
                                         .font(.caption.weight(.semibold))
                                         .frame(maxWidth: .infinity)
                                         .padding(.vertical, 7)
-                                        .foregroundStyle(selected ? Color.black : VDTheme.textPrimary)
-                                        .background(selected ? VDTheme.mint : Color.white.opacity(0.06),
+                                        .foregroundStyle(selected ? VDTheme.onAction : VDTheme.textPrimary)
+                                        .background(selected ? VDTheme.mint : VDTheme.textPrimary.opacity(0.06),
                                                     in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                                         .overlay(
                                             RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -4093,8 +4109,8 @@ private struct AudioProcessingCard: View {
                                                 .font(.caption.weight(.semibold))
                                                 .frame(maxWidth: .infinity)
                                                 .padding(.vertical, 7)
-                                                .foregroundStyle(selected ? Color.black : VDTheme.textPrimary)
-                                                .background(selected ? VDTheme.accent : Color.white.opacity(0.06),
+                                                .foregroundStyle(selected ? VDTheme.onAction : VDTheme.textPrimary)
+                                                .background(selected ? VDTheme.accent : VDTheme.textPrimary.opacity(0.06),
                                                             in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                                                 .overlay(
                                                     RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -4137,8 +4153,8 @@ private struct AudioProcessingCard: View {
                                             .font(.caption.weight(.semibold))
                                             .frame(maxWidth: .infinity)
                                             .padding(.vertical, 7)
-                                            .foregroundStyle(selected ? Color.black : VDTheme.textPrimary)
-                                            .background(selected ? VDTheme.accent : Color.white.opacity(0.06),
+                                            .foregroundStyle(selected ? VDTheme.onAction : VDTheme.textPrimary)
+                                            .background(selected ? VDTheme.accent : VDTheme.textPrimary.opacity(0.06),
                                                         in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                                             .overlay(
                                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -4164,8 +4180,8 @@ private struct AudioProcessingCard: View {
                                             .font(.caption.weight(.semibold))
                                             .frame(maxWidth: .infinity)
                                             .padding(.vertical, 7)
-                                            .foregroundStyle(selected ? Color.black : VDTheme.textPrimary)
-                                            .background(selected ? VDTheme.accent : Color.white.opacity(0.06),
+                                            .foregroundStyle(selected ? VDTheme.onAction : VDTheme.textPrimary)
+                                            .background(selected ? VDTheme.accent : VDTheme.textPrimary.opacity(0.06),
                                                         in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                                             .overlay(
                                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -4196,8 +4212,8 @@ private struct AudioProcessingCard: View {
                                     .font(.caption.weight(.semibold))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 8)
-                                    .foregroundStyle(selected ? Color.black : VDTheme.textPrimary)
-                                    .background(selected ? VDTheme.accent : Color.white.opacity(0.06),
+                                    .foregroundStyle(selected ? VDTheme.onAction : VDTheme.textPrimary)
+                                    .background(selected ? VDTheme.accent : VDTheme.textPrimary.opacity(0.06),
                                                 in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
                             .buttonStyle(.plain)
@@ -4317,7 +4333,7 @@ private struct AudioProcessingCard: View {
     private var statusBadge: some View {
         let media = store.media
         if !store.mic {
-            VDPill(text: "未开麦", fg: VDTheme.textSecondary, bg: Color.white.opacity(0.06), border: VDTheme.border)
+            VDPill(text: "未开麦", fg: VDTheme.textSecondary, bg: VDTheme.textPrimary.opacity(0.06), border: VDTheme.border)
         } else if media.voiceMode == .pushToTalk {
             VDPill(
                 text: media.pttPressed ? "按键发言中" : "等待按住",
@@ -4369,7 +4385,7 @@ private struct MicLevelMeter: View {
                     Capsule()
                         .fill(VDTheme.input)
                     Capsule()
-                        .fill(transmitting ? VDTheme.mint : (micActive ? VDTheme.amber : Color.white.opacity(0.15)))
+                        .fill(transmitting ? VDTheme.mint : (micActive ? VDTheme.amber : VDTheme.textPrimary.opacity(0.15)))
                         .frame(width: max(0, geo.size.width * normalizedLevel))
                         .animation(.easeOut(duration: 0.08), value: normalizedLevel)
                     if showGate {

@@ -1,28 +1,121 @@
 import SwiftUI
 import UIKit
+import Observation
+
+enum Appearance: String, CaseIterable, Identifiable {
+    case dark, light, hoshino, goldenglow, afternoon
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .dark: "深色主题"
+        case .light: "浅色主题"
+        case .hoshino: "星野 · 海风"
+        case .goldenglow: "澄闪 · 盛夏"
+        case .afternoon: "澄闪 · 午后"
+        }
+    }
+
+    var artwork: String? {
+        switch self {
+        case .hoshino: "hoshino"
+        case .goldenglow, .afternoon: rawValue
+        default: nil
+        }
+    }
+
+    var palette: Palette {
+        switch self {
+        case .dark: .dark
+        case .light: .light
+        case .hoshino: .hoshino
+        case .goldenglow: .goldenglow
+        case .afternoon: .afternoon
+        }
+    }
+}
+
+private extension Color {
+    init(rgb: Int) {
+        self.init(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255,
+                  blue: Double(rgb & 255) / 255)
+    }
+}
+
+struct Palette {
+    let bg, card, elevated, input, primary, secondary, action, accent: Color
+
+    static let dark = Palette(bg: Color(rgb: 0x0F141B), card: Color(rgb: 0x19222E),
+                              elevated: Color(rgb: 0x212C3B), input: Color(rgb: 0x131A24),
+                              primary: Color(rgb: 0xF1F5F9), secondary: Color(rgb: 0x94A3B8),
+                              action: Color(rgb: 0x34D399), accent: Color(rgb: 0x5AA1FA))
+    static let light = Palette(bg: Color(rgb: 0xEEF2F8), card: .white,
+                               elevated: Color(rgb: 0xFBFDFF), input: Color(rgb: 0xEAF0F8),
+                               primary: Color(rgb: 0x141E30), secondary: Color(rgb: 0x54647B),
+                               action: Color(rgb: 0x08745A), accent: Color(rgb: 0x1966AD))
+    static let hoshino = Palette(bg: Color(rgb: 0xEAF4FB), card: Color(rgb: 0xFAFDFF).opacity(0.90),
+                                 elevated: Color(rgb: 0xF4FAFF), input: Color(rgb: 0xE6F0F8),
+                                 primary: Color(rgb: 0x281D33), secondary: Color(rgb: 0x6D5876),
+                                 action: Color(rgb: 0x266593), accent: Color(rgb: 0xA6396E))
+    static let afternoon = Palette(bg: Color(rgb: 0xF7F0F3), card: Color(rgb: 0xFFFBFA).opacity(0.89),
+                                   elevated: Color(rgb: 0xFFF9F6), input: Color(rgb: 0xF3E8EA),
+                                   primary: Color(rgb: 0x302839), secondary: Color(rgb: 0x685B70),
+                                   action: Color(rgb: 0x97435A), accent: Color(rgb: 0x595383))
+    static let goldenglow = Palette(bg: Color(rgb: 0xECF9FC), card: Color(rgb: 0xF8FDFF).opacity(0.90),
+                                    elevated: Color(rgb: 0xF4FCFE), input: Color(rgb: 0xE2F3F7),
+                                    primary: Color(rgb: 0x172B36), secondary: Color(rgb: 0x426170),
+                                    action: Color(rgb: 0x00747D), accent: Color(rgb: 0xB23352))
+}
+
+@Observable
+final class ThemeSelection {
+    static let shared = ThemeSelection()
+    private init() {}
+    var current = Appearance(rawValue: UserDefaults.standard.string(forKey: "appTheme") ?? "") ?? .dark {
+        didSet { UserDefaults.standard.set(current.rawValue, forKey: "appTheme") }
+    }
+}
 
 enum VDTheme {
-    static let bg = Color(red: 0.059, green: 0.078, blue: 0.106)
-    static let card = Color(red: 0.098, green: 0.133, blue: 0.180)
-    static let cardElevated = Color(red: 0.129, green: 0.173, blue: 0.231)
-    static let input = Color(red: 0.075, green: 0.102, blue: 0.141)
-    static let border = Color.white.opacity(0.08)
+    static var current: Appearance { ThemeSelection.shared.current }
+    static var scheme: ColorScheme { current == .dark ? .dark : .light }
+    static var bg: Color { current.palette.bg }
+    static var card: Color { current.palette.card }
+    static var cardElevated: Color { current.palette.elevated }
+    static var input: Color { current.palette.input }
+    static var border: Color { (current.artwork == nil ? textPrimary : mint).opacity(scheme == .dark ? 0.08 : 0.19) }
+    static var mint: Color { current.palette.action }
+    static var mintSoft: Color { scheme == .dark ? Color(rgb: 0x133831) : mint.opacity(0.11) }
+    static var mintBorder: Color { mint.opacity(0.4) }
+    static var accent: Color { current.palette.accent }
+    static var accentSoft: Color { scheme == .dark ? Color(rgb: 0x1B2E4A) : accent.opacity(0.11) }
+    static var amber: Color { Color(rgb: scheme == .dark ? 0xFBBF24 : 0x925000) }
+    static var amberSoft: Color { scheme == .dark ? Color(rgb: 0x3A2C17) : Color(rgb: 0xFFF0D5) }
+    static var danger: Color { Color(rgb: scheme == .dark ? 0xF87171 : 0xB02040) }
+    static var dangerSoft: Color { scheme == .dark ? Color(rgb: 0x3F1D23) : Color(rgb: 0xFFE6EB) }
+    static var textPrimary: Color { current.palette.primary }
+    static var textSecondary: Color { current.palette.secondary }
+    static var onAction: Color { scheme == .dark ? .black : .white }
+}
 
-    static let mint = Color(red: 0.204, green: 0.827, blue: 0.600)
-    static let mintSoft = Color(red: 0.075, green: 0.220, blue: 0.192)
-    static let mintBorder = Color(red: 0.157, green: 0.424, blue: 0.361)
+struct ThemeBackdrop: View {
+    @Environment(\.accessibilityReduceTransparency) private var opaque
 
-    static let accent = Color(red: 0.353, green: 0.631, blue: 0.980)
-    static let accentSoft = Color(red: 0.106, green: 0.180, blue: 0.290)
-
-    static let amber = Color(red: 0.984, green: 0.749, blue: 0.141)
-    static let amberSoft = Color(red: 0.227, green: 0.173, blue: 0.090)
-
-    static let danger = Color(red: 0.973, green: 0.443, blue: 0.443)
-    static let dangerSoft = Color(red: 0.247, green: 0.114, blue: 0.137)
-
-    static let textPrimary = Color(red: 0.945, green: 0.961, blue: 0.976)
-    static let textSecondary = Color(red: 0.580, green: 0.639, blue: 0.722)
+    var body: some View {
+        VDTheme.bg.overlay {
+            if let artwork = VDTheme.current.artwork, !opaque {
+                GeometryReader { proxy in
+                    let portrait = proxy.size.height > proxy.size.width
+                    Image(artwork + (portrait ? "-portrait" : "-bg"))
+                        .resizable().scaledToFill()
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .clipped()
+                        .overlay(LinearGradient(colors: [VDTheme.bg.opacity(0.35), VDTheme.bg.opacity(0.8)],
+                                                startPoint: .top, endPoint: .bottom))
+                }
+            }
+        }.ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+    }
 }
 
 struct VDCard<Content: View>: View {
@@ -201,7 +294,7 @@ struct VDAvatar: View {
         }
         .frame(width: size, height: size)
         .clipShape(shape)
-        .overlay(shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+        .overlay(shape.strokeBorder(VDTheme.textPrimary.opacity(0.10), lineWidth: 1))
         .accessibilityHidden(true)
         .task(id: loadToken) {
             guard !trimmed.isEmpty, !key.isEmpty else {
@@ -247,7 +340,7 @@ struct VDOccupancyPill: View {
                 .foregroundStyle(VDTheme.textSecondary)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 4)
-                .background(Color.white.opacity(0.05), in: Capsule())
+                .background(VDTheme.textPrimary.opacity(0.05), in: Capsule())
         }
     }
 }

@@ -53,7 +53,7 @@ struct TencentCaptchaSheet: View {
                 settled = true
                 challenge.finish(result)
             }
-            .background(VDTheme.bg.ignoresSafeArea())
+            .background(ThemeBackdrop())
             .navigationTitle("安全验证")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
