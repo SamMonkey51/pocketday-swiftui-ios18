@@ -749,13 +749,13 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         mainAudio.hasMic = true
         mainAudio.hasMediaPlayer = false
         mainAudio.hasScreenAudio = false
-        _ = engine.setAudioContentType(.main, config: mainAudio)
+        _ = engine.setAudioContentType(.IndexMain, config: mainAudio)
 
         let screenAudioCfg = ByteRTCAudioContentTypeConfig()
         screenAudioCfg.hasMic = false
         screenAudioCfg.hasMediaPlayer = false
         screenAudioCfg.hasScreenAudio = true
-        _ = engine.setAudioContentType(.screen, config: screenAudioCfg)
+        _ = engine.setAudioContentType(.IndexScreen, config: screenAudioCfg)
         _ = engine.setScreenAudioSourceType(.external)
 
         let propConfig = ByteRTCAudioPropertiesConfig()
@@ -868,7 +868,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         let srcCfg = ByteRTCVideoSourceConfig()
         srcCfg.sourceType = .external
         srcCfg.contentCategory = .screen
-        let srcRC = engine.setVideoSource(.screen, videoSourceConfig: srcCfg)
+        let srcRC = engine.setVideoSource(.IndexScreen, videoSourceConfig: srcCfg)
         guard srcRC == 0 else {
             throw VoiceError("配置外部共享视频源失败（RTC \(srcRC)）")
         }
@@ -879,13 +879,13 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         enc.frameRate = quality.fps
         enc.maxBitrate = quality.maxBitrateKbps
         enc.encoderPreference = .maintainFramerate
-        let encRC = engine.setVideoEncoderConfig(.screen, config: [enc])
+        let encRC = engine.setVideoEncoderConfig(.IndexScreen, config: [enc])
         guard encRC == 0 else {
             throw VoiceError("配置共享视频编码失败（RTC \(encRC)）")
         }
 
         let mediaType: ByteRTCMediaStreamType = includeAudio ? .both : .video
-        let pubRC = room.publishStream(.screen, mediaStreamType: mediaType)
+        let pubRC = room.publishStream(.IndexScreen, mediaStreamType: mediaType)
         guard pubRC == 0 else {
             throw VoiceError("发布黑盒屏幕共享流失败（RTC \(pubRC)）")
         }
@@ -909,8 +909,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         guard active, prevAudio != includeAudio else { return }
 
         let rc: Int32 = includeAudio
-            ? room.publishStream(.screen, mediaStreamType: .audio)
-            : room.unpublishStream(.screen, mediaStreamType: .audio)
+            ? room.publishStream(.IndexScreen, mediaStreamType: .audio)
+            : room.unpublishStream(.IndexScreen, mediaStreamType: .audio)
         if rc == 0 {
             screenPublishLock.lock()
             localScreenAudioPublished = includeAudio
@@ -931,8 +931,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         screenPublishLock.unlock()
 
         if wasPublished, activeProvider == .volc, let activeRoom {
-            // Explicitly unpublish both video and audio on .screen so no audio track can linger.
-            _ = activeRoom.unpublishStream(.screen, mediaStreamType: .both)
+            // Explicitly unpublish both video and audio on .IndexScreen so no audio track can linger.
+            _ = activeRoom.unpublishStream(.IndexScreen, mediaStreamType: .both)
         }
     }
 
@@ -966,7 +966,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             enc.maxBitrate = quality.maxBitrateKbps
             enc.encoderPreference = .maintainFramerate
             // Only commit cached dimensions when SDK accepts reconfiguration so failures retry cleanly.
-            if activeEngine.setVideoEncoderConfig(.screen, config: [enc]) == 0 {
+            if activeEngine.setVideoEncoderConfig(.IndexScreen, config: [enc]) == 0 {
                 lastScreenEncWidth = target.width
                 lastScreenEncHeight = target.height
                 lastScreenEncFPS = quality.fps
@@ -983,7 +983,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         frame.height = Int32(srcH)
         frame.cvpixelbuffer = pixelBuffer
         frame.rotation = ByteRTCVideoRotation(rawValue: Int(rotationDegrees)) ?? ByteRTCVideoRotation(rawValue: 0)!
-        _ = activeEngine.pushExternalVideoFrame(.screen, videoFrame: frame)
+        _ = activeEngine.pushExternalVideoFrame(.IndexScreen, videoFrame: frame)
     }
 
     func pushExternalScreenAudioFrame(_ pcmData: Data) {
