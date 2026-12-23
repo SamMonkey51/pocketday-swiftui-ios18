@@ -901,7 +901,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         let created = ByteRTCEngineEx.createRTCEngineExMulti(config, delegate: self) as? ByteRTCEngineEx
         engine = created
         guard let engine = created, let target = engine.createRTCRoomEx(c.channel_id) else {
-            if let old = created { ByteRTCEngineEx.destroyRTCEngineExMulti(old) }
+            if let old = created { ByteRTCEngineEx.destroyMulti(old) }
             engine = nil
             throw VoiceError("无法创建 RTC 房间")
         }
@@ -938,7 +938,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
             target.delegate = nil
             target.destroy()
             room = nil
-            ByteRTCEngineEx.destroyRTCEngineExMulti(engine)
+            ByteRTCEngineEx.destroyMulti(engine)
             self.engine = nil
             throw VoiceError("RTC 入房失败（\(status)）")
         }
@@ -1942,7 +1942,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
             _ = oldRoom?.leave()
             oldRoom?.destroy()
             if let oldEngine {
-                ByteRTCEngineEx.destroyRTCEngineExMulti(oldEngine)
+                ByteRTCEngineEx.destroyMulti(oldEngine)
             }
         }
     }
@@ -1955,7 +1955,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                 _ = oldRoom?.leave()
                 oldRoom?.destroy()
                 if let oldEngine {
-                    ByteRTCEngineEx.destroyRTCEngineExMulti(oldEngine)
+                    ByteRTCEngineEx.destroyMulti(oldEngine)
                 }
                 continuation.resume()
             }

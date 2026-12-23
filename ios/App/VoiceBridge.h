@@ -1,4 +1,5 @@
-#pragma once
+#ifndef VD_VOICE_BRIDGE_H
+#define VD_VOICE_BRIDGE_H
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <VolcEngineRTC/VolcEngineRTC.h>
@@ -30,4 +31,5 @@ extern void VDVoiceFree(char * _Nonnull response);
 
 #ifdef __cplusplus
 }
+#endif
 #endif
