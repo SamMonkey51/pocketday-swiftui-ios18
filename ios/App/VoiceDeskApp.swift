@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 import AVKit
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
@@ -56,7 +57,7 @@ struct VoiceDeskApp: App {
                 .task { await store.restoreLogin() }
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .active {
-                        store.media.handleForegroundResume()
+                        store.handleForegroundResume()
                     }
                 }
                 .task(id: scenePhase) {
@@ -69,8 +70,8 @@ struct VoiceDeskApp: App {
                         do { try await Task.sleep(for: .seconds(interval)) } catch { return }
                     }
                 }
-                .onChange(of: scenePhase == .active && store.media.selected != nil, initial: true) { _, watching in
-                    UIApplication.shared.isIdleTimerDisabled = watching
+                .onChange(of: scenePhase == .active && (store.media.selected != nil || store.localShareMode != .none), initial: true) { _, keepAwake in
+                    UIApplication.shared.isIdleTimerDisabled = keepAwake
                 }
                 .alert("VoiceDesk", isPresented: Binding(
                     get: { store.error != nil && !store.showVoiceStage && !store.showLoginSheet && !store.showOopzLoginSheet },
@@ -3115,7 +3116,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.7.1")
+                            Text("v0.8.0")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
@@ -3147,10 +3148,17 @@ private struct AudioOutputPicker: UIViewRepresentable {
 }
 
 private struct VoiceStageView: View {
+    private enum FullscreenMode: Equatable {
+        case none
+        case remoteWatch
+        case localCamera
+    }
+
     @ObservedObject var store: VoiceStore
 
-    @State private var expanded = false
+    @State private var fullscreenMode: FullscreenMode = .none
     @State private var landscapeFullscreen = true
+    @State private var cameraFillScreen = false
     @State private var controlsVisible = true
     @State private var hideControlsTask: Task<Void, Never>?
     @State private var confirmMic = false
@@ -3159,7 +3167,12 @@ private struct VoiceStageView: View {
     @State private var expandedMemberVolumeID: String?
 
     private var isFullscreen: Bool {
-        expanded && store.phase == .listening && store.media.selected != nil
+        guard store.phase == .listening else { return false }
+        switch fullscreenMode {
+        case .none: return false
+        case .remoteWatch: return store.media.selected != nil
+        case .localCamera: return store.localShareMode == .camera
+        }
     }
 
     var body: some View {
@@ -3169,9 +3182,18 @@ private struct VoiceStageView: View {
                 .allowsHitTesting(!isFullscreen)
 
             if isFullscreen {
-                fullscreenViewer
-                    .environment(\.colorScheme, .dark)
-                    .zIndex(1)
+                Group {
+                    switch fullscreenMode {
+                    case .remoteWatch:
+                        fullscreenViewer
+                    case .localCamera:
+                        fullscreenCameraViewer
+                    case .none:
+                        EmptyView()
+                    }
+                }
+                .environment(\.colorScheme, .dark)
+                .zIndex(1)
             }
         }
         .background(Color.black.ignoresSafeArea())
@@ -3182,33 +3204,68 @@ private struct VoiceStageView: View {
             set: { if !$0 { store.error = nil } }
         ), actions: { Button("好") { store.error = nil } },
            message: { Text(store.error ?? "") })
+        .confirmationDialog(
+            "开始黑盒屏幕共享",
+            isPresented: Binding(
+                get: { store.pendingStealthShareKind != nil },
+                set: { if !$0 { store.pendingStealthShareKind = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: store.pendingStealthShareKind
+        ) { kind in
+            Button("公开频道信令并开始共享（推荐）") {
+                Task { await store.confirmStealthShare(kind: kind, upgradeSignaling: true) }
+            }
+            Button("仅 RTC 推送（不进频道列表）") {
+                Task { await store.confirmStealthShare(kind: kind, upgradeSignaling: false) }
+            }
+            Button("取消", role: .cancel) { store.pendingStealthShareKind = nil }
+        } message: { kind in
+            let modeName = kind == .camera ? "相机共享" : "录屏共享"
+            Text("当前处于隐身模式。开启「\(modeName)」时，建议公开频道信令以便黑盒官方客户端也能显示共享入口；若仅 RTC 推送，黑盒成员列表不会显示你，但 VoiceDesk 用户可观看。")
+        }
+        .sheet(isPresented: $store.showBroadcastSheet) {
+            HeyboxBroadcastSheet(store: store)
+                .preferredColorScheme(VDTheme.scheme)
+        }
         .onAppear {
             UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
-            guard store.phase == .listening, store.media.selected != nil, !expanded else { return }
+            guard store.phase == .listening, fullscreenMode == .none else { return }
             guard Date().timeIntervalSince(lastExitFullscreenAt) > 1.0 else { return }
+            let targetMode: FullscreenMode
+            if store.media.selected != nil {
+                targetMode = .remoteWatch
+            } else if store.localShareMode == .camera && store.cameraOrientationMode != .portrait {
+                targetMode = .localCamera
+            } else {
+                return
+            }
             switch UIDevice.current.orientation {
             case .landscapeLeft:
-                enterFullscreen(preferred: .landscapeRight)
+                enterFullscreen(targetMode, preferred: .landscapeRight)
             case .landscapeRight:
-                enterFullscreen(preferred: .landscapeLeft)
+                enterFullscreen(targetMode, preferred: .landscapeLeft)
             default:
                 break
             }
         }
         .onChange(of: store.media.selected) { _, stream in
-            if stream == nil && expanded { exitFullscreen() }
+            if stream == nil && fullscreenMode == .remoteWatch { exitFullscreen() }
+        }
+        .onChange(of: store.localShareMode) { _, mode in
+            if mode != .camera && fullscreenMode == .localCamera { exitFullscreen() }
         }
         .onChange(of: store.phase) { _, phase in
-            if phase != .listening && expanded { exitFullscreen() }
+            if phase != .listening && fullscreenMode != .none { exitFullscreen() }
         }
         .onDisappear {
             UIDevice.current.endGeneratingDeviceOrientationNotifications()
             hideControlsTask?.cancel()
             hideControlsTask = nil
-            if expanded {
-                expanded = false
+            if fullscreenMode != .none {
+                fullscreenMode = .none
             }
             Task { @MainActor in
                 AppDelegate.setOrientation(landscape: false, preferred: .portrait)
@@ -3216,15 +3273,33 @@ private struct VoiceStageView: View {
         }
     }
 
-    private func enterFullscreen(preferred: UIInterfaceOrientationMask = .landscapeRight) {
-        guard store.media.selected != nil else { return }
-        landscapeFullscreen = true
+    private func enterFullscreen(_ mode: FullscreenMode = .remoteWatch, preferred: UIInterfaceOrientationMask? = nil) {
+        switch mode {
+        case .remoteWatch:
+            guard store.media.selected != nil else { return }
+        case .localCamera:
+            guard store.localShareMode == .camera else { return }
+        case .none:
+            return
+        }
+        let wantLandscape: Bool
+        let targetMask: UIInterfaceOrientationMask
+        if mode == .localCamera && store.cameraOrientationMode == .portrait && preferred == nil {
+            wantLandscape = false
+            targetMask = .portrait
+        } else {
+            wantLandscape = true
+            targetMask = preferred ?? .landscapeRight
+        }
+        landscapeFullscreen = wantLandscape
         controlsVisible = true
-        expanded = true
+        fullscreenMode = mode
         Task { @MainActor in
             await Task.yield()
-            guard expanded, store.phase == .listening, store.media.selected != nil else { return }
-            AppDelegate.setOrientation(landscape: true, preferred: preferred)
+            guard fullscreenMode == mode, store.phase == .listening else { return }
+            if mode == .remoteWatch { guard store.media.selected != nil else { return } }
+            if mode == .localCamera { guard store.localShareMode == .camera else { return } }
+            AppDelegate.setOrientation(landscape: wantLandscape, preferred: targetMask)
         }
         scheduleAutoHideControls()
     }
@@ -3234,10 +3309,10 @@ private struct VoiceStageView: View {
         hideControlsTask = nil
         lastExitFullscreenAt = Date()
         controlsVisible = true
-        expanded = false
+        fullscreenMode = .none
         Task { @MainActor in
             await Task.yield()
-            guard !expanded else { return }
+            guard fullscreenMode == .none else { return }
             AppDelegate.setOrientation(landscape: false, preferred: .portrait)
         }
     }
@@ -3247,7 +3322,7 @@ private struct VoiceStageView: View {
         let wantLandscape = landscapeFullscreen
         Task { @MainActor in
             await Task.yield()
-            guard expanded else { return }
+            guard fullscreenMode != .none else { return }
             AppDelegate.setOrientation(landscape: wantLandscape)
         }
         scheduleAutoHideControls()
@@ -3269,9 +3344,191 @@ private struct VoiceStageView: View {
         hideControlsTask?.cancel()
         hideControlsTask = Task {
             do { try await Task.sleep(for: .seconds(4)) } catch { return }
-            guard expanded, controlsVisible, !confirmMic else { return }
+            guard fullscreenMode != .none, controlsVisible, !confirmMic else { return }
             withAnimation(.easeInOut(duration: 0.25)) {
                 controlsVisible = false
+            }
+        }
+    }
+
+    private var fullscreenCameraViewer: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            CameraPreviewSurface(capturer: store.cameraCapturer, fill: cameraFillScreen) {
+                toggleFullscreenControls()
+            }
+            .ignoresSafeArea()
+
+            if let paused = store.sharePausedReason {
+                HStack(spacing: 8) {
+                    Image(systemName: "pause.circle.fill")
+                        .foregroundStyle(VDTheme.amber)
+                    Text(paused)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+            }
+
+            if controlsVisible {
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        Button { exitFullscreen() } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "chevron.backward")
+                                    .font(.subheadline.weight(.bold))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("相机共享中 · 输出：\(store.cameraOrientationMode.shortLabel)\(store.cameraPosition == .front ? (store.cameraMirrored ? "镜像" : "正向") : "")")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    Text(store.shareResolutionText ?? store.shareQuality.label)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(VDTheme.mint)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        Menu {
+                            ForEach(CameraOrientationMode.allCases) { mode in
+                                Button {
+                                    store.setCameraOrientationMode(mode)
+                                    scheduleAutoHideControls()
+                                } label: {
+                                    Label(mode.label, systemImage: store.cameraOrientationMode == mode ? "checkmark" : mode.icon)
+                                }
+                            }
+                        } label: {
+                            Label(store.cameraOrientationMode.shortLabel, systemImage: store.cameraOrientationMode.icon)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+
+                        Button {
+                            cameraFillScreen.toggle()
+                            scheduleAutoHideControls()
+                        } label: {
+                            Label(cameraFillScreen ? "铺满" : "适应",
+                                  systemImage: cameraFillScreen ? "rectangle.arrowtriangle.2.inward" : "aspectratio")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        if UIDevice.current.userInterfaceIdiom != .pad {
+                            Button { toggleFullscreenOrientation() } label: {
+                                Image(systemName: "rotate.right")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 36, height: 36)
+                                    .background(.ultraThinMaterial, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("切换横竖屏")
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 16)
+                    .background(
+                        LinearGradient(colors: [Color.black.opacity(0.72), Color.clear],
+                                       startPoint: .top, endPoint: .bottom)
+                            .ignoresSafeArea(edges: .top)
+                    )
+
+                    Spacer()
+
+                    HStack(spacing: 14) {
+                        Button {
+                            store.switchShareCamera()
+                            scheduleAutoHideControls()
+                        } label: {
+                            Image(systemName: "camera.rotate.fill")
+                                .font(.title3)
+                                .foregroundStyle(.white)
+                                .frame(width: 48, height: 48)
+                                .background(Color.white.opacity(0.14), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("切换前后摄像头")
+
+                        if store.cameraPosition == .front {
+                            Button {
+                                store.toggleShareMirror()
+                                scheduleAutoHideControls()
+                            } label: {
+                                Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(store.cameraMirrored ? VDTheme.mint : .white)
+                                    .frame(width: 48, height: 48)
+                                    .background(Color.white.opacity(0.14), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("切换前置镜像")
+                        } else if store.cameraTorchAvailable {
+                            Button {
+                                store.toggleShareTorch()
+                                scheduleAutoHideControls()
+                            } label: {
+                                Image(systemName: store.cameraTorchOn ? "flashlight.on.fill" : "flashlight.off.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(store.cameraTorchOn ? VDTheme.amber : .white)
+                                    .frame(width: 48, height: 48)
+                                    .background(Color.white.opacity(0.14), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("补光灯")
+                        }
+
+                        micButton
+                        if store.media.voiceMode == .pushToTalk && store.mic {
+                            pttHoldPill
+                        }
+                        muteButton
+
+                        Button {
+                            Task {
+                                exitFullscreen()
+                                await store.stopHeyboxLocalShare()
+                            }
+                        } label: {
+                            Image(systemName: "stop.fill")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 48, height: 48)
+                                .background(VDTheme.danger, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("停止共享")
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.bottom, 12)
+                    .padding(.top, 18)
+                    .frame(maxWidth: .infinity)
+                    .background(
+                        LinearGradient(colors: [Color.clear, Color.black.opacity(0.72)],
+                                       startPoint: .top, endPoint: .bottom)
+                            .ignoresSafeArea(edges: .bottom)
+                    )
+                }
+                .transition(.opacity)
             }
         }
     }
@@ -3552,7 +3809,7 @@ private struct VoiceStageView: View {
                                     if store.media.selected != nil {
                                         ZStack(alignment: .bottomTrailing) {
                                             Group {
-                                                if !isFullscreen {
+                                                if fullscreenMode != .remoteWatch {
                                                     VideoSurface(store: store) { enterFullscreen() }
                                                 } else {
                                                     Color.black
@@ -3693,6 +3950,11 @@ private struct VoiceStageView: View {
                                         }
                                     }
                                 }
+                            }
+
+                            // Heybox local screen sharing (Camera / ReplayKit)
+                            if store.joinedPlatform == .xhh {
+                                heyboxLocalShareCard
                             }
 
                             // Audio mixer card
@@ -3867,8 +4129,260 @@ private struct VoiceStageView: View {
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                if store.phase == .listening && !expanded {
+                if store.phase == .listening && fullscreenMode == .none {
                     callDock
+                }
+            }
+        }
+    }
+
+    private var heyboxLocalShareCard: some View {
+        VDCard(padding: 14,
+               background: store.localShareMode != .none ? VDTheme.accentSoft.opacity(0.45) : VDTheme.card,
+               border: store.localShareMode != .none ? VDTheme.accent.opacity(0.45) : VDTheme.border) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Label("我的共享", systemImage: store.localShareMode == .camera ? "video.fill" : "rectangle.inset.filled.badge.record")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(VDTheme.textPrimary)
+                    Spacer()
+                    if store.localShareMode != .none {
+                        VDPill(
+                            text: (store.localShareMode == .camera ? "相机" : "录屏") +
+                                (store.shareResolutionText.map { " · \($0)" } ?? ""),
+                            icon: "dot.radiowaves.left.and.right",
+                            fg: VDTheme.mint,
+                            bg: VDTheme.mintSoft,
+                            border: VDTheme.mintBorder
+                        )
+                    } else {
+                        Menu {
+                            ForEach(HeyboxShareQuality.allCases) { q in
+                                Button {
+                                    store.setShareQuality(q)
+                                } label: {
+                                    Label(q.label, systemImage: store.shareQuality == q ? "checkmark" : "dial.medium")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(store.shareQuality.label)
+                                    .font(.caption.weight(.semibold))
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2)
+                            }
+                            .foregroundStyle(VDTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(VDTheme.accentSoft, in: Capsule())
+                        }
+                    }
+                }
+
+                switch store.localShareMode {
+                case .none:
+                    HStack(spacing: 10) {
+                        Button {
+                            store.requestHeyboxLocalShare(.camera)
+                        } label: {
+                            HStack(spacing: 6) {
+                                if store.shareBusy {
+                                    ProgressView().controlSize(.small).tint(VDTheme.onAction)
+                                } else {
+                                    Image(systemName: "camera.fill")
+                                }
+                                Text("相机共享")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .foregroundStyle(VDTheme.onAction)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(VDTheme.mint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.shareBusy)
+
+                        Button {
+                            store.requestHeyboxLocalShare(.screen)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "record.circle")
+                                Text("录屏共享")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .foregroundStyle(VDTheme.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(VDTheme.textPrimary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.shareBusy)
+                    }
+
+                    Text("支持前后摄像头与系统录屏共享，横竖屏切换时自动适配输出画面方向。")
+                        .font(.caption)
+                        .foregroundStyle(VDTheme.textSecondary)
+
+                case .camera:
+                    ZStack(alignment: .bottomTrailing) {
+                        Group {
+                            if fullscreenMode != .localCamera {
+                                CameraPreviewSurface(capturer: store.cameraCapturer, fill: false) {
+                                    enterFullscreen(.localCamera)
+                                }
+                            } else {
+                                Color.black
+                            }
+                        }
+                        .aspectRatio(16 / 9, contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
+
+                        if let paused = store.sharePausedReason {
+                            HStack(spacing: 6) {
+                                Image(systemName: "pause.circle.fill")
+                                    .foregroundStyle(VDTheme.amber)
+                                Text(paused)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white)
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                            .allowsHitTesting(false)
+                        }
+
+                        Button { enterFullscreen(.localCamera) } label: {
+                            Label("全屏预览", systemImage: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(10)
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ActionChip(
+                                title: store.cameraPosition == .back ? "切前置" : "切后置",
+                                icon: "camera.rotate.fill",
+                                tint: VDTheme.accent
+                            ) {
+                                store.switchShareCamera()
+                            }
+
+                            Menu {
+                                ForEach(CameraOrientationMode.allCases) { mode in
+                                    Button {
+                                        store.setCameraOrientationMode(mode)
+                                    } label: {
+                                        Label(mode.label, systemImage: store.cameraOrientationMode == mode ? "checkmark" : mode.icon)
+                                    }
+                                }
+                            } label: {
+                                Label(store.cameraOrientationMode.shortLabel, systemImage: store.cameraOrientationMode.icon)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(VDTheme.textPrimary)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .background(VDTheme.textPrimary.opacity(0.08), in: Capsule())
+                            }
+
+                            if store.cameraPosition == .front {
+                                ActionChip(
+                                    title: store.cameraMirrored ? "已镜像" : "不镜像",
+                                    icon: "arrow.left.and.right.righttriangle.left.righttriangle.right.fill",
+                                    tint: store.cameraMirrored ? VDTheme.mint : VDTheme.textSecondary
+                                ) {
+                                    store.toggleShareMirror()
+                                }
+                            } else if store.cameraTorchAvailable {
+                                ActionChip(
+                                    title: store.cameraTorchOn ? "关补光" : "补光灯",
+                                    icon: store.cameraTorchOn ? "flashlight.on.fill" : "flashlight.off.fill",
+                                    tint: store.cameraTorchOn ? VDTheme.amber : VDTheme.textSecondary
+                                ) {
+                                    store.toggleShareTorch()
+                                }
+                            }
+
+                            Menu {
+                                ForEach(HeyboxShareQuality.allCases) { q in
+                                    Button {
+                                        store.setShareQuality(q)
+                                    } label: {
+                                        Label(q.label, systemImage: store.shareQuality == q ? "checkmark" : "dial.medium")
+                                    }
+                                }
+                            } label: {
+                                Label(store.shareQuality.label, systemImage: "slider.horizontal.3")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(VDTheme.textPrimary)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .background(VDTheme.textPrimary.opacity(0.08), in: Capsule())
+                            }
+
+                            ActionChip(title: "停止共享", icon: "stop.circle.fill", tint: VDTheme.danger) {
+                                Task { await store.stopHeyboxLocalShare() }
+                            }
+                        }
+                    }
+
+                case .screen:
+                    HStack(spacing: 10) {
+                        ZStack {
+                            Circle()
+                                .fill(VDTheme.mintSoft)
+                                .frame(width: 40, height: 40)
+                            Image(systemName: "record.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(VDTheme.mint)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("正在共享系统屏幕")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(VDTheme.textPrimary)
+                            Text("切到游戏或其他应用并旋转横竖屏时会自动适配方向")
+                                .font(.caption)
+                                .foregroundStyle(VDTheme.textSecondary)
+                        }
+                        Spacer()
+                    }
+
+                    Toggle("共享应用声音", isOn: Binding(
+                        get: { store.shareAudioEnabled },
+                        set: { store.setShareAudioEnabled($0) }
+                    ))
+                    .font(.subheadline)
+
+                    HStack(spacing: 10) {
+                        Menu {
+                            ForEach(HeyboxShareQuality.allCases) { q in
+                                Button {
+                                    store.setShareQuality(q)
+                                } label: {
+                                    Label(q.label, systemImage: store.shareQuality == q ? "checkmark" : "dial.medium")
+                                }
+                            }
+                        } label: {
+                            Label("画质 · \(store.shareQuality.label)", systemImage: "dial.medium")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(VDTheme.textPrimary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(VDTheme.textPrimary.opacity(0.08), in: Capsule())
+                        }
+                        Spacer()
+                        ActionChip(title: "停止录屏", icon: "stop.circle.fill", tint: VDTheme.danger) {
+                            Task { await store.stopHeyboxLocalShare() }
+                        }
+                    }
                 }
             }
         }
@@ -4412,5 +4926,118 @@ private struct MicLevelMeter: View {
                     .foregroundStyle(VDTheme.textSecondary)
             }
         }
+    }
+}
+
+private struct HeyboxBroadcastSheet: View {
+    @ObservedObject var store: VoiceStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                ThemeBackdrop()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        VDCard(padding: 16) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack(spacing: 10) {
+                                    ZStack {
+                                        Circle()
+                                            .fill(VDTheme.mintSoft)
+                                            .frame(width: 42, height: 42)
+                                        Image(systemName: "record.circle.fill")
+                                            .font(.title3)
+                                            .foregroundStyle(VDTheme.mint)
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("系统录屏共享（黑盒）")
+                                            .font(.headline)
+                                            .foregroundStyle(VDTheme.textPrimary)
+                                        Text("可跨应用共享游戏与全屏视频，自动跟随横竖屏旋转")
+                                            .font(.caption)
+                                            .foregroundStyle(VDTheme.textSecondary)
+                                    }
+                                }
+
+                                Divider().overlay(VDTheme.border)
+
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("共享画质")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(VDTheme.textSecondary)
+                                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                                        ForEach(HeyboxShareQuality.allCases) { q in
+                                            let active = store.shareQuality == q
+                                            Button {
+                                                store.setShareQuality(q)
+                                            } label: {
+                                                Text(q.label)
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(active ? VDTheme.onAction : VDTheme.textPrimary)
+                                                    .frame(maxWidth: .infinity)
+                                                    .padding(.vertical, 9)
+                                                    .background(active ? VDTheme.mint : VDTheme.input, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(active ? VDTheme.mint : VDTheme.border))
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+
+                                Toggle("共享应用声音", isOn: Binding(
+                                    get: { store.shareAudioEnabled },
+                                    set: { store.setShareAudioEnabled($0) }
+                                ))
+                                .font(.subheadline)
+                            }
+                        }
+
+                        VDCard(padding: 16) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("点击下方按钮后，在系统弹窗中确认已选中「VoiceDesk 录屏共享」，再点击「开始直播」。")
+                                    .font(.caption)
+                                    .foregroundStyle(VDTheme.textSecondary)
+
+                                ZStack {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "record.circle.fill")
+                                            .font(.headline)
+                                        Text("点击选择系统录屏并开始")
+                                            .font(.subheadline.weight(.semibold))
+                                    }
+                                    .foregroundStyle(VDTheme.onAction)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 14)
+                                    .background(VDTheme.mint, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .allowsHitTesting(false)
+
+                                    SystemBroadcastPickerTrigger {
+                                        store.refreshPendingBroadcastWindow()
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: 48)
+                                }
+
+                                Text("提示：开始后可切换至任意 App 或横屏游戏；如需停止，可回到本页点击「停止录屏」或点击系统顶部红色录屏状态栏。")
+                                    .font(.caption2)
+                                    .foregroundStyle(VDTheme.textSecondary)
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("录屏共享")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .onDisappear {
+                store.cancelPendingBroadcastSheetIfNotConnected()
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }

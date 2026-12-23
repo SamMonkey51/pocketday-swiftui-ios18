@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -43,8 +44,15 @@ type voiceSession struct {
 	changed       atomic.Bool
 	channelExited atomic.Bool
 	id, channelID string
+	userID        string
 	*channelSocket
-	active atomic.Bool
+	active       atomic.Bool
+	screenOnce   sync.Once
+	screenSem    chan struct{}
+	screenReport *screenAnnouncement
+	cancelMu        sync.Mutex
+	screenCancel    context.CancelFunc
+	screenCancelSeq uint64
 }
 
 type credentials struct {
@@ -172,7 +180,7 @@ func joinChannel(ctx context.Context, ws *channelSocket, channels []channelOptio
 	if !stop() {
 		return nil, credentials{}, ctx.Err()
 	}
-	sess := &voiceSession{id: c.Session, channelID: channelID, channelSocket: ws}
+	sess := &voiceSession{id: c.Session, channelID: channelID, userID: userID, channelSocket: ws}
 	if rtcOnly {
 		sess.channelExited.Store(true)
 	}
@@ -222,10 +230,19 @@ func (s *voiceSession) maintain() {
 }
 
 func (s *voiceSession) close() {
-	if s.active.Swap(false) && !s.channelExited.Swap(true) {
+	wasActive := s.active.Swap(false)
+	// Cancel any in-flight screen-share HTTP request immediately so teardown stays bounded.
+	s.cancelScreenRequest()
+	// Always attempt idempotent HTTP /screen_share/end cleanup even if the WebSocket already dropped.
+	endCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	_ = s.endScreenShare(endCtx)
+	cancel()
+	if wasActive && !s.channelExited.Swap(true) && s.channelSocket != nil && s.channelSocket.webSocket != nil {
 		_ = writeExitChannel(s.channelSocket, s.channelID)
 	}
-	_ = s.Close()
+	if s.channelSocket != nil && s.channelSocket.webSocket != nil {
+		_ = s.Close()
+	}
 }
 
 func openRoom(ctx context.Context, cookie, roomID string) (*channelSocket, []channelOption, error) {

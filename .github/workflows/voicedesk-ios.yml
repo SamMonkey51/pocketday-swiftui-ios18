@@ -68,6 +68,10 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName' "$app/Info.plist" | grep -qx 'AppIcon'
           test "$(xcrun lipo -archs "$app/VoiceDesk")" = 'arm64'
           test ! -e "$app/embedded.mobileprovision"
+          ext="$app/PlugIns/VoiceDeskBroadcast.appex"
+          test -d "$ext"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$ext/Info.plist")" = 'com.apple.broadcast-services-upload'
+          test "$(xcrun lipo -archs "$ext/VoiceDeskBroadcast")" = 'arm64'
 
           # Vendored frameworks can carry signatures even when Xcode signing is disabled.
           find "$app" -type f -print0 > build/ipa-files

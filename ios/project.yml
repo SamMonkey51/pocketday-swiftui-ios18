@@ -7,13 +7,20 @@ settings:
     PRODUCT_BUNDLE_IDENTIFIER: org.voicedesk.mobile
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "0.7.1"
-    CURRENT_PROJECT_VERSION: "19"
+    MARKETING_VERSION: "0.8.0"
+    CURRENT_PROJECT_VERSION: "20"
 targets:
   VoiceDesk:
     type: application
     platform: iOS
-    sources: [App]
+    sources:
+      - App
+      - Shared
+    entitlements:
+      path: Generated/VoiceDesk.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.org.voicedesk.mobile
     info:
       path: Generated/Info.plist
       properties:
@@ -26,7 +33,7 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         NSMicrophoneUsageDescription: 开麦时将你的声音发送到当前语音频道。
-        NSCameraUsageDescription: 观看屏幕共享时初始化音视频解码引擎所需（本地摄像头始终关闭）。
+        NSCameraUsageDescription: 在黑盒语音频道中使用相机进行屏幕共享，以及观看屏幕共享时初始化音视频引擎所需。
         UIBackgroundModes: [audio]
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -36,11 +43,48 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: App/VoiceBridge.h
         OTHER_LDFLAGS: ["$(inherited)", "-lresolv"]
     dependencies:
+      - target: VoiceDeskBroadcast
+        embed: true
       - framework: Generated/VoiceSignal.xcframework
         embed: false
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
       - sdk: CoreFoundation.framework
+      - sdk: ReplayKit.framework
+      - sdk: VideoToolbox.framework
+      - sdk: AVFoundation.framework
+  VoiceDeskBroadcast:
+    type: app-extension
+    platform: iOS
+    sources:
+      - BroadcastExtension
+      - Shared
+    entitlements:
+      path: Generated/VoiceDeskBroadcast.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.org.voicedesk.mobile
+    info:
+      path: Generated/BroadcastInfo.plist
+      properties:
+        CFBundleDisplayName: VoiceDesk 录屏共享
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).SampleHandler"
+          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.voicedesk.mobile.BroadcastUpload
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+    dependencies:
+      - sdk: ReplayKit.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: AVFoundation.framework
 schemes:
   VoiceDesk:
     build:

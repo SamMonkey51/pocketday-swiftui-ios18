@@ -41,6 +41,8 @@ type mobileRequest struct {
 	MessageID    string   `json:"message_id"`
 	ReferenceID  string   `json:"reference_id"`
 	TimestampMS  int64    `json:"timestamp_ms"`
+	Resolution   int64    `json:"resolution"`
+	FrameRate    int64    `json:"frame_rate"`
 }
 
 func mobileCall(req mobileRequest) (any, error) {
@@ -93,6 +95,18 @@ func mobileCall(req mobileRequest) (any, error) {
 			value.(*voiceSession).close()
 		}
 		return true, nil
+	case "screen_share_start":
+		value, ok := mobileSessions.Load(req.Session)
+		if !ok {
+			return nil, errors.New("请先在共享频道保留房间信令")
+		}
+		return true, value.(*voiceSession).startOrUpdateScreenShare(ctx, req.Cookie, req.Resolution, req.FrameRate)
+	case "screen_share_end":
+		value, ok := mobileSessions.Load(req.Session)
+		if !ok {
+			return true, nil
+		}
+		return true, value.(*voiceSession).endScreenShare(ctx)
 	case "oopz_sms_send":
 		return sendOopzSMS(ctx, req.PhoneCode, req.PhoneNum, req.Ticket, req.Randstr, req.DeviceID)
 	case "oopz_sms_login":

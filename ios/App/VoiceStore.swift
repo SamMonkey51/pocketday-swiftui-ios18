@@ -1,4 +1,6 @@
 import AVFAudio
+import AVFoundation
+import CoreVideo
 import SwiftUI
 
 @MainActor
@@ -130,6 +132,40 @@ final class VoiceStore: ObservableObject {
     @Published private(set) var reconnecting = false
     @Published private(set) var requestedPublisher: String?
 
+    // Heybox local screen sharing (Camera + ReplayKit Broadcast Extension)
+    @Published private(set) var localShareMode: LocalShareMode = .none
+    @Published var shareQuality: HeyboxShareQuality = {
+        let raw = UserDefaults.standard.string(forKey: "heyboxShareQuality") ?? HeyboxShareQuality.p720f30.rawValue
+        return HeyboxShareQuality(rawValue: raw) ?? .p720f30
+    }() {
+        didSet {
+            UserDefaults.standard.set(shareQuality.rawValue, forKey: "heyboxShareQuality")
+            shareConfigLock.lock()
+            activeShareQualityCopy = shareQuality
+            shareConfigLock.unlock()
+        }
+    }
+    @Published var shareAudioEnabled: Bool = UserDefaults.standard.object(forKey: "heyboxShareAudioEnabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(shareAudioEnabled, forKey: "heyboxShareAudioEnabled") }
+    }
+    @Published private(set) var cameraPosition: AVCaptureDevice.Position = .back
+    @Published var cameraMirrored: Bool = UserDefaults.standard.object(forKey: "heyboxCameraMirrored") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(cameraMirrored, forKey: "heyboxCameraMirrored") }
+    }
+    @Published private(set) var cameraTorchAvailable = false
+    @Published private(set) var cameraTorchOn = false
+    @Published var cameraOrientationMode: CameraOrientationMode = {
+        let raw = UserDefaults.standard.string(forKey: "heyboxCameraOrientation") ?? CameraOrientationMode.auto.rawValue
+        return CameraOrientationMode(rawValue: raw) ?? .auto
+    }() {
+        didSet { UserDefaults.standard.set(cameraOrientationMode.rawValue, forKey: "heyboxCameraOrientation") }
+    }
+    @Published private(set) var sharePausedReason: String?
+    @Published private(set) var shareResolutionText: String?
+    @Published private(set) var shareBusy = false
+    @Published var showBroadcastSheet = false
+    @Published var pendingStealthShareKind: LocalShareMode?
+
     var tokenSource: String? { credentials?.source }
     var credentialRemainingText: String? {
         guard let expireAt = credentials?.expireAt else { return nil }
@@ -205,6 +241,34 @@ final class VoiceStore: ObservableObject {
     let media = Media()
     let playback = PlaybackControls()
     let picture = SharePicture()
+    let cameraCapturer = CameraShareCapturer()
+    let broadcastServer = BroadcastIPCServer()
+
+    private struct BroadcastAuthorization {
+        let connectionID: UUID
+        let expiresAt: Date
+        let upgradeSignalingOnConnect: Bool
+    }
+
+    private let shareConfigLock = NSLock()
+    private var activeShareQualityCopy: HeyboxShareQuality = {
+        let raw = UserDefaults.standard.string(forKey: "heyboxShareQuality") ?? HeyboxShareQuality.p720f30.rawValue
+        return HeyboxShareQuality(rawValue: raw) ?? .p720f30
+    }()
+    private var activeShareSource: LocalShareMode = .none
+    private var activeShareGeneration: UInt64 = 0
+    private var lastReportedShareDimW = 0
+    private var lastReportedShareDimH = 0
+    private var lastReportedShareFPS = 0
+    private var shareOpID: UInt64 = 0
+    private var shareLifetimeID: UInt64 = 0
+    private var shareAnnounceSeq: UInt64 = 0
+    private var shareAnnounceTask: Task<Void, Never>?
+    private var heyboxShareSignaled = false
+    private var heyboxShareAttempted = false
+    private var broadcastAuthorization: BroadcastAuthorization?
+    private var activeBroadcastIPCGen: UInt64 = 0
+    private var pendingBroadcastIPCGen: UInt64 = 0
 
     private var credentials: Credentials?
     private var connectionID: UUID?
@@ -912,6 +976,22 @@ final class VoiceStore: ObservableObject {
     init() {
         picture.failure = { [weak self] in self?.error = $0 }
         media.micStopped = { [weak self] in self?.mic = false }
+        media.screenShareStopped = { [weak self] reason in
+            guard let self else { return }
+            self.notice = reason
+            Task { await self.stopHeyboxLocalShare(stopExtension: true) }
+        }
+        media.screenAudioStopped = { [weak self] reason in
+            guard let self else { return }
+            self.notice = reason
+            if self.shareAudioEnabled {
+                self.shareAudioEnabled = false
+                if self.localShareMode == .screen {
+                    self.broadcastServer.updateConfig(self.shareQuality.broadcastConfig(shareAudio: false))
+                }
+            }
+        }
+        setupHeyboxLocalShareCallbacks()
         media.changed = { [weak self] in
             if self?.media.selected == nil { self?.picture.stop() }
             self?.watchRequestedScreen()
@@ -1522,6 +1602,7 @@ final class VoiceStore: ObservableObject {
         timeout = nil
         connectionID = nil
         requestedPublisher = nil
+        tearDownHeyboxLocalShareOnLeave()
         stopPlaybackControls()
         media.disconnect()
         mic = false
@@ -1601,5 +1682,622 @@ final class VoiceStore: ObservableObject {
         if let nickname = channel?.members?.first(where: { $0.user_id == user || $0.commonID == user })?.nickname,
            !nickname.isEmpty { return nickname }
         return user
+    }
+
+    // MARK: - Heybox Local Screen Sharing (Camera + ReplayKit)
+
+    func handleForegroundResume() {
+        media.handleForegroundResume()
+        if localShareMode == .camera {
+            cameraCapturer.resumeIfNeeded()
+        }
+    }
+
+    private func setupHeyboxLocalShareCallbacks() {
+        let handleFrame: (CVPixelBuffer, CMTime, UInt16, LocalShareMode, UInt64) -> Void = { [weak self] pb, ts, rot, source, gen in
+            guard let self else { return }
+            self.shareConfigLock.lock()
+            guard self.activeShareSource == source, self.activeShareGeneration == gen else {
+                self.shareConfigLock.unlock()
+                return
+            }
+            let quality = self.activeShareQualityCopy
+            self.shareConfigLock.unlock()
+
+            self.media.pushExternalScreenVideoFrame(pb, timestamp: ts, quality: quality, rotationDegrees: rot)
+
+            let srcW = CVPixelBufferGetWidth(pb)
+            let srcH = CVPixelBufferGetHeight(pb)
+            let dispW = (rot == 90 || rot == 270) ? srcH : srcW
+            let dispH = (rot == 90 || rot == 270) ? srcW : srcH
+            let scaled = BroadcastOrientation.scaledEvenDimensions(
+                width: dispW, height: dispH,
+                maxLongEdge: quality.longEdge, maxShortEdge: quality.shortEdge
+            )
+            self.shareConfigLock.lock()
+            let stillSame = (self.activeShareSource == source && self.activeShareGeneration == gen)
+            let changed = stillSame && (scaled.width != self.lastReportedShareDimW ||
+                                        scaled.height != self.lastReportedShareDimH ||
+                                        quality.fps != self.lastReportedShareFPS)
+            if changed {
+                self.lastReportedShareDimW = scaled.width
+                self.lastReportedShareDimH = scaled.height
+                self.lastReportedShareFPS = quality.fps
+            }
+            self.shareConfigLock.unlock()
+            if changed {
+                let text = "\(scaled.width)×\(scaled.height) · \(quality.fps)fps"
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.localShareMode == source else { return }
+                    self.shareResolutionText = text
+                }
+            }
+        }
+
+        cameraCapturer.onVideoFrame = { pb, ts, gen in
+            handleFrame(pb, ts, 0, .camera, gen)
+        }
+        cameraCapturer.onInterrupted = { [weak self] reason in
+            Task { @MainActor [weak self] in
+                guard let self, self.localShareMode == .camera else { return }
+                self.sharePausedReason = reason
+            }
+        }
+        cameraCapturer.onError = { [weak self] message in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.error = message
+                await self.stopHeyboxLocalShare(stopExtension: true)
+            }
+        }
+        cameraCapturer.onTorchAvailabilityChanged = { [weak self] available, isOn in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.cameraTorchAvailable = available
+                self.cameraTorchOn = isOn
+            }
+        }
+
+        broadcastServer.shouldAcceptConnection = { [weak self] in
+            guard let self else { return .reject("VoiceDesk 当前不可用。") }
+            guard self.phase == .listening, self.joinedPlatform == .xhh, let connID = self.connectionID else {
+                return .reject("请先在 VoiceDesk 中加入一个黑盒语音频道。")
+            }
+            guard !self.shareBusy else {
+                return .reject("VoiceDesk 正在切换共享状态，请稍后再试。")
+            }
+            guard let auth = self.broadcastAuthorization,
+                  auth.connectionID == connID,
+                  auth.expiresAt > Date() else {
+                return .reject("请先在 VoiceDesk 黑盒频道中点击「录屏共享」并确认后再开始。")
+            }
+            return .accept(self.shareQuality.broadcastConfig(shareAudio: self.shareAudioEnabled))
+        }
+
+        broadcastServer.onBroadcastConnected = { [weak self] ipcGen in
+            Task { @MainActor [weak self] in
+                await self?.handleBroadcastConnected(ipcGen: ipcGen)
+            }
+        }
+
+        broadcastServer.onBroadcastEnded = { [weak self] ipcGen in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.pendingBroadcastIPCGen == ipcGen {
+                    self.pendingBroadcastIPCGen = 0
+                }
+                guard self.localShareMode == .screen, self.activeBroadcastIPCGen == ipcGen else { return }
+                await self.stopHeyboxLocalShare(stopExtension: false)
+                self.notice = "系统录屏共享已停止"
+            }
+        }
+
+        broadcastServer.onVideoFrame = { [weak self] pb, ts, rot, ipcGen in
+            guard let self else { return }
+            self.shareConfigLock.lock()
+            let currentGen = self.activeShareGeneration
+            let matches = (self.activeShareSource == .screen && self.activeBroadcastIPCGen == ipcGen)
+            self.shareConfigLock.unlock()
+            guard matches else { return }
+            handleFrame(pb, ts, rot, .screen, currentGen)
+        }
+
+        broadcastServer.onAudioFrame = { [weak self] pcm, ipcGen in
+            guard let self else { return }
+            self.shareConfigLock.lock()
+            let matches = (self.activeShareSource == .screen && self.activeBroadcastIPCGen == ipcGen)
+            self.shareConfigLock.unlock()
+            guard matches else { return }
+            self.media.pushExternalScreenAudioFrame(pcm)
+        }
+    }
+
+    private func handleBroadcastConnected(ipcGen: UInt64) async {
+        guard phase == .listening, joinedPlatform == .xhh, let connID = connectionID,
+              broadcastServer.isCurrentClient(ipcGen) else {
+            broadcastServer.stopActiveBroadcast(reason: "当前未在黑盒语音频道中。")
+            return
+        }
+        let auth = broadcastAuthorization
+        // Consume single-use authorization immediately upon connection.
+        broadcastAuthorization = nil
+        guard let auth, auth.connectionID == connID, auth.expiresAt > Date() else {
+            broadcastServer.stopActiveBroadcast(reason: "录屏共享授权已失效，请重新点击「录屏共享」。")
+            return
+        }
+
+        shareOpID &+= 1
+        let opID = shareOpID
+        pendingBroadcastIPCGen = ipcGen
+        shareBusy = true
+        defer {
+            if self.pendingBroadcastIPCGen == ipcGen { self.pendingBroadcastIPCGen = 0 }
+            if self.shareOpID == opID { self.shareBusy = false }
+        }
+
+        let accountUID = currentUserID
+        if localShareMode == .camera {
+            await stopHeyboxLocalShare(stopExtension: false, preservePendingIPCGen: true)
+            guard phase == .listening, connectionID == connID, currentUserID == accountUID,
+                  self.shareOpID == opID, self.pendingBroadcastIPCGen == ipcGen,
+                  broadcastServer.isCurrentClient(ipcGen) else {
+                if broadcastServer.isCurrentClient(ipcGen) {
+                    broadcastServer.stopActiveBroadcast(reason: "语音频道状态已变更。")
+                }
+                return
+            }
+        }
+
+        do {
+            if auth.upgradeSignalingOnConnect && !signalingInChannel {
+                try await ensureHeyboxSignalingForShare(
+                    expectedConnID: connID,
+                    expectedUserID: accountUID,
+                    expectedOpID: opID,
+                    expectedIPCGen: ipcGen
+                )
+            }
+            // Re-validate BOTH channel state AND live ReplayKit IPC connection after await so a mid-handshake disconnect never publishes a ghost share.
+            guard phase == .listening, connectionID == connID, currentUserID == accountUID,
+                  self.shareOpID == opID, self.pendingBroadcastIPCGen == ipcGen,
+                  broadcastServer.isCurrentClient(ipcGen) else {
+                if broadcastServer.isCurrentClient(ipcGen) {
+                    broadcastServer.stopActiveBroadcast(reason: "语音频道状态已变更。")
+                }
+                return
+            }
+            if invisible {
+                try media.becomeVisible()
+                invisible = false
+            }
+            try media.startHeyboxScreenPublish(quality: shareQuality, includeAudio: shareAudioEnabled)
+
+            shareConfigLock.lock()
+            activeShareGeneration &+= 1
+            activeShareSource = .screen
+            activeBroadcastIPCGen = ipcGen
+            lastReportedShareDimW = 0
+            lastReportedShareDimH = 0
+            lastReportedShareFPS = 0
+            shareConfigLock.unlock()
+
+            shareLifetimeID &+= 1
+            localShareMode = .screen
+            showBroadcastSheet = false
+            sharePausedReason = nil
+            shareResolutionText = shareQuality.label
+            notice = "已开始黑盒录屏共享"
+            scheduleHeyboxScreenShareAnnounce(connID: connID, lifetimeID: shareLifetimeID)
+        } catch {
+            if broadcastServer.isCurrentClient(ipcGen) {
+                broadcastServer.stopActiveBroadcast(reason: error.localizedDescription)
+            }
+            if !(error is CancellationError) {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    func requestHeyboxLocalShare(_ kind: LocalShareMode) {
+        guard phase == .listening, joinedPlatform == .xhh, !shareBusy, kind != .none else { return }
+        if !signalingInChannel {
+            pendingStealthShareKind = kind
+            return
+        }
+        Task {
+            switch kind {
+            case .camera:
+                await startHeyboxCameraShare(upgradeSignaling: false)
+            case .screen:
+                await prepareHeyboxScreenBroadcast(upgradeSignaling: false)
+            case .none:
+                break
+            }
+        }
+    }
+
+    func confirmStealthShare(kind: LocalShareMode, upgradeSignaling: Bool) async {
+        pendingStealthShareKind = nil
+        switch kind {
+        case .camera:
+            await startHeyboxCameraShare(upgradeSignaling: upgradeSignaling)
+        case .screen:
+            await prepareHeyboxScreenBroadcast(upgradeSignaling: upgradeSignaling)
+        case .none:
+            break
+        }
+    }
+
+    func refreshPendingBroadcastWindow() {
+        guard phase == .listening, joinedPlatform == .xhh, let connID = connectionID,
+              let auth = broadcastAuthorization, auth.connectionID == connID else { return }
+        if case .success = broadcastServer.startListening(ttlSeconds: 90) {
+            broadcastAuthorization = BroadcastAuthorization(
+                connectionID: connID,
+                expiresAt: Date().addingTimeInterval(90),
+                upgradeSignalingOnConnect: auth.upgradeSignalingOnConnect
+            )
+        }
+    }
+
+    func cancelPendingBroadcastSheetIfNotConnected() {
+        if localShareMode != .screen && !broadcastServer.isBroadcastConnected {
+            broadcastAuthorization = nil
+            broadcastServer.stopListening()
+        }
+    }
+
+    private func ensureHeyboxSignalingForShare(expectedConnID: UUID, expectedUserID: String,
+                                               expectedOpID: UInt64, expectedIPCGen: UInt64? = nil) async throws {
+        guard phase == .listening, joinedPlatform == .xhh, connectionID == expectedConnID,
+              currentUserID == expectedUserID, shareOpID == expectedOpID, !signalingInChannel else { return }
+        if let ipcGen = expectedIPCGen {
+            guard pendingBroadcastIPCGen == ipcGen, broadcastServer.isCurrentClient(ipcGen) else {
+                throw CancellationError()
+            }
+        }
+        guard let roomID = joinedRawRoomID, let chID = channel?.id else {
+            throw VoiceError("当前频道信息缺失，无法建立共享信令")
+        }
+        let trimmed = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw VoiceError("公开频道共享需要有效的黑盒账号 Cookie")
+        }
+        let live = try await Signal.join(room: roomID, channel: chID, cookie: trimmed, rtcOnly: false)
+        let ipcStillAlive = expectedIPCGen.map { pendingBroadcastIPCGen == $0 && broadcastServer.isCurrentClient($0) } ?? true
+        guard phase == .listening, joinedPlatform == .xhh,
+              connectionID == expectedConnID, currentUserID == expectedUserID,
+              shareOpID == expectedOpID, ipcStillAlive,
+              joinedRawRoomID == roomID, channel?.id == chID else {
+            if !live.session_id.isEmpty { await Signal.leave(live.session_id) }
+            throw CancellationError()
+        }
+        credentials?.session_id = live.session_id
+        credentials?.source = "本机实时 · 信令在线"
+        signalingInChannel = true
+        credentialWatcher?.cancel()
+        credentialWatcher = nil
+        if !live.session_id.isEmpty {
+            startSignalMonitor(sessionID: live.session_id)
+        }
+    }
+
+    private func scheduleHeyboxScreenShareAnnounce(connID: UUID, lifetimeID: UInt64) {
+        guard signalingInChannel, let sessionID = credentials?.session_id, !sessionID.isEmpty else { return }
+        let trimmed = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        shareAnnounceSeq &+= 1
+        let seq = shareAnnounceSeq
+        let res = shareQuality.shortEdge
+        let fps = shareQuality.fps
+        let prevTask = shareAnnounceTask
+
+        shareAnnounceTask = Task { @MainActor [weak self] in
+            await prevTask?.value
+            // Skip obsolete quality update before sending, while keeping share lifetime distinct from update sequence.
+            guard let self, self.shareLifetimeID == lifetimeID, self.shareAnnounceSeq == seq,
+                  self.connectionID == connID, self.localShareMode != .none else { return }
+            self.heyboxShareAttempted = true
+            do {
+                try await Signal.screenShareStart(
+                    session: sessionID,
+                    cookie: trimmed,
+                    resolution: res,
+                    frameRate: fps
+                )
+                if self.shareLifetimeID == lifetimeID && self.connectionID == connID && self.localShareMode != .none {
+                    self.heyboxShareSignaled = true
+                } else {
+                    // Share was stopped or left while /start was in flight; clean up immediately so no ghost share remains.
+                    await Signal.screenShareEnd(session: sessionID)
+                }
+            } catch {
+                if self.shareLifetimeID == lifetimeID && self.shareAnnounceSeq == seq &&
+                    self.connectionID == connID && self.localShareMode != .none {
+                    self.notice = "RTC 共享已推送，但黑盒共享状态上报失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func startHeyboxCameraShare(upgradeSignaling: Bool) async {
+        guard phase == .listening, joinedPlatform == .xhh, !shareBusy, let connID = connectionID else { return }
+        let accountUID = currentUserID
+        shareOpID &+= 1
+        let opID = shareOpID
+        shareBusy = true
+        defer { if self.shareOpID == opID { self.shareBusy = false } }
+
+        // 1. Check / request camera permission
+        let auth = AVCaptureDevice.authorizationStatus(for: .video)
+        if auth == .notDetermined {
+            let granted = await AVCaptureDevice.requestAccess(for: .video)
+            guard phase == .listening, connectionID == connID, currentUserID == accountUID, self.shareOpID == opID else { return }
+            guard granted else {
+                error = "请在系统设置中允许 VoiceDesk 使用相机"
+                return
+            }
+        } else if auth != .authorized {
+            error = "请在系统设置中允许 VoiceDesk 使用相机"
+            return
+        }
+
+        // 2. Stop any prior local share cleanly (including any armed broadcast)
+        broadcastAuthorization = nil
+        broadcastServer.stopListening()
+        if localShareMode != .none {
+            await stopHeyboxLocalShare(stopExtension: true)
+            guard phase == .listening, connectionID == connID, currentUserID == accountUID, self.shareOpID == opID else { return }
+        }
+
+        do {
+            if upgradeSignaling && !signalingInChannel {
+                try await ensureHeyboxSignalingForShare(
+                    expectedConnID: connID,
+                    expectedUserID: accountUID,
+                    expectedOpID: opID
+                )
+            }
+            guard phase == .listening, connectionID == connID, currentUserID == accountUID, self.shareOpID == opID else { return }
+            if invisible {
+                try media.becomeVisible()
+                invisible = false
+            }
+            try media.startHeyboxScreenPublish(quality: shareQuality, includeAudio: false)
+
+            shareConfigLock.lock()
+            activeShareGeneration &+= 1
+            let camGen = activeShareGeneration
+            activeShareSource = .camera
+            lastReportedShareDimW = 0
+            lastReportedShareDimH = 0
+            lastReportedShareFPS = 0
+            shareConfigLock.unlock()
+
+            let startResult: Result<Bool, Error> = await withCheckedContinuation { continuation in
+                cameraCapturer.start(
+                    position: cameraPosition,
+                    quality: shareQuality,
+                    orientationMode: cameraOrientationMode,
+                    mirrorFrontOutput: cameraMirrored,
+                    generation: camGen
+                ) { res in
+                    continuation.resume(returning: res)
+                }
+            }
+            // Only tear down if this operation is still the owner of camGen; never stop a newer share after leave/rejoin.
+            guard phase == .listening, connectionID == connID, currentUserID == accountUID, self.shareOpID == opID else {
+                shareConfigLock.lock()
+                let stillOwnsGen = (activeShareGeneration == camGen && activeShareSource == .camera)
+                if stillOwnsGen {
+                    activeShareGeneration &+= 1
+                    activeShareSource = .none
+                }
+                shareConfigLock.unlock()
+                if stillOwnsGen {
+                    cameraCapturer.stop()
+                    media.stopHeyboxScreenPublish()
+                }
+                return
+            }
+            switch startResult {
+            case .success(let hasTorch):
+                cameraTorchAvailable = hasTorch
+                cameraTorchOn = false
+                shareLifetimeID &+= 1
+                localShareMode = .camera
+                sharePausedReason = nil
+                shareResolutionText = shareQuality.label
+                notice = "已开始黑盒相机共享"
+                scheduleHeyboxScreenShareAnnounce(connID: connID, lifetimeID: shareLifetimeID)
+            case .failure(let err):
+                shareConfigLock.lock()
+                if activeShareGeneration == camGen && activeShareSource == .camera {
+                    activeShareGeneration &+= 1
+                    activeShareSource = .none
+                }
+                shareConfigLock.unlock()
+                media.stopHeyboxScreenPublish()
+                error = err.localizedDescription
+            }
+        } catch {
+            if !(error is CancellationError) {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    func prepareHeyboxScreenBroadcast(upgradeSignaling: Bool) async {
+        guard phase == .listening, joinedPlatform == .xhh, !shareBusy, let connID = connectionID else { return }
+        let accountUID = currentUserID
+        shareOpID &+= 1
+        let opID = shareOpID
+        shareBusy = true
+        defer { if self.shareOpID == opID { self.shareBusy = false } }
+
+        if localShareMode == .camera {
+            await stopHeyboxLocalShare(stopExtension: false)
+            guard phase == .listening, connectionID == connID, currentUserID == accountUID, self.shareOpID == opID else { return }
+        }
+
+        // Defer becomeVisible() and signaling upgrade until ReplayKit actually connects so cancelling leaves stealth intact.
+        switch broadcastServer.startListening(ttlSeconds: 90) {
+        case .success:
+            broadcastAuthorization = BroadcastAuthorization(
+                connectionID: connID,
+                expiresAt: Date().addingTimeInterval(90),
+                upgradeSignalingOnConnect: upgradeSignaling
+            )
+            showBroadcastSheet = true
+        case .failure(let err):
+            error = err.localizedDescription
+        }
+    }
+
+    func stopHeyboxLocalShare(stopExtension: Bool = true, preservePendingIPCGen: Bool = false) async {
+        // Immediately invalidate active source & generation so no in-flight frames can enter RTC.
+        shareConfigLock.lock()
+        activeShareGeneration &+= 1
+        activeShareSource = .none
+        activeBroadcastIPCGen = 0
+        lastReportedShareDimW = 0
+        lastReportedShareDimH = 0
+        lastReportedShareFPS = 0
+        shareConfigLock.unlock()
+
+        if !preservePendingIPCGen {
+            pendingBroadcastIPCGen = 0
+        }
+        broadcastAuthorization = nil
+        broadcastServer.stopListening()
+        cameraCapturer.stop()
+        if stopExtension {
+            broadcastServer.stopActiveBroadcast()
+        }
+        media.stopHeyboxScreenPublish()
+
+        localShareMode = .none
+        cameraTorchAvailable = false
+        cameraTorchOn = false
+        sharePausedReason = nil
+        shareResolutionText = nil
+
+        shareLifetimeID &+= 1
+        shareAnnounceSeq &+= 1
+        let prevTask = shareAnnounceTask
+        let needsEnd = heyboxShareSignaled || heyboxShareAttempted
+        heyboxShareSignaled = false
+        heyboxShareAttempted = false
+        let sessionID = credentials?.session_id ?? ""
+
+        let endTask = Task { @MainActor in
+            await prevTask?.value
+            if needsEnd && !sessionID.isEmpty {
+                await Signal.screenShareEnd(session: sessionID)
+            }
+        }
+        shareAnnounceTask = endTask
+        await endTask.value
+    }
+
+    private func tearDownHeyboxLocalShareOnLeave() {
+        shareOpID &+= 1
+        shareBusy = false
+        shareLifetimeID &+= 1
+        shareAnnounceSeq &+= 1
+        shareAnnounceTask = nil
+        broadcastAuthorization = nil
+        pendingBroadcastIPCGen = 0
+
+        shareConfigLock.lock()
+        activeShareGeneration &+= 1
+        activeShareSource = .none
+        activeBroadcastIPCGen = 0
+        lastReportedShareDimW = 0
+        lastReportedShareDimH = 0
+        lastReportedShareFPS = 0
+        shareConfigLock.unlock()
+
+        cameraCapturer.stop()
+        broadcastServer.stopServer()
+        media.stopHeyboxScreenPublish()
+
+        localShareMode = .none
+        cameraTorchAvailable = false
+        cameraTorchOn = false
+        sharePausedReason = nil
+        shareResolutionText = nil
+        showBroadcastSheet = false
+        pendingStealthShareKind = nil
+        heyboxShareSignaled = false
+        heyboxShareAttempted = false
+    }
+
+    func switchShareCamera() {
+        guard localShareMode == .camera else { return }
+        let next: AVCaptureDevice.Position = (cameraPosition == .back) ? .front : .back
+        cameraCapturer.switchCamera(to: next) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self, self.localShareMode == .camera else { return }
+                switch result {
+                case .success(let hasTorch):
+                    self.cameraPosition = next
+                    self.cameraTorchAvailable = hasTorch
+                    self.cameraTorchOn = false
+                case .failure(let err):
+                    self.error = err.localizedDescription
+                }
+            }
+        }
+    }
+
+    func toggleShareMirror() {
+        cameraMirrored.toggle()
+        cameraCapturer.setMirrorFrontOutput(cameraMirrored)
+    }
+
+    func toggleShareTorch() {
+        guard localShareMode == .camera, cameraTorchAvailable else { return }
+        let want = !cameraTorchOn
+        cameraCapturer.setTorch(want) { [weak self] actual in
+            Task { @MainActor [weak self] in
+                self?.cameraTorchOn = actual
+            }
+        }
+    }
+
+    func setCameraOrientationMode(_ mode: CameraOrientationMode) {
+        cameraOrientationMode = mode
+        cameraCapturer.setOrientationMode(mode)
+    }
+
+    func setShareQuality(_ quality: HeyboxShareQuality) {
+        guard shareQuality != quality else { return }
+        shareQuality = quality
+        shareConfigLock.lock()
+        lastReportedShareDimW = 0
+        lastReportedShareDimH = 0
+        lastReportedShareFPS = 0
+        shareConfigLock.unlock()
+        if localShareMode == .camera {
+            cameraCapturer.updateQuality(quality)
+            shareResolutionText = quality.label
+        } else if localShareMode == .screen {
+            broadcastServer.updateConfig(quality.broadcastConfig(shareAudio: shareAudioEnabled))
+            shareResolutionText = quality.label
+        }
+        if localShareMode != .none && signalingInChannel, let connID = connectionID {
+            scheduleHeyboxScreenShareAnnounce(connID: connID, lifetimeID: shareLifetimeID)
+        }
+    }
+
+    func setShareAudioEnabled(_ enabled: Bool) {
+        guard shareAudioEnabled != enabled else { return }
+        shareAudioEnabled = enabled
+        if localShareMode == .screen {
+            broadcastServer.updateConfig(shareQuality.broadcastConfig(shareAudio: enabled))
+            media.updateHeyboxScreenAudioPublish(enabled)
+        }
     }
 }

@@ -485,6 +485,8 @@ enum Signal {
         var message_id: String? = nil
         var reference_id: String? = nil
         var timestamp_ms: Int64? = nil
+        var resolution: Int64? = nil
+        var frame_rate: Int64? = nil
     }
 
     private struct Reply<T: Decodable>: Decodable {
@@ -591,6 +593,20 @@ enum Signal {
     static func leave(_ session: String) async {
         guard !session.isEmpty else { return }
         _ = try? await call(Request(action: "leave", session: session), as: Bool.self)
+    }
+
+    static func screenShareStart(session: String, cookie: String, resolution: Int, frameRate: Int) async throws {
+        guard !session.isEmpty else { throw VoiceError("请先在共享频道保留房间信令") }
+        _ = try await call(
+            Request(action: "screen_share_start", cookie: cookie, session: session,
+                    resolution: Int64(resolution), frame_rate: Int64(frameRate)),
+            as: Bool.self
+        )
+    }
+
+    static func screenShareEnd(session: String) async {
+        guard !session.isEmpty else { return }
+        _ = try? await call(Request(action: "screen_share_end", session: session), as: Bool.self)
     }
 
     // MARK: - OOPZ

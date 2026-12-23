@@ -1,4 +1,6 @@
 import AgoraRtcKit
+import CoreMedia
+import CoreVideo
 import TXLiteAVSDK_TRTC
 import UIKit
 import VolcEngineRTC
@@ -157,12 +159,19 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     private var sessionToken = UUID()
 
     // VolcEngine RTC (Heybox)
-    private var engine: ByteRTCEngine?
-    private var room: ByteRTCRoom?
+    private var engine: ByteRTCEngineEx?
+    private var room: ByteRTCRoomEx?
     private var volcLocalUser = ""
     private var voiceTracks: [String: String] = [:]
     private var screenAudio: [String: String] = [:]
     private var subscribedAudio = Set<String>()
+    private let screenPublishLock = NSLock()
+    private var localScreenPublished = false
+    private var localScreenAudioPublished = false
+    private var lastScreenEncWidth = 0
+    private var lastScreenEncHeight = 0
+    private var lastScreenEncFPS = 0
+    private var lastScreenEncBitrate = 0
 
     // Agora RTC (OOPZ)
     private var agoraEngine: AgoraRtcEngineKit?
@@ -256,6 +265,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     var changed: () -> Void = {}
     var joined: () -> Void = {}
     var micStopped: () -> Void = {}
+    var screenShareStopped: (String) -> Void = { _ in }
+    var screenAudioStopped: (String) -> Void = { _ in }
     var failed: (Int, String) -> Void = { _, _ in }
     var warning: (String) -> Void = { _ in }
 
@@ -722,14 +733,31 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         let config = ByteRTCEngineConfig()
         config.appID = c.app_id
         config.parameters = [:]
-        engine = ByteRTCEngine.createRTCEngine(config, delegate: self)
-        guard let engine, let target = engine.createRTCRoom(c.channel_id) else {
+        engine = ByteRTCEngineEx.createRTCEngineEx(config, delegate: self)
+        guard let engine, let target = engine.createRTCRoomEx(c.channel_id) else {
+            if engine != nil { ByteRTCEngineEx.destroyRTCVideoEx() }
+            engine = nil
             throw VoiceError("无法创建 RTC 房间")
         }
         if let mode = ByteRTCAnsMode(rawValue: ansLevel.rawValue) {
             _ = engine.setAnsMode(mode)
         }
         _ = engine.setCaptureVolume(Int32(micGain))
+
+        // Route mic audio strictly to Main stream and external screen audio strictly to Screen stream.
+        let mainAudio = ByteRTCAudioContentTypeConfig()
+        mainAudio.hasMic = true
+        mainAudio.hasMediaPlayer = false
+        mainAudio.hasScreenAudio = false
+        _ = engine.setAudioContentType(.main, config: mainAudio)
+
+        let screenAudioCfg = ByteRTCAudioContentTypeConfig()
+        screenAudioCfg.hasMic = false
+        screenAudioCfg.hasMediaPlayer = false
+        screenAudioCfg.hasScreenAudio = true
+        _ = engine.setAudioContentType(.screen, config: screenAudioCfg)
+        _ = engine.setScreenAudioSourceType(.external)
+
         let propConfig = ByteRTCAudioPropertiesConfig()
         propConfig.interval = 100
         propConfig.enableVad = true
@@ -829,6 +857,149 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         if activeProvider == .volc {
             guard room?.setUserVisibility(true) == 0 else { throw VoiceError("频道未允许切换到发言状态") }
         }
+    }
+
+    // MARK: - Heybox Local Screen Share Publishing (VolcEngineRTC Ex Screen Stream)
+
+    func startHeyboxScreenPublish(quality: HeyboxShareQuality, includeAudio: Bool) throws {
+        guard activeProvider == .volc, let engine, let room else {
+            throw VoiceError("仅黑盒语音频道支持本地屏幕共享")
+        }
+        let srcCfg = ByteRTCVideoSourceConfig()
+        srcCfg.sourceType = .external
+        srcCfg.contentCategory = .screen
+        let srcRC = engine.setVideoSource(.screen, videoSourceConfig: srcCfg)
+        guard srcRC == 0 else {
+            throw VoiceError("配置外部共享视频源失败（RTC \(srcRC)）")
+        }
+
+        let enc = ByteRTCVideoEncoderConfig()
+        enc.width = quality.shortEdge
+        enc.height = quality.longEdge
+        enc.frameRate = quality.fps
+        enc.maxBitrate = quality.maxBitrateKbps
+        enc.encoderPreference = .maintainFramerate
+        let encRC = engine.setVideoEncoderConfig(.screen, config: [enc])
+        guard encRC == 0 else {
+            throw VoiceError("配置共享视频编码失败（RTC \(encRC)）")
+        }
+
+        let mediaType: ByteRTCMediaStreamType = includeAudio ? .both : .video
+        let pubRC = room.publishStream(.screen, mediaStreamType: mediaType)
+        guard pubRC == 0 else {
+            throw VoiceError("发布黑盒屏幕共享流失败（RTC \(pubRC)）")
+        }
+
+        screenPublishLock.lock()
+        localScreenPublished = true
+        localScreenAudioPublished = includeAudio
+        lastScreenEncWidth = quality.shortEdge
+        lastScreenEncHeight = quality.longEdge
+        lastScreenEncFPS = quality.fps
+        lastScreenEncBitrate = quality.maxBitrateKbps
+        screenPublishLock.unlock()
+    }
+
+    func updateHeyboxScreenAudioPublish(_ includeAudio: Bool) {
+        guard activeProvider == .volc, let room else { return }
+        screenPublishLock.lock()
+        let active = localScreenPublished
+        let prevAudio = localScreenAudioPublished
+        screenPublishLock.unlock()
+        guard active, prevAudio != includeAudio else { return }
+
+        let rc: Int32 = includeAudio
+            ? room.publishStream(.screen, mediaStreamType: .audio)
+            : room.unpublishStream(.screen, mediaStreamType: .audio)
+        if rc == 0 {
+            screenPublishLock.lock()
+            localScreenAudioPublished = includeAudio
+            screenPublishLock.unlock()
+        }
+    }
+
+    func stopHeyboxScreenPublish() {
+        screenPublishLock.lock()
+        let wasPublished = localScreenPublished || localScreenAudioPublished
+        localScreenPublished = false
+        localScreenAudioPublished = false
+        lastScreenEncWidth = 0
+        lastScreenEncHeight = 0
+        lastScreenEncFPS = 0
+        lastScreenEncBitrate = 0
+        let activeRoom = room
+        screenPublishLock.unlock()
+
+        if wasPublished, activeProvider == .volc, let activeRoom {
+            // Explicitly unpublish both video and audio on .screen so no audio track can linger.
+            _ = activeRoom.unpublishStream(.screen, mediaStreamType: .both)
+        }
+    }
+
+    func pushExternalScreenVideoFrame(_ pixelBuffer: CVPixelBuffer, timestamp: CMTime,
+                                      quality: HeyboxShareQuality, rotationDegrees: UInt16 = 0) {
+        let srcW = CVPixelBufferGetWidth(pixelBuffer)
+        let srcH = CVPixelBufferGetHeight(pixelBuffer)
+        guard srcW >= 2, srcH >= 2 else { return }
+
+        let target = BroadcastOrientation.scaledEvenDimensions(
+            width: srcW,
+            height: srcH,
+            maxLongEdge: quality.longEdge,
+            maxShortEdge: quality.shortEdge
+        )
+
+        screenPublishLock.lock()
+        defer { screenPublishLock.unlock() }
+        guard localScreenPublished, activeProvider == .volc, let activeEngine = engine else {
+            return
+        }
+        let needsEncoderUpdate = (lastScreenEncWidth != target.width ||
+                                  lastScreenEncHeight != target.height ||
+                                  lastScreenEncFPS != quality.fps ||
+                                  lastScreenEncBitrate != quality.maxBitrateKbps)
+        if needsEncoderUpdate {
+            let enc = ByteRTCVideoEncoderConfig()
+            enc.width = target.width
+            enc.height = target.height
+            enc.frameRate = quality.fps
+            enc.maxBitrate = quality.maxBitrateKbps
+            enc.encoderPreference = .maintainFramerate
+            // Only commit cached dimensions when SDK accepts reconfiguration so failures retry cleanly.
+            if activeEngine.setVideoEncoderConfig(.screen, config: [enc]) == 0 {
+                lastScreenEncWidth = target.width
+                lastScreenEncHeight = target.height
+                lastScreenEncFPS = quality.fps
+                lastScreenEncBitrate = quality.maxBitrateKbps
+            }
+        }
+
+        let frame = ByteRTCVideoFrameData()
+        frame.bufferType = ByteRTCVideoBufferType(rawValue: 1)! // CVPixelBuffer
+        frame.pixelFormat = ByteRTCVideoPixelFormat(rawValue: 2)! // NV12
+        frame.contentType = ByteRTCVideoContentType(rawValue: 0)! // NormalFrame
+        frame.timestamp = timestamp
+        frame.width = Int32(srcW)
+        frame.height = Int32(srcH)
+        frame.cvpixelbuffer = pixelBuffer
+        frame.rotation = ByteRTCVideoRotation(rawValue: Int(rotationDegrees)) ?? ByteRTCVideoRotation(rawValue: 0)!
+        _ = activeEngine.pushExternalVideoFrame(.screen, videoFrame: frame)
+    }
+
+    func pushExternalScreenAudioFrame(_ pcmData: Data) {
+        guard pcmData.count == 480 * 2 * 2 else { return }
+        screenPublishLock.lock()
+        defer { screenPublishLock.unlock() }
+        guard localScreenPublished, localScreenAudioPublished, activeProvider == .volc, let activeEngine = engine else {
+            return
+        }
+
+        let frame = ByteRTCAudioFrame()
+        frame.buffer = pcmData
+        frame.samples = 480
+        frame.channel = .stereo
+        frame.sampleRate = ByteRTCAudioSampleRate(rawValue: 48000)!
+        _ = activeEngine.pushScreenAudioFrame(frame)
     }
 
     func microphone(_ enabled: Bool) throws {
@@ -1444,6 +1615,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         gateCloseTimer = nil
 
         // Volc teardown
+        stopHeyboxScreenPublish()
         room?.delegate = nil
         if let old = selected, activeProvider == .volc {
             _ = engine?.setRemoteVideoCanvas(old, withCanvas: nil)
@@ -1453,7 +1625,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         _ = room?.leave()
         room?.destroy()
         room = nil
-        if engine != nil { ByteRTCEngine.destroyRTCEngine() }
+        if engine != nil { ByteRTCEngineEx.destroyRTCVideoEx() }
         engine = nil
 
         // Agora teardown
@@ -1660,9 +1832,35 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         }
     }
 
+    func rtcRoom(_ rtcRoom: ByteRTCRoom, onVideoPublishStateChanged streamId: String,
+                 info: ByteRTCStreamInfo, state: ByteRTCPublishState, reason: ByteRTCPublishStateChangeReason) {
+        guard (info.isScreen || info.streamIndex == 1), state.rawValue == 1, reason.rawValue >= 2 else { return }
+        receive(rtcRoom) { media in
+            media.screenPublishLock.lock()
+            let wasActive = media.localScreenPublished
+            media.localScreenPublished = false
+            media.screenPublishLock.unlock()
+            if wasActive {
+                media.screenShareStopped("频道停止了屏幕共享发布（\(reason.rawValue)）")
+            }
+        }
+    }
+
     func rtcRoom(_ rtcRoom: ByteRTCRoom, onAudioPublishStateChanged streamId: String,
                  info: ByteRTCStreamInfo, state: ByteRTCPublishState, reason: ByteRTCPublishStateChangeReason) {
         guard state.rawValue == 1, reason.rawValue >= 2 else { return }
+        if info.isScreen || info.streamIndex == 1 {
+            receive(rtcRoom) { media in
+                media.screenPublishLock.lock()
+                let wasAudio = media.localScreenAudioPublished
+                media.localScreenAudioPublished = false
+                media.screenPublishLock.unlock()
+                if wasAudio {
+                    media.screenAudioStopped("频道停止了共享音频发布（\(reason.rawValue)）")
+                }
+            }
+            return
+        }
         receive(rtcRoom) { media in
             media.gateCloseTimer?.cancel()
             media.gateCloseTimer = nil
