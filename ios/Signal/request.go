@@ -15,6 +15,7 @@ type mobileRequest struct {
 	Room         string   `json:"room"`
 	Rooms        []string `json:"rooms"`
 	Channel      string   `json:"channel"`
+	ChannelType  int64    `json:"channel_type"`
 	Session      string `json:"session"`
 	RTCOnly      bool   `json:"rtc_only"`
 	RequireEmpty bool   `json:"require_empty"`
@@ -53,6 +54,14 @@ func mobileCall(req mobileRequest) (any, error) {
 		return fetchAccountRooms(ctx, req.Cookie)
 	case "channels":
 		return discoverRoom(ctx, req.Cookie, req.Room)
+	case "heybox_room_snapshot":
+		return discoverHeyboxRoomSnapshot(ctx, req.Cookie, req.Room)
+	case "heybox_chat_messages":
+		return fetchHeyboxChatMessages(ctx, req.Cookie, req.Room, req.Channel, req.BeforeID, req.Size)
+	case "heybox_chat_send":
+		return sendHeyboxChatMessage(ctx, req.Cookie, req.Room, req.Channel, req.ChannelType, req.Content, req.ReferenceID)
+	case "heybox_chat_revoke":
+		return true, revokeHeyboxChatMessage(ctx, req.Cookie, req.Room, req.Channel, req.MessageID)
 	case "profile":
 		rooms := append([]string(nil), req.Rooms...)
 		if req.Room != "" {

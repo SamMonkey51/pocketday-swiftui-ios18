@@ -360,3 +360,201 @@ struct VDAvatarStack: View {
         }
     }
 }
+
+struct VDChatImagePreviewItem: Identifiable {
+    let id = UUID()
+    let url: String
+    let image: UIImage?
+}
+
+struct VDChatImageView: View {
+    let urlString: String
+    let declaredWidth: Int64?
+    let declaredHeight: Int64?
+    var isSticker: Bool = false
+    var onOpen: ((UIImage?) -> Void)? = nil
+
+    @State private var loadedImage: UIImage?
+    @State private var loadedKey: String = ""
+    @State private var failed = false
+    @State private var retryNonce = 0
+
+    private var displaySize: CGSize {
+        let maxW: CGFloat = isSticker ? 128 : 240
+        let maxH: CGFloat = isSticker ? 128 : 280
+        let minSide: CGFloat = isSticker ? 64 : 88
+
+        var rawW = CGFloat(declaredWidth ?? 0)
+        var rawH = CGFloat(declaredHeight ?? 0)
+        if let img = displayedImage, img.size.width > 0, img.size.height > 0 {
+            rawW = img.size.width
+            rawH = img.size.height
+        }
+        guard rawW > 0, rawH > 0 else {
+            return CGSize(width: isSticker ? 108 : 180, height: isSticker ? 108 : 135)
+        }
+        let scale = min(maxW / rawW, maxH / rawH, 1.0)
+        let w = max(minSide, min(maxW, (rawW * scale).rounded()))
+        let h = max(minSide, min(maxH, (rawH * scale).rounded()))
+        return CGSize(width: w, height: h)
+    }
+
+    private var canonicalKey: String {
+        VDAvatarCache.canonicalKey(for: urlString)
+    }
+
+    private var displayedImage: UIImage? {
+        let key = canonicalKey
+        if !key.isEmpty, let cached = VDAvatarCache.shared.cachedImage(forKey: key) {
+            return cached
+        }
+        if !key.isEmpty && loadedKey == key {
+            return loadedImage
+        }
+        return nil
+    }
+
+    var body: some View {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = canonicalKey
+        let img = displayedImage
+        let sz = displaySize
+        let loadToken = "\(img != nil ? key : trimmed)#\(retryNonce)"
+        let radius: CGFloat = isSticker ? 8 : 12
+
+        Group {
+            if let img {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: sz.width, height: sz.height)
+                    .background(isSticker ? Color.clear : VDTheme.input.opacity(0.6))
+                    .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .strokeBorder(isSticker ? Color.clear : VDTheme.border, lineWidth: 0.8)
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onOpen?(img)
+                    }
+            } else if failed {
+                Button {
+                    failed = false
+                    retryNonce += 1
+                } label: {
+                    VStack(spacing: 6) {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .font(.title3)
+                            .foregroundStyle(VDTheme.textSecondary)
+                        Text("图片加载失败 · 点击重试")
+                            .font(.caption2)
+                            .foregroundStyle(VDTheme.textSecondary)
+                    }
+                    .frame(width: sz.width, height: min(sz.height, 110))
+                    .background(VDTheme.input, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .strokeBorder(VDTheme.border, lineWidth: 0.8)
+                    )
+                }
+                .buttonStyle(.plain)
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(VDTheme.input)
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                .frame(width: sz.width, height: sz.height)
+                .overlay(
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .strokeBorder(VDTheme.border, lineWidth: 0.8)
+                )
+            }
+        }
+        .task(id: loadToken) {
+            guard !trimmed.isEmpty, !key.isEmpty else {
+                failed = true
+                return
+            }
+            if let cached = VDAvatarCache.shared.cachedImage(forKey: key) {
+                loadedImage = cached
+                loadedKey = key
+                failed = false
+                return
+            }
+            if let fetched = await VDAvatarCache.shared.load(urlString: trimmed, canonicalKey: key) {
+                loadedImage = fetched
+                loadedKey = key
+                failed = false
+            } else {
+                failed = true
+            }
+        }
+    }
+}
+
+struct VDImagePreviewSheet: View {
+    let item: VDChatImagePreviewItem
+    @Environment(\.dismiss) private var dismiss
+    @State private var image: UIImage?
+    @State private var scale: CGFloat = 1.0
+    @State private var lastScale: CGFloat = 1.0
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let img = image ?? item.image {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFit()
+                    .scaleEffect(scale)
+                    .gesture(
+                        MagnificationGesture()
+                            .onChanged { value in
+                                scale = min(max(lastScale * value, 1.0), 4.0)
+                            }
+                            .onEnded { _ in
+                                lastScale = scale
+                            }
+                    )
+                    .onTapGesture(count: 2) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            if scale > 1.05 {
+                                scale = 1.0
+                                lastScale = 1.0
+                            } else {
+                                scale = 2.2
+                                lastScale = 2.2
+                            }
+                        }
+                    }
+                    .padding(12)
+            } else {
+                ProgressView()
+                    .tint(.white)
+            }
+
+            VStack {
+                HStack {
+                    Spacer()
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(14)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer()
+            }
+        }
+        .task {
+            if item.image == nil {
+                let key = VDAvatarCache.canonicalKey(for: item.url)
+                image = await VDAvatarCache.shared.load(urlString: item.url, canonicalKey: key)
+            }
+        }
+    }
+}

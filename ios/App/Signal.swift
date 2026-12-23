@@ -48,6 +48,7 @@ struct VoiceChannel: Decodable, Sendable, Identifiable, Equatable {
     let members: [Member]?
     var hasPassword: Bool = false
     var groupID: String? = nil
+    var channelType: Int = 0
 
     struct Member: Decodable, Sendable, Equatable {
         let user_id: String
@@ -80,16 +81,28 @@ struct VoiceChannel: Decodable, Sendable, Identifiable, Equatable {
     var id: String { channel_id }
 
     private enum CodingKeys: String, CodingKey {
-        case channel_id, name, count, members
+        case channel_id, name, count, members, channel_type, group_id
     }
 
-    init(channel_id: String, name: String, count: Int, members: [Member]?, hasPassword: Bool = false, groupID: String? = nil) {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        channel_id = try c.decode(String.self, forKey: .channel_id)
+        name = try c.decode(String.self, forKey: .name)
+        count = try c.decodeIfPresent(Int.self, forKey: .count) ?? 0
+        members = try c.decodeIfPresent([Member].self, forKey: .members)
+        channelType = try c.decodeIfPresent(Int.self, forKey: .channel_type) ?? 0
+        groupID = try c.decodeIfPresent(String.self, forKey: .group_id)
+        hasPassword = false
+    }
+
+    init(channel_id: String, name: String, count: Int, members: [Member]?, hasPassword: Bool = false, groupID: String? = nil, channelType: Int = 0) {
         self.channel_id = channel_id
         self.name = name
         self.count = count
         self.members = members
         self.hasPassword = hasPassword
         self.groupID = groupID
+        self.channelType = channelType
     }
 }
 
@@ -256,17 +269,101 @@ struct OopzArea: Decodable, Sendable {
     }
 }
 
-struct OopzChannelGroup: Decodable, Sendable, Identifiable, Equatable {
+struct ChannelGroup: Decodable, Sendable, Identifiable, Equatable {
     let group_id: String
     let name: String
     let sort: Int64?
     var id: String { group_id }
 }
 
+typealias OopzChannelGroup = ChannelGroup
+
+struct HeyboxRoomSnapshot: Decodable, Sendable {
+    let room_id: String
+    let groups: [ChannelGroup]?
+    let voice_channels: [VoiceChannel]?
+    let text_channels: [VoiceChannel]?
+}
+
+struct ChatImage: Decodable, Sendable, Equatable, Identifiable {
+    let url: String
+    let width: Int64?
+    let height: Int64?
+    var id: String { url }
+}
+
+typealias OopzChatImage = ChatImage
+
+struct ChatMessage: Decodable, Sendable, Identifiable, Equatable {
+    let msg_id: String
+    let im_seq: String?
+    let room_id: String
+    let channel_id: String
+    let channel_type: Int?
+    let msg_type: Int?
+    let user_id: String
+    let nickname: String?
+    let avatar: String?
+    let msg: String
+    let send_time_ms: Int64
+    let is_revoke: Bool
+    let is_sticker: Bool?
+    let reply_id: String?
+    let reply_nickname: String?
+    let reply_msg: String?
+    let imgs: [ChatImage]?
+    let emojis: [String: String]?
+    let file_url: String?
+    let file_name: String?
+    let file_size: Int64?
+    let file_size_text: String?
+
+    var id: String {
+        if !msg_id.isEmpty { return msg_id }
+        if let seq = im_seq, !seq.isEmpty { return seq }
+        return "\(send_time_ms)-\(user_id)-\(msg.hashValue)"
+    }
+
+    var paginationCursor: String {
+        if let seq = im_seq, !seq.isEmpty { return seq }
+        return msg_id
+    }
+
+    var replyCursor: String {
+        if let seq = im_seq, !seq.isEmpty { return seq }
+        return msg_id
+    }
+
+    var displayName: String {
+        if let n = nickname, !n.isEmpty { return n }
+        return user_id.isEmpty ? "成员" : user_id
+    }
+
+    var formattedFileSize: String? {
+        if let text = file_size_text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text
+        }
+        guard let sz = file_size, sz > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: sz, countStyle: .file)
+    }
+}
+
+struct HeyboxChatMessagesResult: Decodable, Sendable {
+    let room_id: String
+    let channel_id: String
+    let messages: [ChatMessage]?
+}
+
+struct HeyboxChatSendResult: Decodable, Sendable {
+    let msg_id: String
+    let im_seq: String?
+    let heychat_ack_id: String?
+}
+
 struct OopzAreaSnapshot: Decodable, Sendable {
     let area_id: String
     let area_name: String?
-    let groups: [OopzChannelGroup]?
+    let groups: [ChannelGroup]?
     let voice_channels: [OopzChannel]?
     let text_channels: [OopzChannel]?
 }
@@ -291,12 +388,6 @@ struct OopzAreaMembersResult: Decodable, Sendable {
     let members: [OopzAreaMember]?
 }
 
-struct OopzChatImage: Decodable, Sendable, Equatable {
-    let url: String
-    let width: Int64?
-    let height: Int64?
-}
-
 struct OopzChatMessage: Decodable, Sendable, Identifiable, Equatable {
     let msg_id: String
     let area_id: String
@@ -307,10 +398,11 @@ struct OopzChatMessage: Decodable, Sendable, Identifiable, Equatable {
     let msg: String
     let send_time_ms: Int64
     let is_revoke: Bool
+    let is_sticker: Bool?
     let reply_id: String?
     let reply_nickname: String?
     let reply_msg: String?
-    let imgs: [OopzChatImage]?
+    let imgs: [ChatImage]?
     let file_url: String?
     let file_name: String?
     let file_size: Int64?
@@ -319,6 +411,33 @@ struct OopzChatMessage: Decodable, Sendable, Identifiable, Equatable {
     var displayName: String {
         if let n = nickname, !n.isEmpty { return n }
         return user_id
+    }
+
+    func toChatMessage() -> ChatMessage {
+        ChatMessage(
+            msg_id: msg_id,
+            im_seq: msg_id,
+            room_id: area_id,
+            channel_id: channel_id,
+            channel_type: 1,
+            msg_type: (is_sticker == true) ? 7 : nil,
+            user_id: user_id,
+            nickname: nickname,
+            avatar: avatar,
+            msg: msg,
+            send_time_ms: send_time_ms,
+            is_revoke: is_revoke,
+            is_sticker: is_sticker,
+            reply_id: reply_id,
+            reply_nickname: reply_nickname,
+            reply_msg: reply_msg,
+            imgs: imgs,
+            emojis: nil,
+            file_url: file_url,
+            file_name: file_name,
+            file_size: file_size,
+            file_size_text: nil
+        )
     }
 }
 
@@ -459,6 +578,7 @@ enum Signal {
         var room: String? = nil
         var rooms: [String]? = nil
         var channel: String? = nil
+        var channel_type: Int64? = nil
         var session: String? = nil
         var rtc_only: Bool? = nil
         var require_empty: Bool? = nil
@@ -517,6 +637,44 @@ enum Signal {
 
     static func channels(in room: String, cookie: String, priority: TaskPriority = .userInitiated) async throws -> [VoiceChannel] {
         try await call(Request(action: "channels", cookie: cookie, room: room), as: [VoiceChannel].self, priority: priority) ?? []
+    }
+
+    static func heyboxRoomSnapshot(in room: String, cookie: String, priority: TaskPriority = .userInitiated) async throws -> HeyboxRoomSnapshot {
+        guard let value = try await call(
+            Request(action: "heybox_room_snapshot", cookie: cookie, room: room),
+            as: HeyboxRoomSnapshot.self,
+            priority: priority
+        ) else { throw VoiceError("读取黑盒房间频道无响应") }
+        return value
+    }
+
+    static func heyboxChatMessages(room: String, channel: String, cookie: String, beforeSeq: String = "",
+                                   limit: Int64 = 40, priority: TaskPriority = .userInitiated) async throws -> HeyboxChatMessagesResult {
+        guard let value = try await call(
+            Request(action: "heybox_chat_messages", cookie: cookie, room: room, channel: channel,
+                    before_id: beforeSeq.isEmpty ? nil : beforeSeq, size: limit),
+            as: HeyboxChatMessagesResult.self,
+            priority: priority
+        ) else { throw VoiceError("读取黑盒频道消息无响应") }
+        return value
+    }
+
+    static func heyboxChatSend(room: String, channel: String, channelType: Int, cookie: String,
+                               content: String, replyID: String = "") async throws -> HeyboxChatSendResult {
+        guard let value = try await call(
+            Request(action: "heybox_chat_send", cookie: cookie, room: room, channel: channel,
+                    channel_type: Int64(channelType > 0 ? channelType : 1),
+                    content: content, reference_id: replyID.isEmpty ? nil : replyID),
+            as: HeyboxChatSendResult.self
+        ) else { throw VoiceError("发送黑盒消息无响应") }
+        return value
+    }
+
+    static func heyboxChatRevoke(room: String, channel: String, cookie: String, messageID: String) async throws {
+        _ = try await call(
+            Request(action: "heybox_chat_revoke", cookie: cookie, room: room, channel: channel, message_id: messageID),
+            as: Bool.self
+        )
     }
 
     static func profile(cookie: String, rooms: [String]) async throws -> AccountProfile? {

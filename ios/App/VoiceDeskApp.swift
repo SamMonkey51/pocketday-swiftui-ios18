@@ -1724,7 +1724,7 @@ private struct RoomRowCard: View {
     }
 }
 
-private enum OopzAreaSection: String, CaseIterable, Identifiable {
+private enum RoomDetailSection: String, CaseIterable, Identifiable {
     case voice = "语音频道"
     case chat = "文字聊天"
     case members = "域成员"
@@ -1734,10 +1734,18 @@ private enum OopzAreaSection: String, CaseIterable, Identifiable {
 private struct RoomDetailView: View {
     @ObservedObject var store: VoiceStore
     let initialRoom: VoiceRoom
-    @State private var oopzSection: OopzAreaSection = .voice
+    @State private var section: RoomDetailSection = .voice
 
-    private var groupedOopzChannels: [(title: String?, items: [VoiceChannel])] {
-        let groupMap = Dictionary(uniqueKeysWithValues: store.oopzGroups.map { ($0.group_id, $0) })
+    private var availableSections: [RoomDetailSection] {
+        initialRoom.platform == .oopz ? [.voice, .chat, .members] : [.voice, .chat]
+    }
+
+    private var accentColor: Color {
+        initialRoom.platform == .oopz ? VDTheme.accent : VDTheme.mint
+    }
+
+    private var groupedVoiceChannels: [(title: String?, items: [VoiceChannel])] {
+        let groupMap = Dictionary(uniqueKeysWithValues: store.channelGroups.map { ($0.group_id, $0) })
         var buckets: [String: [VoiceChannel]] = [:]
         var ungrouped = [VoiceChannel]()
         for ch in store.channels {
@@ -1751,7 +1759,7 @@ private struct RoomDetailView: View {
         if !ungrouped.isEmpty {
             result.append((nil, ungrouped))
         }
-        for grp in store.oopzGroups {
+        for grp in store.channelGroups {
             if let list = buckets[grp.group_id], !list.isEmpty {
                 result.append((grp.name, list))
             }
@@ -1761,23 +1769,21 @@ private struct RoomDetailView: View {
 
     var body: some View {
         Group {
-            if initialRoom.platform == .oopz && oopzSection == .chat {
+            if section == .chat {
                 VStack(spacing: 0) {
-                    oopzSectionPicker
+                    roomSectionPicker
                         .padding(.horizontal, 16)
                         .padding(.top, 10)
                         .padding(.bottom, 8)
-                    OopzChatSectionView(store: store, areaID: initialRoom.room_id)
+                    RoomChatSectionView(store: store, room: initialRoom, accent: accentColor)
                 }
                 .background(ThemeBackdrop())
             } else {
                 ScrollView {
                     VStack(spacing: 14) {
-                        if initialRoom.platform == .oopz {
-                            oopzSectionPicker
-                        }
+                        roomSectionPicker
 
-                        if initialRoom.platform == .oopz && oopzSection == .members {
+                        if initialRoom.platform == .oopz && section == .members {
                             OopzAreaMembersSectionView(store: store, areaID: initialRoom.room_id)
                         } else {
                             StealthPolicyCard(store: store, platform: initialRoom.platform)
@@ -1801,16 +1807,16 @@ private struct RoomDetailView: View {
                                         .frame(maxWidth: .infinity, alignment: .center)
                                         .padding(.vertical, 20)
                                 }
-                            } else if initialRoom.platform == .oopz && !store.oopzGroups.isEmpty {
-                                ForEach(Array(groupedOopzChannels.enumerated()), id: \.offset) { _, section in
+                            } else if !store.channelGroups.isEmpty {
+                                ForEach(Array(groupedVoiceChannels.enumerated()), id: \.offset) { _, grpSection in
                                     VStack(alignment: .leading, spacing: 10) {
-                                        if let title = section.title, !title.isEmpty {
+                                        if let title = grpSection.title, !title.isEmpty {
                                             Text(title)
                                                 .font(.caption.weight(.semibold))
                                                 .foregroundStyle(VDTheme.textSecondary)
                                                 .padding(.horizontal, 4)
                                         }
-                                        ForEach(section.items) { channel in
+                                        ForEach(grpSection.items) { channel in
                                             ChannelCard(store: store, room: initialRoom, channel: channel)
                                         }
                                     }
@@ -1828,7 +1834,7 @@ private struct RoomDetailView: View {
                 }
                 .background(ThemeBackdrop())
                 .refreshable {
-                    if initialRoom.platform == .oopz && oopzSection == .members {
+                    if initialRoom.platform == .oopz && section == .members {
                         await store.loadOopzAreaMembers(areaID: initialRoom.room_id)
                     } else {
                         await store.open(initialRoom)
@@ -1839,13 +1845,14 @@ private struct RoomDetailView: View {
         .navigationTitle(initialRoom.name)
         .navigationBarTitleDisplayMode(.inline)
         .task(id: initialRoom.id) {
-            if store.room?.id != initialRoom.id || store.channels.isEmpty {
+            section = .voice
+            if store.room?.id != initialRoom.id || (store.channels.isEmpty && store.textChannels.isEmpty) {
                 await store.open(initialRoom)
             }
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if store.phase == .idle && oopzSection == .voice &&
+                if store.phase == .idle && section == .voice &&
                     store.channels.contains(where: { $0.count == 0 && !$0.hasPassword && !store.hasCachedCredential(roomID: initialRoom.room_id, channelID: $0.id, platform: initialRoom.platform) }) {
                     Button {
                         Task { await store.prefetchEmptyChannels() }
@@ -1857,10 +1864,10 @@ private struct RoomDetailView: View {
                 }
                 Button {
                     Task {
-                        if initialRoom.platform == .oopz && oopzSection == .members {
+                        if initialRoom.platform == .oopz && section == .members {
                             await store.loadOopzAreaMembers(areaID: initialRoom.room_id)
-                        } else if initialRoom.platform == .oopz && oopzSection == .chat, let ch = store.activeOopzTextChannel {
-                            await store.loadOopzChatMessages(areaID: initialRoom.room_id, channelID: ch.id)
+                        } else if section == .chat, let ch = store.activeTextChannel {
+                            await store.loadChatMessages(room: initialRoom, channel: ch)
                         } else {
                             await store.open(initialRoom)
                         }
@@ -1868,29 +1875,28 @@ private struct RoomDetailView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .disabled(store.loading || store.oopzAreaMembersLoading || store.oopzChatLoading)
+                .disabled(store.loading || store.oopzAreaMembersLoading || store.chatLoading)
             }
         }
     }
 
-    private var oopzSectionPicker: some View {
+    private var roomSectionPicker: some View {
         HStack(spacing: 6) {
-            ForEach(OopzAreaSection.allCases) { sec in
-                let active = oopzSection == sec
+            ForEach(availableSections) { sec in
+                let active = section == sec
                 let badge: String = {
                     switch sec {
                     case .voice: return store.channels.isEmpty ? "" : " \(store.channels.count)"
-                    case .chat: return store.oopzTextChannels.isEmpty ? "" : " \(store.oopzTextChannels.count)"
+                    case .chat: return store.textChannels.isEmpty ? "" : " \(store.textChannels.count)"
                     case .members: return store.oopzAreaMembers.isEmpty ? "" : " \(store.oopzAreaMembers.filter(\.online).count)"
                     }
                 }()
                 Button {
-                    withAnimation(.easeInOut(duration: 0.16)) { oopzSection = sec }
-                    if sec == .members && store.oopzAreaMembers.isEmpty {
+                    withAnimation(.easeInOut(duration: 0.16)) { section = sec }
+                    if sec == .members && initialRoom.platform == .oopz && store.oopzAreaMembers.isEmpty {
                         Task { await store.loadOopzAreaMembers(areaID: initialRoom.room_id) }
-                    } else if sec == .chat && store.activeOopzTextChannel == nil, let first = store.oopzTextChannels.first {
-                        store.activeOopzTextChannel = first
-                        Task { await store.loadOopzChatMessages(areaID: initialRoom.room_id, channelID: first.id) }
+                    } else if sec == .chat && store.activeTextChannel == nil, let first = store.textChannels.first {
+                        Task { await store.selectTextChannel(first, in: initialRoom) }
                     }
                 } label: {
                     Text(sec.rawValue + badge)
@@ -1898,7 +1904,7 @@ private struct RoomDetailView: View {
                         .foregroundStyle(active ? VDTheme.onAction : VDTheme.textSecondary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
-                        .background(active ? VDTheme.accent : VDTheme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(active ? accentColor : VDTheme.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(active ? Color.clear : VDTheme.border))
                 }
                 .buttonStyle(.plain)
@@ -1998,100 +2004,253 @@ private struct OopzAreaMembersSectionView: View {
     }
 }
 
-private struct OopzChatSectionView: View {
+private struct RoomChatSectionView: View {
     @ObservedObject var store: VoiceStore
-    let areaID: String
+    let room: VoiceRoom
+    let accent: Color
+    @Environment(\.openURL) private var openURL
     @State private var draft = ""
-    @State private var replyTarget: OopzChatMessage?
+    @State private var replyTarget: ChatMessage?
+    @State private var previewItem: VDChatImagePreviewItem?
+    @State private var suppressNextAutoScroll = false
 
-    private static let timeFormatter: DateFormatter = {
+    private static let todayFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm"
         return f
     }()
 
+    private static let thisYearFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
+
+    private static let fullDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+
+    private static let linkDetector: NSDataDetector? = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
+    private var orderedTextChannels: [VoiceChannel] {
+        guard !store.channelGroups.isEmpty else { return store.textChannels }
+        let groupRank = Dictionary(uniqueKeysWithValues: store.channelGroups.enumerated().map { ($0.element.group_id, $0.offset) })
+        return store.textChannels.enumerated().sorted { lhs, rhs in
+            let lr = lhs.element.groupID.flatMap { groupRank[$0] } ?? -1
+            let rr = rhs.element.groupID.flatMap { groupRank[$0] } ?? -1
+            if lr != rr { return lr < rr }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    private func groupName(for channel: VoiceChannel) -> String? {
+        guard let gid = channel.groupID, !gid.isEmpty else { return nil }
+        return store.channelGroups.first(where: { $0.group_id == gid })?.name
+    }
+
+    private func formatTimestamp(_ ms: Int64) -> String {
+        guard ms > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
+        let cal = Calendar.current
+        if cal.isDateInToday(date) {
+            return Self.todayFormatter.string(from: date)
+        }
+        if cal.component(.year, from: date) == cal.component(.year, from: Date()) {
+            return Self.thisYearFormatter.string(from: date)
+        }
+        return Self.fullDateFormatter.string(from: date)
+    }
+
+    private func linkedAttributedText(_ text: String) -> AttributedString {
+        var attr = AttributedString(text)
+        guard let detector = Self.linkDetector else { return attr }
+        let ns = text as NSString
+        let matches = detector.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length))
+        for match in matches {
+            guard let url = match.url,
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let swiftRange = Range(match.range, in: text),
+                  let attrRange = Range(swiftRange, in: attr) else { continue }
+            attr[attrRange].link = url
+            attr[attrRange].foregroundColor = accent
+            attr[attrRange].underlineStyle = .single
+        }
+        return attr
+    }
+
+    private var selfUserID: String {
+        room.platform == .oopz ? (store.oopzAuth?.uid ?? "") : store.currentUserID
+    }
+
     var body: some View {
+        let channels = orderedTextChannels
+        let activeID = store.activeTextChannel?.id ?? ""
+
         VStack(spacing: 0) {
-            if store.oopzTextChannels.isEmpty {
-                VStack(spacing: 8) {
+            if store.loading && channels.isEmpty {
+                VStack(spacing: 10) {
+                    Spacer()
+                    ProgressView("正在读取文字频道...")
+                    Spacer()
+                }
+            } else if channels.isEmpty {
+                VStack(spacing: 12) {
                     Spacer()
                     Image(systemName: "number")
                         .font(.title2)
                         .foregroundStyle(VDTheme.textSecondary)
-                    Text("此 Oopz 域暂无文字频道")
+                    Text(room.platform == .oopz ? "此 Oopz 域暂无文字频道" : "该黑盒房间暂无文字频道")
                         .font(.subheadline)
                         .foregroundStyle(VDTheme.textSecondary)
+                    Button {
+                        Task { await store.open(room) }
+                    } label: {
+                        Label("重新加载", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(VDTheme.onAction)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                     Spacer()
                 }
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(store.oopzTextChannels) { ch in
-                            let active = store.activeOopzTextChannel?.id == ch.id
-                            Button {
-                                store.activeOopzTextChannel = ch
-                                replyTarget = nil
-                                Task { await store.loadOopzChatMessages(areaID: areaID, channelID: ch.id) }
-                            } label: {
-                                Label(ch.name, systemImage: "number")
-                                    .font(.caption.weight(.semibold))
+                ScrollViewReader { chProxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(channels) { ch in
+                                let active = activeID == ch.id
+                                Button {
+                                    replyTarget = nil
+                                    Task { await store.selectTextChannel(ch, in: room) }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: ch.channelType == 2 ? "megaphone.fill" : "number")
+                                            .font(.caption2.weight(.bold))
+                                        Text(ch.name)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                    }
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
                                     .foregroundStyle(active ? VDTheme.onAction : VDTheme.textPrimary)
-                                    .background(active ? VDTheme.accent : VDTheme.card, in: Capsule())
+                                    .background(active ? accent : VDTheme.card, in: Capsule())
                                     .overlay(Capsule().strokeBorder(active ? Color.clear : VDTheme.border))
+                                }
+                                .buttonStyle(.plain)
+                                .id(ch.id)
                             }
-                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                    }
+                    .onChange(of: activeID) { _, newID in
+                        if !newID.isEmpty {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                chProxy.scrollTo(newID, anchor: .center)
+                            }
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
                 }
 
                 Divider().overlay(VDTheme.border)
 
+                if let err = store.chatError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(VDTheme.danger)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(VDTheme.danger)
+                            .lineLimit(2)
+                        Spacer()
+                        if let ch = store.activeTextChannel {
+                            Button("重试") {
+                                Task { await store.loadChatMessages(room: room, channel: ch) }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(accent)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(VDTheme.dangerSoft)
+                }
+
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 12) {
-                            if let oldest = store.oopzChatMessages.first, let ch = store.activeOopzTextChannel {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            if store.chatHasMore, let oldest = store.chatMessages.first, let ch = store.activeTextChannel {
                                 Button {
-                                    Task { await store.loadOopzChatMessages(areaID: areaID, channelID: ch.id, beforeID: oldest.msg_id) }
+                                    suppressNextAutoScroll = true
+                                    Task {
+                                        await store.loadChatMessages(room: room, channel: ch, beforeCursor: oldest.paginationCursor)
+                                    }
                                 } label: {
-                                    Text(store.oopzChatLoading ? "加载中..." : "加载更早消息")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(VDTheme.accent)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 6)
+                                    HStack(spacing: 6) {
+                                        if store.chatLoading {
+                                            ProgressView().controlSize(.small)
+                                        }
+                                        Text(store.chatLoading ? "加载更早消息..." : "加载更早消息")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(accent)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(VDTheme.card.opacity(0.8), in: Capsule())
+                                    .overlay(Capsule().strokeBorder(VDTheme.border))
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(store.oopzChatLoading)
+                                .disabled(store.chatLoading)
                             }
 
-                            if store.oopzChatLoading && store.oopzChatMessages.isEmpty {
+                            if store.chatLoading && store.chatMessages.isEmpty {
                                 ProgressView("正在加载聊天记录...")
                                     .frame(maxWidth: .infinity)
-                                    .padding(.top, 40)
-                            } else if store.oopzChatMessages.isEmpty {
-                                Text("暂无频道消息")
-                                    .font(.subheadline)
-                                    .foregroundStyle(VDTheme.textSecondary)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.top, 40)
+                                    .padding(.top, 48)
+                            } else if store.chatMessages.isEmpty {
+                                VStack(spacing: 6) {
+                                    Image(systemName: "bubble.left.and.bubble.right")
+                                        .font(.title3)
+                                        .foregroundStyle(VDTheme.textSecondary.opacity(0.75))
+                                    Text("暂无频道消息")
+                                        .font(.subheadline)
+                                        .foregroundStyle(VDTheme.textSecondary)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.top, 48)
                             } else {
-                                ForEach(store.oopzChatMessages) { msg in
+                                ForEach(store.chatMessages) { msg in
                                     chatRow(msg)
-                                        .id(msg.msg_id)
+                                        .id(msg.id)
                                 }
                             }
+
+                            Color.clear
+                                .frame(height: 1)
+                                .id("chat-bottom-anchor")
                         }
-                        .padding(16)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
                     }
-                    .onChange(of: store.oopzChatMessages.last?.msg_id) { _, lastID in
-                        if let lastID {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo(lastID, anchor: .bottom)
-                            }
+                    .scrollDismissesKeyboard(.interactively)
+                    .onChange(of: store.chatMessages.last?.id, initial: true) { _, lastID in
+                        guard lastID != nil else { return }
+                        if suppressNextAutoScroll {
+                            suppressNextAutoScroll = false
+                            return
                         }
+                        DispatchQueue.main.async {
+                            proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: activeID) { _, _ in
+                        suppressNextAutoScroll = false
                     }
                 }
 
@@ -2102,8 +2261,8 @@ private struct OopzChatSectionView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "arrowshape.turn.up.left.fill")
                                 .font(.caption2)
-                                .foregroundStyle(VDTheme.accent)
-                            Text("回复 \(reply.displayName)：\(reply.msg.isEmpty ? "[附件]" : reply.msg)")
+                                .foregroundStyle(accent)
+                            Text("回复 \(reply.displayName)：\(replyPreviewText(reply))")
                                 .font(.caption)
                                 .foregroundStyle(VDTheme.textSecondary)
                                 .lineLimit(1)
@@ -2120,25 +2279,26 @@ private struct OopzChatSectionView: View {
                     }
 
                     HStack(spacing: 8) {
-                        TextField("发送到 #\(store.activeOopzTextChannel?.name ?? "文字频道")", text: $draft)
+                        TextField("发送到 #\(store.activeTextChannel?.name ?? "文字频道")", text: $draft, axis: .vertical)
+                            .lineLimit(1...4)
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
+                            .padding(.vertical, 9)
                             .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(VDTheme.border))
 
                         Button {
-                            guard let ch = store.activeOopzTextChannel else { return }
+                            guard let ch = store.activeTextChannel else { return }
                             let text = draft
-                            let rid = replyTarget?.msg_id ?? ""
+                            let rid = replyTarget?.replyCursor ?? ""
                             Task {
-                                if await store.sendOopzChatMessage(areaID: areaID, channelID: ch.id, content: text, replyID: rid) {
+                                if await store.sendChatMessage(room: room, channel: ch, content: text, replyID: rid) {
                                     draft = ""
                                     replyTarget = nil
                                 }
                             }
                         } label: {
                             Group {
-                                if store.oopzChatSending {
+                                if store.chatSending {
                                     ProgressView().controlSize(.small).tint(VDTheme.onAction)
                                 } else {
                                     Image(systemName: "paperplane.fill")
@@ -2147,10 +2307,10 @@ private struct OopzChatSectionView: View {
                             }
                             .foregroundStyle(VDTheme.onAction)
                             .frame(width: 40, height: 40)
-                            .background(VDTheme.accent, in: Circle())
+                            .background(accent, in: Circle())
                         }
                         .buttonStyle(.plain)
-                        .disabled(store.oopzChatSending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(store.chatSending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
@@ -2159,42 +2319,71 @@ private struct OopzChatSectionView: View {
                 .padding(.bottom, store.phase != .idle ? 68 : 0)
             }
         }
-        .task(id: store.oopzTextChannels.first?.id) {
-            if store.activeOopzTextChannel == nil, let first = store.oopzTextChannels.first {
-                store.activeOopzTextChannel = first
-                await store.loadOopzChatMessages(areaID: areaID, channelID: first.id)
+        .fullScreenCover(item: $previewItem) { item in
+            VDImagePreviewSheet(item: item)
+        }
+        .task(id: "\(room.id)#\(channels.first?.id ?? "")") {
+            if store.activeTextChannel == nil || !channels.contains(where: { $0.id == store.activeTextChannel?.id }),
+               let first = channels.first {
+                await store.selectTextChannel(first, in: room)
+            }
+        }
+        .task(id: "\(room.id)/\(activeID)") {
+            guard let ch = store.activeTextChannel else { return }
+            if store.chatMessages.isEmpty && !store.chatLoading {
+                await store.loadChatMessages(room: room, channel: ch)
+            }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                guard store.activeTextChannel?.id == ch.id, store.room?.id == room.id else { return }
+                await store.loadChatMessages(room: room, channel: ch, silent: true)
             }
         }
     }
 
-    private func chatRow(_ msg: OopzChatMessage) -> some View {
-        let isMine = store.oopzAuth?.uid == msg.user_id
-        let timeText = msg.send_time_ms > 0
-            ? Self.timeFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(msg.send_time_ms) / 1000.0))
-            : ""
+    private func replyPreviewText(_ msg: ChatMessage) -> String {
+        if msg.is_revoke { return "消息已撤回" }
+        let trimmed = msg.msg.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if let imgs = msg.imgs, !imgs.isEmpty { return msg.is_sticker == true ? "[表情]" : "[图片]" }
+        if let fname = msg.file_name, !fname.isEmpty { return "[文件] \(fname)" }
+        return "[附件]"
+    }
+
+    private func chatRow(_ msg: ChatMessage) -> some View {
+        let isMine = !selfUserID.isEmpty && selfUserID == msg.user_id
+        let timeText = formatTimestamp(msg.send_time_ms)
         return HStack(alignment: .top, spacing: 10) {
             VDAvatar(address: msg.avatar, name: msg.displayName, size: 34)
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
                     Text(msg.displayName)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(isMine ? VDTheme.mint : VDTheme.textPrimary)
+                        .foregroundStyle(isMine ? accent : VDTheme.textPrimary)
+                        .lineLimit(1)
                     if !timeText.isEmpty {
                         Text(timeText)
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(VDTheme.textSecondary)
                     }
+                    Spacer(minLength: 0)
                 }
+
                 if let rmsg = msg.reply_msg, !rmsg.isEmpty {
-                    HStack(spacing: 4) {
-                        RoundedRectangle(cornerRadius: 1).fill(VDTheme.accent).frame(width: 2)
-                        Text("\(msg.reply_nickname ?? "消息")：\(rmsg)")
+                    HStack(spacing: 6) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(accent)
+                            .frame(width: 2.5)
+                        Text("\(msg.reply_nickname?.isEmpty == false ? msg.reply_nickname! : "引用")：\(rmsg)")
                             .font(.caption2)
                             .foregroundStyle(VDTheme.textSecondary)
-                            .lineLimit(1)
+                            .lineLimit(2)
                     }
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(VDTheme.input.opacity(0.8), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
+
                 if msg.is_revoke {
                     Text("消息已撤回")
                         .font(.caption)
@@ -2202,28 +2391,74 @@ private struct OopzChatSectionView: View {
                         .foregroundStyle(VDTheme.textSecondary)
                 } else {
                     if !msg.msg.isEmpty {
-                        Text(msg.msg)
+                        Text(linkedAttributedText(msg.msg))
                             .font(.subheadline)
                             .foregroundStyle(VDTheme.textPrimary)
+                            .tint(accent)
+                            .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     }
                     if let imgs = msg.imgs, !imgs.isEmpty {
-                        ForEach(imgs, id: \.url) { img in
-                            VDAvatar(address: img.url, name: "图", size: 160, cornerRadius: 10)
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(imgs) { img in
+                                VDChatImageView(
+                                    urlString: img.url,
+                                    declaredWidth: img.width,
+                                    declaredHeight: img.height,
+                                    isSticker: msg.is_sticker == true || msg.msg_type == 7
+                                ) { loaded in
+                                    previewItem = VDChatImagePreviewItem(url: img.url, image: loaded)
+                                }
+                            }
                         }
                     }
                     if let fname = msg.file_name, !fname.isEmpty {
-                        HStack(spacing: 6) {
-                            Image(systemName: "doc.fill").foregroundStyle(VDTheme.accent)
-                            Text(fname).font(.caption).foregroundStyle(VDTheme.textPrimary).lineLimit(1)
+                        Button {
+                            if let raw = msg.file_url, let url = URL(string: raw) {
+                                openURL(url)
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "doc.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(accent)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(fname)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(VDTheme.textPrimary)
+                                        .lineLimit(1)
+                                    if let sz = msg.formattedFileSize {
+                                        Text(sz)
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(VDTheme.textSecondary)
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                                if msg.file_url != nil {
+                                    Image(systemName: "arrow.up.right.square")
+                                        .font(.caption)
+                                        .foregroundStyle(VDTheme.textSecondary)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(VDTheme.border))
                         }
-                        .padding(8)
-                        .background(VDTheme.input, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .buttonStyle(.plain)
+                        .disabled(msg.file_url == nil)
                     }
                 }
             }
             Spacer(minLength: 0)
         }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background(VDTheme.card.opacity(0.92), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(VDTheme.border, lineWidth: 0.7)
+        )
         .contextMenu {
             if !msg.is_revoke {
                 Button {
@@ -2241,7 +2476,7 @@ private struct OopzChatSectionView: View {
                 }
                 if isMine {
                     Button(role: .destructive) {
-                        Task { await store.recallOopzChatMessage(msg) }
+                        Task { await store.recallChatMessage(room: room, message: msg) }
                     } label: {
                         Label("撤回消息", systemImage: "arrow.uturn.backward")
                     }
@@ -3116,7 +3351,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.8.0")
+                            Text("v0.8.1")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }

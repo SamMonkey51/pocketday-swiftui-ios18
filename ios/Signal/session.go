@@ -22,10 +22,12 @@ type roomOption struct {
 }
 
 type channelOption struct {
-	ChannelID string         `json:"channel_id"`
-	Name      string         `json:"name"`
-	Count     int            `json:"count"`
-	Members   []memberOption `json:"members"`
+	ChannelID   string         `json:"channel_id"`
+	Name        string         `json:"name"`
+	ChannelType int            `json:"channel_type,omitempty"`
+	GroupID     string         `json:"group_id,omitempty"`
+	Count       int            `json:"count"`
+	Members     []memberOption `json:"members"`
 }
 
 type memberOption struct {
@@ -349,10 +351,11 @@ func audioChannelOptions(result map[string]any) []channelOption {
 	options := make([]channelOption, 0)
 	for _, raw := range channels {
 		channel, _ := raw.(map[string]any)
-		if intValue(channel, "channel_type") != 0 {
+		chType := intValue(channel, "channel_type")
+		if chType != 0 && chType != 4 {
 			continue
 		}
-		id := stringValue(channel, "channel_id")
+		id := idStringValue(channel, "channel_id")
 		if id == "" {
 			continue
 		}
@@ -377,8 +380,12 @@ func audioChannelOptions(result map[string]any) []channelOption {
 			count = len(members)
 		}
 		options = append(options, channelOption{
-			ChannelID: id, Name: name, Count: count,
-			Members: members,
+			ChannelID:   id,
+			Name:        name,
+			ChannelType: chType,
+			GroupID:     normalizeParentID(channel),
+			Count:       count,
+			Members:     members,
 		})
 	}
 	return options

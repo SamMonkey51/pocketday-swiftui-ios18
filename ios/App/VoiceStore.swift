@@ -69,14 +69,16 @@ final class VoiceStore: ObservableObject {
     @Published private(set) var didLoadOopzAreas = false
     @Published private(set) var oopzRooms = [VoiceRoom]()
     @Published private(set) var oopzManualRooms = [VoiceRoom]()
-    @Published private(set) var oopzGroups = [OopzChannelGroup]()
-    @Published private(set) var oopzTextChannels = [VoiceChannel]()
+    @Published private(set) var channelGroups = [ChannelGroup]()
+    @Published private(set) var textChannels = [VoiceChannel]()
     @Published private(set) var oopzAreaMembers = [OopzAreaMember]()
     @Published private(set) var oopzAreaMembersLoading = false
-    @Published private(set) var oopzChatMessages = [OopzChatMessage]()
-    @Published private(set) var oopzChatLoading = false
-    @Published private(set) var oopzChatSending = false
-    @Published var activeOopzTextChannel: VoiceChannel?
+    @Published private(set) var chatMessages = [ChatMessage]()
+    @Published private(set) var chatLoading = false
+    @Published private(set) var chatSending = false
+    @Published private(set) var chatHasMore = false
+    @Published private(set) var chatError: String?
+    @Published var activeTextChannel: VoiceChannel?
     @Published private(set) var oopzLoading = false
     @Published private(set) var oopzStealthBusy = false
     @Published private(set) var oopzWatchBusy = false
@@ -287,6 +289,7 @@ final class VoiceStore: ObservableObject {
     private var refreshing = false
     private var lastRefresh = Date.distantPast
     private var profileFetchingUID: String?
+    private var chatGeneration: UInt64 = 0
 
     private var favoritesKey: String? {
         let uid = currentUserID
@@ -609,48 +612,190 @@ final class VoiceStore: ObservableObject {
         }
     }
 
-    func loadOopzChatMessages(areaID: String, channelID: String, beforeID: String = "") async {
-        guard let auth = oopzAuth, !oopzChatLoading else { return }
-        oopzChatLoading = true
-        defer { oopzChatLoading = false }
+    func selectTextChannel(_ channel: VoiceChannel, in targetRoom: VoiceRoom) async {
+        chatGeneration &+= 1
+        activeTextChannel = channel
+        chatMessages = []
+        chatHasMore = false
+        chatError = nil
+        await loadChatMessages(room: targetRoom, channel: channel)
+    }
+
+    func loadChatMessages(room targetRoom: VoiceRoom, channel targetChannel: VoiceChannel,
+                          beforeCursor: String = "", silent: Bool = false) async {
+        if silent {
+            if chatLoading { return }
+        } else {
+            if chatLoading && !beforeCursor.isEmpty { return }
+        }
+        let gen = chatGeneration
+        let isInitialOrRefresh = beforeCursor.isEmpty
+        if !silent {
+            chatLoading = true
+            if isInitialOrRefresh { chatError = nil }
+        }
+        defer {
+            if !silent { chatLoading = false }
+        }
         do {
-            let res = try await Signal.oopzChatMessages(auth: auth, areaID: areaID, channelID: channelID, beforeID: beforeID, size: 40)
-            guard oopzAuth?.uid == auth.uid, activeOopzTextChannel?.id == channelID else { return }
-            let incoming = res.messages ?? []
-            if beforeID.isEmpty {
-                oopzChatMessages = incoming
+            let incoming: [ChatMessage]
+            if targetRoom.platform == .oopz {
+                guard let auth = oopzAuth else {
+                    if !silent { chatError = "请先登录 Oopz 账号" }
+                    return
+                }
+                let res = try await Signal.oopzChatMessages(
+                    auth: auth,
+                    areaID: targetRoom.room_id,
+                    channelID: targetChannel.id,
+                    beforeID: beforeCursor,
+                    size: 40,
+                    priority: silent ? .utility : .userInitiated
+                )
+                guard oopzAuth?.uid == auth.uid else { return }
+                incoming = (res.messages ?? []).map { $0.toChatMessage() }
             } else {
-                let existingIDs = Set(oopzChatMessages.map(\.msg_id))
-                let prepended = incoming.filter { !existingIDs.contains($0.msg_id) }
-                oopzChatMessages = prepended + oopzChatMessages
+                let trimmedCookie = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedCookie.isEmpty else {
+                    if !silent { chatError = "请先登录小黑盒账号" }
+                    return
+                }
+                let res = try await Signal.heyboxChatMessages(
+                    room: targetRoom.room_id,
+                    channel: targetChannel.id,
+                    cookie: trimmedCookie,
+                    beforeSeq: beforeCursor,
+                    limit: 40,
+                    priority: silent ? .utility : .userInitiated
+                )
+                guard cookie.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedCookie else { return }
+                incoming = res.messages ?? []
+            }
+
+            guard chatGeneration == gen,
+                  room?.id == targetRoom.id,
+                  activeTextChannel?.id == targetChannel.id else { return }
+
+            chatError = nil
+            if isInitialOrRefresh {
+                if silent && !chatMessages.isEmpty {
+                    let merged = mergeLiveChatMessages(existing: chatMessages, incoming: incoming)
+                    if merged != chatMessages {
+                        chatMessages = merged
+                    }
+                } else {
+                    if chatMessages != incoming {
+                        chatMessages = incoming
+                    }
+                    chatHasMore = incoming.count >= 40
+                }
+            } else {
+                let existingIDs = Set(chatMessages.map(\.id))
+                let prepended = incoming.filter { !existingIDs.contains($0.id) }
+                if !prepended.isEmpty {
+                    chatMessages = prepended + chatMessages
+                }
+                chatHasMore = incoming.count >= 40 && !prepended.isEmpty
             }
         } catch {
-            self.error = "读取 Oopz 聊天消息失败：\(error.localizedDescription)"
+            guard chatGeneration == gen,
+                  room?.id == targetRoom.id,
+                  activeTextChannel?.id == targetChannel.id else { return }
+            if !silent {
+                chatError = "读取频道消息失败：\(error.localizedDescription)"
+            }
         }
     }
 
-    func sendOopzChatMessage(areaID: String, channelID: String, content: String, replyID: String = "") async -> Bool {
-        guard let auth = oopzAuth, !oopzChatSending else { return false }
+    private func mergeLiveChatMessages(existing: [ChatMessage], incoming: [ChatMessage]) -> [ChatMessage] {
+        guard !incoming.isEmpty else { return existing }
+        var byID = Dictionary(uniqueKeysWithValues: incoming.map { ($0.id, $0) })
+        var result = [ChatMessage]()
+        result.reserveCapacity(existing.count + incoming.count)
+        for old in existing {
+            if let updated = byID.removeValue(forKey: old.id) {
+                result.append(updated)
+            } else {
+                result.append(old)
+            }
+        }
+        // Append genuinely newer messages in incoming chronological order.
+        for item in incoming where byID[item.id] != nil {
+            result.append(item)
+            byID.removeValue(forKey: item.id)
+        }
+        return result
+    }
+
+    func sendChatMessage(room targetRoom: VoiceRoom, channel targetChannel: VoiceChannel,
+                         content: String, replyID: String = "") async -> Bool {
+        guard !chatSending else { return false }
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        oopzChatSending = true
-        defer { oopzChatSending = false }
+        chatSending = true
+        defer { chatSending = false }
         do {
-            _ = try await Signal.oopzChatSend(auth: auth, areaID: areaID, channelID: channelID, content: trimmed, replyID: replyID)
-            await loadOopzChatMessages(areaID: areaID, channelID: channelID)
+            if targetRoom.platform == .oopz {
+                guard let auth = oopzAuth else {
+                    error = "请先登录 Oopz 账号"
+                    return false
+                }
+                _ = try await Signal.oopzChatSend(
+                    auth: auth,
+                    areaID: targetRoom.room_id,
+                    channelID: targetChannel.id,
+                    content: trimmed,
+                    replyID: replyID
+                )
+            } else {
+                let trimmedCookie = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedCookie.isEmpty else {
+                    error = "请先登录小黑盒账号"
+                    return false
+                }
+                _ = try await Signal.heyboxChatSend(
+                    room: targetRoom.room_id,
+                    channel: targetChannel.id,
+                    channelType: targetChannel.channelType > 0 ? targetChannel.channelType : 1,
+                    cookie: trimmedCookie,
+                    content: trimmed,
+                    replyID: replyID
+                )
+            }
+            await loadChatMessages(room: targetRoom, channel: targetChannel, silent: true)
             return true
         } catch {
-            self.error = "发送 Oopz 消息失败：\(error.localizedDescription)"
+            self.error = "发送消息失败：\(error.localizedDescription)"
             return false
         }
     }
 
-    func recallOopzChatMessage(_ msg: OopzChatMessage) async {
-        guard let auth = oopzAuth else { return }
+    func recallChatMessage(room targetRoom: VoiceRoom, message msg: ChatMessage) async {
         do {
-            try await Signal.oopzChatRecall(auth: auth, areaID: msg.area_id, channelID: msg.channel_id,
-                                            messageID: msg.msg_id, timestampMS: msg.send_time_ms)
-            await loadOopzChatMessages(areaID: msg.area_id, channelID: msg.channel_id)
+            if targetRoom.platform == .oopz {
+                guard let auth = oopzAuth else { return }
+                try await Signal.oopzChatRecall(
+                    auth: auth,
+                    areaID: msg.room_id.isEmpty ? targetRoom.room_id : msg.room_id,
+                    channelID: msg.channel_id,
+                    messageID: msg.msg_id,
+                    timestampMS: msg.send_time_ms
+                )
+            } else {
+                let trimmedCookie = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedCookie.isEmpty else { return }
+                let revokeID = msg.msg_id.isEmpty ? (msg.im_seq ?? "") : msg.msg_id
+                try await Signal.heyboxChatRevoke(
+                    room: msg.room_id.isEmpty ? targetRoom.room_id : msg.room_id,
+                    channel: msg.channel_id,
+                    cookie: trimmedCookie,
+                    messageID: revokeID
+                )
+            }
+            if let ch = activeTextChannel, ch.id == msg.channel_id {
+                await loadChatMessages(room: targetRoom, channel: ch, silent: true)
+            }
+            notice = "已撤回消息"
         } catch {
             self.error = "撤回消息失败：\(error.localizedDescription)"
         }
@@ -917,8 +1062,8 @@ final class VoiceStore: ObservableObject {
                         let updatedText = (snap.text_channels ?? []).map { $0.toVoiceChannel() }
                         guard oopzAuth?.uid == activeOopzUID, room?.id == selectedRoom.id, !loading, connectionID == connID else { return }
                         if channels != updated { channels = updated }
-                        if oopzGroups != updatedGroups { oopzGroups = updatedGroups }
-                        if oopzTextChannels != updatedText { oopzTextChannels = updatedText }
+                        if channelGroups != updatedGroups { channelGroups = updatedGroups }
+                        if textChannels != updatedText { textChannels = updatedText }
                         updateOopzRoomSummary(areaID: selectedRoom.room_id, voiceChannels: updated)
                         registerOopzMemberAliases(from: updated)
                         if let current = channel, selectedRoom.id == joinedRoomID {
@@ -932,9 +1077,14 @@ final class VoiceStore: ObservableObject {
                         if rosterStale { rosterStale = false }
                     }
                 } else if didLoadRooms {
-                    let updated = try await Signal.channels(in: selectedRoom.room_id, cookie: account.trimmingCharacters(in: .whitespacesAndNewlines), priority: .utility)
+                    let snap = try await Signal.heyboxRoomSnapshot(in: selectedRoom.room_id, cookie: account.trimmingCharacters(in: .whitespacesAndNewlines), priority: .utility)
+                    let updated = snap.voice_channels ?? []
+                    let updatedGroups = snap.groups ?? []
+                    let updatedText = snap.text_channels ?? []
                     guard cookie == account, room?.id == selectedRoom.id, !loading, connectionID == connID else { return }
                     if channels != updated { channels = updated }
+                    if channelGroups != updatedGroups { channelGroups = updatedGroups }
+                    if textChannels != updatedText { textChannels = updatedText }
                     if let current = channel, selectedRoom.id == joinedRoomID {
                         if let match = updated.first(where: { $0.id == current.id }) {
                             if channel != match { channel = match }
@@ -1107,28 +1257,47 @@ final class VoiceStore: ObservableObject {
         guard !loading else { return }
         loading = true
         defer { loading = false }
+        let sameRoom = (room?.id == choice.id)
+        let prevTextChannelID = sameRoom ? activeTextChannel?.id : nil
         rosterStale = false
         room = choice
-        channels = []
-        oopzGroups = []
-        oopzTextChannels = []
-        oopzAreaMembers = []
-        oopzChatMessages = []
-        activeOopzTextChannel = nil
+        if !sameRoom {
+            chatGeneration &+= 1
+            channels = []
+            channelGroups = []
+            textChannels = []
+            oopzAreaMembers = []
+            chatMessages = []
+            chatHasMore = false
+            chatError = nil
+            activeTextChannel = nil
+        }
         refreshLocalTickets()
         do {
             if choice.platform == .oopz {
                 guard let auth = oopzAuth else { throw VoiceError("请先登录 Oopz 账号") }
                 let snap = try await Signal.oopzAreaSnapshot(auth: auth, areaID: choice.room_id)
                 let voice = (snap.voice_channels ?? []).map { $0.toVoiceChannel() }
+                let texts = (snap.text_channels ?? []).map { $0.toVoiceChannel() }
                 channels = voice
-                oopzGroups = snap.groups ?? []
-                oopzTextChannels = (snap.text_channels ?? []).map { $0.toVoiceChannel() }
+                channelGroups = snap.groups ?? []
+                textChannels = texts
+                if let prevID = prevTextChannelID, let kept = texts.first(where: { $0.id == prevID }) {
+                    activeTextChannel = kept
+                }
                 updateOopzRoomSummary(areaID: choice.room_id, voiceChannels: voice)
                 registerOopzMemberAliases(from: voice)
                 Task { await self.loadOopzAreaMembers(areaID: choice.room_id) }
             } else {
-                channels = try await Signal.channels(in: choice.room_id, cookie: cookie.trimmingCharacters(in: .whitespacesAndNewlines))
+                let snap = try await Signal.heyboxRoomSnapshot(in: choice.room_id, cookie: cookie.trimmingCharacters(in: .whitespacesAndNewlines))
+                let voice = snap.voice_channels ?? []
+                let texts = snap.text_channels ?? []
+                channels = voice
+                channelGroups = snap.groups ?? []
+                textChannels = texts
+                if let prevID = prevTextChannelID, let kept = texts.first(where: { $0.id == prevID }) {
+                    activeTextChannel = kept
+                }
                 if hasRemoteConfigured && remoteStatus == nil {
                     Task { await self.refreshRemoteStatus() }
                 }
@@ -1512,9 +1681,9 @@ final class VoiceStore: ObservableObject {
                     if room?.id == "oopz:" + areaID {
                         if channels != voice { channels = voice }
                         let groups = snap.groups ?? []
-                        if oopzGroups != groups { oopzGroups = groups }
+                        if channelGroups != groups { channelGroups = groups }
                         let texts = (snap.text_channels ?? []).map { $0.toVoiceChannel() }
-                        if oopzTextChannels != texts { oopzTextChannels = texts }
+                        if textChannels != texts { textChannels = texts }
                     }
                 }
             }

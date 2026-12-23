@@ -204,6 +204,7 @@ type oopzChatMessage struct {
 	Msg           string          `json:"msg"`
 	SendTimeMS    int64           `json:"send_time_ms"`
 	IsRevoke      bool            `json:"is_revoke"`
+	IsSticker     bool            `json:"is_sticker,omitempty"`
 	ReplyID       string          `json:"reply_id,omitempty"`
 	ReplyNickname string          `json:"reply_nickname,omitempty"`
 	ReplyMsg      string          `json:"reply_msg,omitempty"`
@@ -1446,7 +1447,7 @@ func oopzNormalizeChannelType(raw map[string]any) string {
 		switch s {
 		case "0", "2", "AUDIO", "VOICE":
 			return "VOICE"
-		case "1", "TEXT":
+		case "1", "TEXT", "CHAT", "GIM", "NOTICE", "ANNOUNCEMENT":
 			return "TEXT"
 		default:
 			if s != "" {
@@ -1648,7 +1649,21 @@ func fetchOopzAreaSnapshot(ctx context.Context, auth oopzAuth, areaID string) (o
 		}
 		for _, gkey := range []string{"groups", "channelGroups", "categories"} {
 			if garr := oopzFirstSlice(obj, gkey); len(garr) > 0 {
-				parseArray(garr)
+				for idx, item := range garr {
+					m, _ := item.(map[string]any)
+					if m == nil {
+						continue
+					}
+					gid := oopzFirstString(m, "group_id", "groupId", "id")
+					gname := oopzFirstString(m, "name", "groupName", "group_name", "title")
+					gsort := oopzFirstInt64(m, int64(idx), "sort", "order", "index")
+					addGroup(oopzChannelGroup{GroupID: gid, Name: gname, Sort: gsort})
+					for _, child := range oopzFirstSlice(m, "channels", "children", "list") {
+						if cm, ok := child.(map[string]any); ok {
+							addCh(parseOopzChannelObj(cm, gid))
+						}
+					}
+				}
 			}
 		}
 		for _, ckey := range []string{"channels", "list", "items"} {
@@ -1981,6 +1996,113 @@ func oopzIsImageAttachment(attType, name, rawURL string) bool {
 	return false
 }
 
+func oopzIsEphemeralAuthQueryKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "sign", "q-signature", "q-sign-time", "q-key-time", "q-ak",
+		"q-sign-algorithm", "q-header-list", "q-url-param-list",
+		"x-cos-security-token", "auth_key", "expires", "e", "t":
+		return true
+	}
+	return false
+}
+
+func oopzCanonicalMediaIdentity(rawURL string) string {
+	s := strings.TrimSpace(rawURL)
+	if h := strings.IndexByte(s, '#'); h >= 0 {
+		s = s[:h]
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return s
+	}
+	out := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Hostname()) + u.Path
+	if u.RawQuery != "" {
+		parts := strings.Split(u.RawQuery, "&")
+		kept := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if p == "" {
+				continue
+			}
+			k := p
+			if eq := strings.IndexByte(p, '='); eq >= 0 {
+				k = p[:eq]
+			}
+			if oopzIsEphemeralAuthQueryKey(k) {
+				continue
+			}
+			kept = append(kept, p)
+		}
+		if len(kept) > 0 {
+			out += "?" + strings.Join(kept, "&")
+		}
+	}
+	return out
+}
+
+func oopzImagePriority(attType string) int {
+	switch strings.ToUpper(strings.TrimSpace(attType)) {
+	case "RAWIMAGE":
+		return 4
+	case "IMAGE", "STICKER":
+		return 3
+	case "PREVIEWIMAGE":
+		return 2
+	case "THUMBIMAGE":
+		return 1
+	default:
+		return 2
+	}
+}
+
+func oopzStripInlineImageMarkdown(text string, imagePaths map[string]bool) string {
+	if text == "" || len(imagePaths) == 0 {
+		return strings.TrimSpace(text)
+	}
+	limit := len(text)
+	if limit > 65536 {
+		limit = 65536
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	for i := 0; i < limit; {
+		if text[i] == '!' && i+1 < limit && text[i+1] == '[' {
+			br := strings.Index(text[i+2:limit], "](")
+			if br >= 0 && br <= 256 {
+				alt := text[i+2 : i+2+br]
+				if !strings.ContainsAny(alt, "]\r\n") {
+					urlStart := i + 2 + br + 2
+					endP := strings.IndexByte(text[urlStart:limit], ')')
+					if endP >= 0 && endP <= 1024 {
+						target := strings.TrimSpace(text[urlStart : urlStart+endP])
+						if q := strings.IndexAny(target, "?#"); q >= 0 {
+							target = target[:q]
+						}
+						norm := target
+						if norm != "" && norm[0] != '/' &&
+							!strings.HasPrefix(norm, "http://") && !strings.HasPrefix(norm, "https://") {
+							norm = "/" + norm
+						}
+						if imagePaths[norm] {
+							i = urlStart + endP + 1
+							continue
+						}
+						if u, err := url.Parse(target); err == nil && u.Path != "" && imagePaths[u.Path] {
+							i = urlStart + endP + 1
+							continue
+						}
+					}
+				}
+			}
+		}
+		out.WriteByte(text[i])
+		i++
+	}
+	if limit < len(text) {
+		out.WriteString(text[limit:])
+	}
+	return strings.TrimSpace(out.String())
+}
+
 func parseOopzChatMessage(areaID, channelID string, raw map[string]any) oopzChatMessage {
 	m := oopzChatMessage{
 		AreaID:    areaID,
@@ -2010,10 +2132,21 @@ func parseOopzChatMessage(areaID, channelID string, raw map[string]any) oopzChat
 	m.SendTimeMS = oopzNormalizeTimestampMS(oopzFirstInt64(raw, 0, "timestamp", "sendTime", "send_time_ms", "createTime"))
 	m.IsRevoke = oopzFirstBool(raw, false, "recall", "recalled", "isRecall", "is_revoke")
 	m.ReplyID = oopzFirstString(raw, "referenceMessageId", "reference_message_id", "replyId", "reply_id")
+	msgTypeUpper := strings.ToUpper(oopzFirstString(raw, "type", "messageType", "message_type"))
+	isSticker := msgTypeUpper == "STICKER"
 	content := oopzFirstString(raw, "content", "msg", "text")
 
 	if !m.IsRevoke {
-		seenImg := make(map[string]bool)
+		type imgCandidate struct {
+			img  oopzChatImage
+			prio int
+		}
+		deduped := make([]imgCandidate, 0)
+		idxByURL := make(map[string]int)
+		idxByKey := make(map[string]int)
+		idxByHash := make(map[string]int)
+		imgPaths := make(map[string]bool)
+
 		handleAtt := func(att map[string]any, defaultType string) {
 			if att == nil {
 				return
@@ -2030,14 +2163,62 @@ func parseOopzChatMessage(areaID, channelID string, raw map[string]any) oopzChat
 			w := max(int64(0), oopzFirstInt64(att, 0, "width", "w"))
 			h := max(int64(0), oopzFirstInt64(att, 0, "height", "h"))
 			fsize := max(int64(0), oopzFirstInt64(att, 0, "fileSize", "file_size", "size"))
+			fileKey := strings.TrimSpace(oopzFirstString(att, "fileKey", "file_key", "file"))
+			if fileKey != "" && fileKey[0] != '/' {
+				fileKey = "/" + fileKey
+			}
+			hashKey := strings.TrimSpace(oopzFirstString(att, "hash", "md5"))
+
 			if oopzIsImageAttachment(aType, dispName, u) {
-				key := u
-				if q := strings.IndexByte(key, '?'); q >= 0 {
-					key = key[:q]
+				if strings.EqualFold(aType, "STICKER") {
+					isSticker = true
 				}
-				if !seenImg[key] {
-					seenImg[key] = true
-					m.Images = append(m.Images, oopzChatImage{URL: u, Width: w, Height: h})
+				if fileKey != "" {
+					imgPaths[fileKey] = true
+				}
+				if parsed, err := url.Parse(u); err == nil && parsed.Path != "" {
+					imgPaths[parsed.Path] = true
+				}
+				urlKey := oopzCanonicalMediaIdentity(u)
+				matchIdx := -1
+				if urlKey != "" {
+					if idx, ok := idxByURL[urlKey]; ok {
+						matchIdx = idx
+					}
+				}
+				if matchIdx < 0 && fileKey != "" {
+					if idx, ok := idxByKey[fileKey]; ok {
+						matchIdx = idx
+					}
+				}
+				if matchIdx < 0 && hashKey != "" {
+					if idx, ok := idxByHash[hashKey]; ok {
+						matchIdx = idx
+					}
+				}
+				cand := imgCandidate{
+					img:  oopzChatImage{URL: u, Width: w, Height: h},
+					prio: oopzImagePriority(aType),
+				}
+				if matchIdx < 0 {
+					matchIdx = len(deduped)
+					deduped = append(deduped, cand)
+				} else {
+					prev := deduped[matchIdx]
+					prevArea := float64(prev.img.Width) * float64(prev.img.Height)
+					candArea := float64(cand.img.Width) * float64(cand.img.Height)
+					if cand.prio > prev.prio || (cand.prio == prev.prio && candArea > prevArea) {
+						deduped[matchIdx] = cand
+					}
+				}
+				if urlKey != "" {
+					idxByURL[urlKey] = matchIdx
+				}
+				if fileKey != "" {
+					idxByKey[fileKey] = matchIdx
+				}
+				if hashKey != "" {
+					idxByHash[hashKey] = matchIdx
 				}
 			} else if m.FileURL == "" {
 				m.FileURL = u
@@ -2056,15 +2237,21 @@ func parseOopzChatMessage(areaID, channelID string, raw map[string]any) oopzChat
 		for _, sk := range []string{"rawImage", "previewImage", "file", "audio"} {
 			if obj := oopzFirstMap(raw, sk); obj != nil {
 				defType := "File"
-				if sk == "rawImage" || sk == "previewImage" {
-					defType = "IMAGE"
+				if sk == "rawImage" {
+					defType = "RAWIMAGE"
+				} else if sk == "previewImage" {
+					defType = "PREVIEWIMAGE"
 				} else if sk == "audio" {
 					defType = "AUDIO"
 				}
 				handleAtt(obj, defType)
 			}
 		}
-		m.Msg = content
+		for _, item := range deduped {
+			m.Images = append(m.Images, item.img)
+		}
+		m.Msg = oopzStripInlineImageMarkdown(content, imgPaths)
+		m.IsSticker = isSticker && m.Msg == "" && len(m.Images) > 0
 	}
 	return m
 }
