@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 /// Configures kStreamIndexScreen on a real ByteRTCEngineEx (created via createRTCEngineExMulti)
-/// to accept external CVPixelBuffer screen video frames and external screen audio.
+/// to accept external I420 raw-memory screen video frames and external screen audio.
 /// Returns the video-source status code and optionally writes the audio-content status code to outAudioRC.
 int VDVolcExConfigureScreenExternal(ByteRTCEngine * _Nonnull engine, int * _Nullable outAudioRC);
 
@@ -20,11 +20,19 @@ int VDVolcExSetScreenEncoderConfig(ByteRTCEngine * _Nonnull engine,
                                    int frameRate,
                                    int maxBitrateKbps);
 
-/// Pushes an NV12 CVPixelBuffer frame to kStreamIndexScreen via C++ IRTCEngineEx::pushExternalVideoFrame.
+/// Converts a CVPixelBuffer (NV12 / I420 / BGRA) to planar I420 and pushes it via
+/// kVideoBufferTypeRawMemory to kStreamIndexScreen (matching the working desktop pipeline).
 int VDVolcExPushScreenVideoFrame(ByteRTCEngine * _Nonnull engine,
                                  CVPixelBufferRef _Nonnull pixelBuffer,
                                  CMTime timestamp,
                                  int rotationDegrees);
+
+/// Re-pushes the most recently converted I420 screen frame with a fresh monotonic timestamp
+/// (e.g. right after onStreamPublishSuccess confirms the screen track is live).
+int VDVolcExResendLastScreenVideoFrame(ByteRTCEngine * _Nonnull engine);
+
+/// Clears the cached I420 screen frame buffer when local screen sharing stops or disconnects.
+void VDVolcExResetScreenVideoState(void);
 
 extern char * _Nullable VDVoiceCall(const char * _Nonnull request);
 extern void VDVoiceFree(char * _Nonnull response);

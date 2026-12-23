@@ -1,5 +1,10 @@
 #import "VoiceBridge.h"
 #import <QuartzCore/QuartzCore.h>
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <mutex>
+#include <vector>
 
 #if __has_include(<VolcEngineRTC/native/bytertc_engine_ex.h>)
 #include <VolcEngineRTC/native/bytertc_engine_ex.h>
@@ -10,6 +15,212 @@
 #else
 #error "VolcEngineRTC C++ header bytertc_engine_ex.h not found"
 #endif
+
+namespace {
+
+struct CachedI420Frame {
+    std::mutex mu;
+    std::vector<uint8_t> data;
+    int width = 0;
+    int height = 0;
+    bytertc::VideoRotation rotation = bytertc::kVideoRotation0;
+    int64_t lastTsUs = 0;
+};
+
+CachedI420Frame &ScreenFrameCache() {
+    static CachedI420Frame *cache = new CachedI420Frame();
+    return *cache;
+}
+
+inline int64_t NextMonotonicSteadyUs(int64_t &lastTsUs) {
+    int64_t nowUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (nowUs <= lastTsUs) {
+        nowUs = lastTsUs + 1;
+    }
+    lastTsUs = nowUs;
+    return nowUs;
+}
+
+inline bytertc::VideoRotation ToVolcRotation(int rotationDegrees) {
+    switch (rotationDegrees) {
+        case 90:  return bytertc::kVideoRotation90;
+        case 180: return bytertc::kVideoRotation180;
+        case 270: return bytertc::kVideoRotation270;
+        default:  return bytertc::kVideoRotation0;
+    }
+}
+
+inline uint8_t ClampByte(int v) {
+    return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+bool ConvertPixelBufferToI420(CVPixelBufferRef pixelBuffer,
+                              std::vector<uint8_t> &outBuf,
+                              int &outWidth,
+                              int &outHeight) {
+    const size_t rawW = CVPixelBufferGetWidth(pixelBuffer);
+    const size_t rawH = CVPixelBufferGetHeight(pixelBuffer);
+    const int w = static_cast<int>(rawW & ~size_t(1));
+    const int h = static_cast<int>(rawH & ~size_t(1));
+    if (w < 2 || h < 2 || w > 16384 || h > 16384) {
+        return false;
+    }
+
+    const size_t yArea = static_cast<size_t>(w) * static_cast<size_t>(h);
+    const int halfW = w / 2;
+    const int halfH = h / 2;
+    const size_t uvArea = static_cast<size_t>(halfW) * static_cast<size_t>(halfH);
+    const size_t totalBytes = yArea + uvArea * 2;
+
+    if (CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        return false;
+    }
+
+    bool ok = false;
+    const OSType fmt = CVPixelBufferGetPixelFormatType(pixelBuffer);
+    outBuf.resize(totalBytes);
+    uint8_t *yDst = outBuf.data();
+    uint8_t *uDst = yDst + yArea;
+    uint8_t *vDst = uDst + uvArea;
+
+    if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+        if (CVPixelBufferGetPlaneCount(pixelBuffer) >= 2) {
+            const uint8_t *ySrc = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0));
+            const uint8_t *uvSrc = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1));
+            const size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
+            const size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
+            if (ySrc && uvSrc && yStride >= static_cast<size_t>(w) && uvStride >= static_cast<size_t>(w)) {
+                if (yStride == static_cast<size_t>(w)) {
+                    std::memcpy(yDst, ySrc, yArea);
+                } else {
+                    for (int row = 0; row < h; ++row) {
+                        std::memcpy(yDst + static_cast<size_t>(row) * w,
+                                    ySrc + static_cast<size_t>(row) * yStride,
+                                    static_cast<size_t>(w));
+                    }
+                }
+                for (int row = 0; row < halfH; ++row) {
+                    const uint8_t *srcRow = uvSrc + static_cast<size_t>(row) * uvStride;
+                    uint8_t *uRow = uDst + static_cast<size_t>(row) * halfW;
+                    uint8_t *vRow = vDst + static_cast<size_t>(row) * halfW;
+                    for (int col = 0; col < halfW; ++col) {
+                        uRow[col] = srcRow[col * 2];
+                        vRow[col] = srcRow[col * 2 + 1];
+                    }
+                }
+                ok = true;
+            }
+        }
+    } else if (fmt == kCVPixelFormatType_420YpCbCr8Planar ||
+               fmt == kCVPixelFormatType_420YpCbCr8PlanarFullRange) {
+        if (CVPixelBufferGetPlaneCount(pixelBuffer) >= 3) {
+            const uint8_t *planes[3] = {
+                static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)),
+                static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1)),
+                static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 2)),
+            };
+            const size_t strides[3] = {
+                CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0),
+                CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1),
+                CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 2),
+            };
+            uint8_t *dsts[3] = { yDst, uDst, vDst };
+            const int widths[3] = { w, halfW, halfW };
+            const int heights[3] = { h, halfH, halfH };
+            if (planes[0] && planes[1] && planes[2] &&
+                strides[0] >= static_cast<size_t>(widths[0]) &&
+                strides[1] >= static_cast<size_t>(widths[1]) &&
+                strides[2] >= static_cast<size_t>(widths[2])) {
+                for (int p = 0; p < 3; ++p) {
+                    if (strides[p] == static_cast<size_t>(widths[p])) {
+                        std::memcpy(dsts[p], planes[p], static_cast<size_t>(widths[p]) * heights[p]);
+                    } else {
+                        for (int row = 0; row < heights[p]; ++row) {
+                            std::memcpy(dsts[p] + static_cast<size_t>(row) * widths[p],
+                                        planes[p] + static_cast<size_t>(row) * strides[p],
+                                        static_cast<size_t>(widths[p]));
+                        }
+                    }
+                }
+                ok = true;
+            }
+        }
+    } else if (fmt == kCVPixelFormatType_32BGRA) {
+        const uint8_t *bgra = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(pixelBuffer));
+        const size_t stride = CVPixelBufferGetBytesPerRow(pixelBuffer);
+        if (bgra && stride >= static_cast<size_t>(w) * 4) {
+            for (int row = 0; row < h; ++row) {
+                const uint8_t *srcRow = bgra + static_cast<size_t>(row) * stride;
+                uint8_t *yRow = yDst + static_cast<size_t>(row) * w;
+                for (int col = 0; col < w; ++col) {
+                    const int b = srcRow[col * 4];
+                    const int g = srcRow[col * 4 + 1];
+                    const int r = srcRow[col * 4 + 2];
+                    yRow[col] = ClampByte(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+                }
+            }
+            for (int row = 0; row < halfH; ++row) {
+                const uint8_t *srcRow0 = bgra + static_cast<size_t>(row * 2) * stride;
+                const uint8_t *srcRow1 = bgra + static_cast<size_t>(row * 2 + 1) * stride;
+                uint8_t *uRow = uDst + static_cast<size_t>(row) * halfW;
+                uint8_t *vRow = vDst + static_cast<size_t>(row) * halfW;
+                for (int col = 0; col < halfW; ++col) {
+                    const int x0 = col * 8;
+                    const int x1 = x0 + 4;
+                    const int b = (srcRow0[x0] + srcRow0[x1] + srcRow1[x0] + srcRow1[x1]) >> 2;
+                    const int g = (srcRow0[x0 + 1] + srcRow0[x1 + 1] + srcRow1[x0 + 1] + srcRow1[x1 + 1]) >> 2;
+                    const int r = (srcRow0[x0 + 2] + srcRow0[x1 + 2] + srcRow1[x0 + 2] + srcRow1[x1 + 2]) >> 2;
+                    uRow[col] = ClampByte(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                    vRow[col] = ClampByte(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+                }
+            }
+            ok = true;
+        }
+    }
+
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+    if (!ok) {
+        return false;
+    }
+    outWidth = w;
+    outHeight = h;
+    return true;
+}
+
+int PushCachedI420Locked(bytertc::IRTCEngineEx *ex, CachedI420Frame &cache) {
+    if (!ex || cache.width < 2 || cache.height < 2) {
+        return -2;
+    }
+    const size_t yArea = static_cast<size_t>(cache.width) * static_cast<size_t>(cache.height);
+    const int halfW = cache.width / 2;
+    const size_t uvArea = static_cast<size_t>(halfW) * static_cast<size_t>(cache.height / 2);
+    if (cache.data.size() < yArea + uvArea * 2) {
+        return -2;
+    }
+
+    // Match the working PC desktop ScreenForwarder (rtc_worker_main.cpp) bit-for-bit:
+    // kVideoBufferTypeRawMemory + kVideoPixelFormatI420 + 3 contiguous planes + steady_clock us.
+    bytertc::VideoFrameData frame{};
+    frame.buffer_type = bytertc::kVideoBufferTypeRawMemory;
+    frame.pixel_format = bytertc::kVideoPixelFormatI420;
+    frame.content_type = bytertc::kVideoContentTypeNormalFrame;
+    frame.number_of_planes = 3;
+    frame.plane_data[0] = cache.data.data();
+    frame.plane_data[1] = frame.plane_data[0] + yArea;
+    frame.plane_data[2] = frame.plane_data[1] + uvArea;
+    frame.plane_stride[0] = cache.width;
+    frame.plane_stride[1] = halfW;
+    frame.plane_stride[2] = halfW;
+    frame.width = cache.width;
+    frame.height = cache.height;
+    frame.rotation = cache.rotation;
+    frame.timestamp_us = NextMonotonicSteadyUs(cache.lastTsUs);
+    return ex->pushExternalVideoFrame(bytertc::kStreamIndexScreen, frame);
+}
+
+}  // namespace
 
 static inline bytertc::IRTCEngineEx * _Nullable VDGetNativeEngineEx(ByteRTCEngine * _Nullable engine) {
     if (!engine) {
@@ -52,13 +263,15 @@ int VDVolcExSetScreenEncoderConfig(ByteRTCEngine * _Nonnull engine,
     if (!ex) {
         return -201;
     }
-    if (width < 2 || height < 2 || frameRate <= 0) {
+    const int evenW = width & ~1;
+    const int evenH = height & ~1;
+    if (evenW < 2 || evenH < 2 || frameRate <= 0) {
         return -2;
     }
 
     bytertc::VideoEncoderConfig cfg;
-    cfg.width = width;
-    cfg.height = height;
+    cfg.width = evenW;
+    cfg.height = evenH;
     cfg.frame_rate = frameRate;
     cfg.max_bitrate = maxBitrateKbps;
     cfg.min_bitrate = 0;
@@ -71,6 +284,7 @@ int VDVolcExPushScreenVideoFrame(ByteRTCEngine * _Nonnull engine,
                                  CVPixelBufferRef _Nonnull pixelBuffer,
                                  CMTime timestamp,
                                  int rotationDegrees) {
+    (void)timestamp;
     if (!engine || !pixelBuffer) {
         return -2;
     }
@@ -79,48 +293,42 @@ int VDVolcExPushScreenVideoFrame(ByteRTCEngine * _Nonnull engine,
         return -201;
     }
 
-    const size_t w = CVPixelBufferGetWidth(pixelBuffer);
-    const size_t h = CVPixelBufferGetHeight(pixelBuffer);
-    if (w < 2 || h < 2) {
+    CachedI420Frame &cache = ScreenFrameCache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    int w = 0;
+    int h = 0;
+    if (!ConvertPixelBufferToI420(pixelBuffer, cache.data, w, h)) {
         return -2;
     }
+    cache.width = w;
+    cache.height = h;
+    cache.rotation = ToVolcRotation(rotationDegrees);
+    return PushCachedI420Locked(ex, cache);
+}
 
-    int64_t tsUs = 0;
-    if (CMTIME_IS_NUMERIC(timestamp)) {
-        const double sec = CMTimeGetSeconds(timestamp);
-        if (sec > 0.0) {
-            tsUs = static_cast<int64_t>(sec * 1000000.0);
-        }
+int VDVolcExResendLastScreenVideoFrame(ByteRTCEngine * _Nonnull engine) {
+    if (!engine) {
+        return -2;
     }
-    if (tsUs <= 0) {
-        tsUs = static_cast<int64_t>(CACurrentMediaTime() * 1000000.0);
-    }
-
-    bytertc::VideoRotation rot = bytertc::kVideoRotation0;
-    switch (rotationDegrees) {
-        case 90:
-            rot = bytertc::kVideoRotation90;
-            break;
-        case 180:
-            rot = bytertc::kVideoRotation180;
-            break;
-        case 270:
-            rot = bytertc::kVideoRotation270;
-            break;
-        default:
-            rot = bytertc::kVideoRotation0;
-            break;
+    bytertc::IRTCEngineEx *ex = VDGetNativeEngineEx(engine);
+    if (!ex) {
+        return -201;
     }
 
-    bytertc::VideoFrameData frame;
-    frame.buffer_type = bytertc::kVideoBufferTypeCVPixelBuffer;
-    frame.pixel_format = bytertc::kVideoPixelFormatUnknown;
-    frame.content_type = bytertc::kVideoContentTypeNormalFrame;
-    frame.width = static_cast<int>(w);
-    frame.height = static_cast<int>(h);
-    frame.rotation = rot;
-    frame.timestamp_us = tsUs;
-    frame.hw_buffer = static_cast<void *>(pixelBuffer);
+    CachedI420Frame &cache = ScreenFrameCache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    if (cache.width < 2 || cache.height < 2 || cache.data.empty()) {
+        return 0;
+    }
+    return PushCachedI420Locked(ex, cache);
+}
 
-    return ex->pushExternalVideoFrame(bytertc::kStreamIndexScreen, frame);
+void VDVolcExResetScreenVideoState(void) {
+    CachedI420Frame &cache = ScreenFrameCache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    cache.data.clear();
+    cache.data.shrink_to_fit();
+    cache.width = 0;
+    cache.height = 0;
+    cache.rotation = bytertc::kVideoRotation0;
 }

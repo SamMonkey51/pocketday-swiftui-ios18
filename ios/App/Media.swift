@@ -314,6 +314,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
     private var engine: ByteRTCEngineEx?
     private var room: ByteRTCRoomEx?
     private var volcLocalUser = ""
+    private var volcUserVisible = true
+    private var visibilityWaiters: [(id: UUID, cont: CheckedContinuation<Void, Error>, timer: DispatchWorkItem)] = []
     private var voiceTracks: [String: String] = [:]
     private var screenAudio: [String: String] = [:]
     private var subscribedAudio = Set<String>()
@@ -325,10 +327,16 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
     private var screenPushErrorReported = false
     private var screenAudioPushFailureStreak = 0
     private var screenAudioPushErrorReported = false
+    private var screenPushedFrameCount: UInt64 = 0
+    private var screenLastPushRC: Int32 = 0
+    private var screenPublishConfirmed = false
+    private var screenPublishRetryCount = 0
+    private var screenPublishRetryWork: DispatchWorkItem?
     private var lastScreenEncWidth = 0
     private var lastScreenEncHeight = 0
     private var lastScreenEncFPS = 0
     private var lastScreenEncBitrate = 0
+    private(set) var localScreenTelemetry: String?
 
     // Agora RTC (OOPZ)
     private var agoraEngine: AgoraRtcEngineKit?
@@ -925,6 +933,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
 
         room = target
         volcLocalUser = c.user_id
+        volcUserVisible = !invisible
         target.delegate = self
         let user = ByteRTCUserInfo()
         user.userId = c.user_id
@@ -1030,6 +1039,48 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         }
     }
 
+    @MainActor
+    func becomeVisibleAsync() async throws {
+        guard activeProvider == .volc else { return }
+        guard let targetRoom = room else { throw VoiceError("语音已断开") }
+        if volcUserVisible { return }
+        let rc = targetRoom.setUserVisibility(true)
+        guard rc == 0 else { throw VoiceError("频道未允许切换到发言状态（RTC \(rc)）") }
+        let waiterID = UUID()
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let timer = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                if let idx = self.visibilityWaiters.firstIndex(where: { $0.id == waiterID }) {
+                    let entry = self.visibilityWaiters.remove(at: idx)
+                    if self.room === targetRoom {
+                        // SDK does not re-emit onUserVisibilityChanged if already visible; proceed cleanly.
+                        self.volcUserVisible = true
+                        entry.cont.resume()
+                    } else {
+                        entry.cont.resume(throwing: VoiceError("语音连接已断开"))
+                    }
+                }
+            }
+            self.visibilityWaiters.append((id: waiterID, cont: cont, timer: timer))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: timer)
+        }
+    }
+
+    private func resolveVisibilityWaiters(result: Result<Void, Error>) {
+        guard !visibilityWaiters.isEmpty else { return }
+        let pending = visibilityWaiters
+        visibilityWaiters.removeAll()
+        for entry in pending {
+            entry.timer.cancel()
+            switch result {
+            case .success:
+                entry.cont.resume()
+            case .failure(let err):
+                entry.cont.resume(throwing: err)
+            }
+        }
+    }
+
     // MARK: - Heybox Local Screen Share Publishing (VolcEngineRTC Ex Screen Stream)
 
     func startHeyboxScreenPublish(quality: HeyboxShareQuality, includeAudio: Bool) throws -> (publishID: UInt64, audioEnabled: Bool) {
@@ -1039,6 +1090,10 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         guard room.responds(to: NSSelectorFromString("publishStream:mediaStreamType:")) else {
             throw VoiceError("当前 VolcEngineRTC 运行时不支持屏幕共享推流")
         }
+
+        screenPublishRetryWork?.cancel()
+        screenPublishRetryWork = nil
+        VDVolcExResetScreenVideoState()
 
         // Configure kStreamIndexScreen external video source via C++ IRTCEngineEx before pushing frames;
         // without this, VolcEngineRTC keeps the screen stream on internal capture and drops pushed frames (-3).
@@ -1064,11 +1119,6 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         }
 
         let mediaType: ByteRTCMediaStreamType = effectiveIncludeAudio ? .both : .video
-        let pubRC = room.publishStream(.indexScreen, mediaStreamType: mediaType)
-        guard pubRC == 0 else {
-            throw VoiceError("发布黑盒屏幕共享流失败（RTC \(pubRC)）")
-        }
-
         screenPublishLock.lock()
         activeScreenPublishID &+= 1
         let pubID = activeScreenPublishID
@@ -1078,11 +1128,30 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         screenPushErrorReported = false
         screenAudioPushFailureStreak = 0
         screenAudioPushErrorReported = false
+        screenPushedFrameCount = 0
+        screenLastPushRC = 0
+        screenPublishConfirmed = false
+        screenPublishRetryCount = 0
         lastScreenEncWidth = quality.shortEdge
         lastScreenEncHeight = quality.longEdge
         lastScreenEncFPS = quality.fps
         lastScreenEncBitrate = quality.maxBitrateKbps
         screenPublishLock.unlock()
+
+        let pubRC = room.publishStream(.indexScreen, mediaStreamType: mediaType)
+        guard pubRC == 0 else {
+            screenPublishLock.lock()
+            if activeScreenPublishID == pubID {
+                localScreenPublished = false
+                localScreenAudioPublished = false
+                activeScreenPublishID = 0
+            }
+            screenPublishLock.unlock()
+            throw VoiceError("发布黑盒屏幕共享流失败（RTC \(pubRC)）")
+        }
+
+        localScreenTelemetry = "正在建立 RTC 共享流..."
+        changed()
         return (pubID, effectiveIncludeAudio)
     }
 
@@ -1116,6 +1185,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
     }
 
     func stopHeyboxScreenPublish() {
+        screenPublishRetryWork?.cancel()
+        screenPublishRetryWork = nil
         screenPublishLock.lock()
         let wasPublished = localScreenPublished || localScreenAudioPublished
         localScreenPublished = false
@@ -1125,17 +1196,42 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         screenPushErrorReported = false
         screenAudioPushFailureStreak = 0
         screenAudioPushErrorReported = false
+        screenPushedFrameCount = 0
+        screenLastPushRC = 0
+        screenPublishConfirmed = false
+        screenPublishRetryCount = 0
         lastScreenEncWidth = 0
         lastScreenEncHeight = 0
         lastScreenEncFPS = 0
         lastScreenEncBitrate = 0
         let activeRoom = room
         screenPublishLock.unlock()
+        VDVolcExResetScreenVideoState()
+        if localScreenTelemetry != nil {
+            localScreenTelemetry = nil
+            changed()
+        }
 
         if wasPublished, activeProvider == .volc, let activeRoom,
            activeRoom.responds(to: NSSelectorFromString("unpublishStream:mediaStreamType:")) {
             // Explicitly unpublish both video and audio on .indexScreen so no audio track can linger.
             _ = activeRoom.unpublishStream(.indexScreen, mediaStreamType: .both)
+        }
+    }
+
+    private func resendLastScreenFrameAsync(expectedPublishID: UInt64) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.screenPublishLock.lock()
+            guard self.localScreenPublished,
+                  self.activeScreenPublishID == expectedPublishID,
+                  self.activeProvider == .volc,
+                  let activeEngine = self.engine else {
+                self.screenPublishLock.unlock()
+                return
+            }
+            _ = VDVolcExResendLastScreenVideoFrame(activeEngine)
+            self.screenPublishLock.unlock()
         }
     }
 
@@ -1147,9 +1243,11 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         let srcH = CVPixelBufferGetHeight(pixelBuffer)
         guard srcW >= 2, srcH >= 2 else { return }
 
+        let dispW = (rotationDegrees == 90 || rotationDegrees == 270) ? srcH : srcW
+        let dispH = (rotationDegrees == 90 || rotationDegrees == 270) ? srcW : srcH
         let target = BroadcastOrientation.scaledEvenDimensions(
-            width: srcW,
-            height: srcH,
+            width: dispW,
+            height: dispH,
             maxLongEdge: quality.longEdge,
             maxShortEdge: quality.shortEdge
         )
@@ -1187,8 +1285,10 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         default: rot = 0
         }
         let pushRC = VDVolcExPushScreenVideoFrame(activeEngine, pixelBuffer, timestamp, rot)
+        screenLastPushRC = pushRC
         if pushRC == 0 {
             screenPushFailureStreak = 0
+            screenPushedFrameCount &+= 1
         } else {
             screenPushFailureStreak += 1
             if screenPushFailureStreak >= 5 && !screenPushErrorReported {
@@ -1862,6 +1962,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         gateCloseTimer = nil
 
         // Volc detach on main thread; blocking leave/destroy runs on volcLifecycleQueue.
+        resolveVisibilityWaiters(result: .failure(VoiceError("语音连接已断开")))
+        volcUserVisible = true
         stopHeyboxScreenPublish()
         let oldRoom = room
         oldRoom?.delegate = nil
@@ -2113,15 +2215,122 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         }
     }
 
-    func rtcRoom(_ rtcRoom: ByteRTCRoom, onVideoPublishStateChanged streamId: String,
-                 info: ByteRTCStreamInfo, state: ByteRTCPublishState, reason: ByteRTCPublishStateChangeReason) {
-        guard (info.isScreen || info.streamIndex == 1), state.rawValue == 1, reason.rawValue >= 2 else { return }
+    func rtcRoom(_ rtcRoom: ByteRTCRoom, onUserVisibilityChanged currentUserVisibility: Bool,
+                 errorCode: ByteRTCUserVisibilityChangeError) {
+        receive(rtcRoom) { media in
+            media.volcUserVisible = currentUserVisibility
+            if errorCode.rawValue == 0 && currentUserVisibility {
+                media.resolveVisibilityWaiters(result: .success(()))
+            } else if errorCode.rawValue != 0 {
+                media.resolveVisibilityWaiters(result: .failure(VoiceError("切换发言可见状态失败（RTC \(errorCode.rawValue)）")))
+            }
+        }
+    }
+
+    func rtcRoom(_ rtcRoom: ByteRTCRoom, onStreamPublishSuccess userId: String, isScreen: Bool) {
+        guard isScreen else { return }
         receive(rtcRoom) { media in
             media.screenPublishLock.lock()
+            let active = media.localScreenPublished
+            let pubID = media.activeScreenPublishID
+            if active {
+                media.screenPublishConfirmed = true
+                media.screenPublishRetryCount = 0
+            }
+            media.screenPublishLock.unlock()
+            guard active, pubID != 0 else { return }
+            media.resendLastScreenFrameAsync(expectedPublishID: pubID)
+        }
+    }
+
+    @objc(rtcRoom:onLocalStreamStats:info:stats:)
+    func rtcRoom(_ rtcRoom: ByteRTCRoom, onLocalStreamStats streamId: String,
+                 info: ByteRTCStreamInfo, stats: ByteRTCLocalStreamStats) {
+        guard info.isScreen || info.streamIndex == 1 || stats.videoStats.isScreen else { return }
+        let v = stats.videoStats
+        let sentKbps = Int(v.sentKBitrate.rounded())
+        let encKbps = Int(v.encodedBitrate)
+        let kbps = max(sentKbps, encKbps)
+        let fps = max(Int(v.sentFrameRate), Int(v.encoderOutputFrameRate))
+        let encW = Int(v.encodedFrameWidth)
+        let encH = Int(v.encodedFrameHeight)
+        receive(rtcRoom) { media in
+            media.screenPublishLock.lock()
+            let active = media.localScreenPublished
+            let pushed = media.screenPushedFrameCount
+            let lastRC = media.screenLastPushRC
+            media.screenPublishLock.unlock()
+            guard active else { return }
+            let nextText: String
+            if kbps > 0 {
+                let dim = (encW > 0 && encH > 0) ? "\(encW)×\(encH) · " : ""
+                let rateText = kbps >= 1000
+                    ? String(format: "%.1fMbps", Double(kbps) / 1000.0)
+                    : "\(kbps)kbps"
+                nextText = "推流中 · \(dim)\(fps)fps · \(rateText)"
+            } else if lastRC != 0 {
+                nextText = "推帧异常（RTC \(lastRC)）"
+            } else {
+                nextText = "已送帧 \(pushed) · 等待编码"
+            }
+            if media.localScreenTelemetry != nextText {
+                media.localScreenTelemetry = nextText
+                media.changed()
+            }
+        }
+    }
+
+    func rtcRoom(_ rtcRoom: ByteRTCRoom, onVideoPublishStateChanged streamId: String,
+                 info: ByteRTCStreamInfo, state: ByteRTCPublishState, reason: ByteRTCPublishStateChangeReason) {
+        guard info.isScreen || info.streamIndex == 1 else { return }
+        receive(rtcRoom) { media in
+            if state.rawValue == 0 {
+                media.screenPublishLock.lock()
+                let active = media.localScreenPublished
+                let pubID = media.activeScreenPublishID
+                if active {
+                    media.screenPublishConfirmed = true
+                    media.screenPublishRetryCount = 0
+                }
+                media.screenPublishLock.unlock()
+                if active && pubID != 0 {
+                    media.resendLastScreenFrameAsync(expectedPublishID: pubID)
+                }
+                return
+            }
+            guard state.rawValue == 1, reason.rawValue >= 2 else { return }
+            media.screenPublishLock.lock()
             let wasActive = media.localScreenPublished
+            let pubID = media.activeScreenPublishID
+            let includeAudio = media.localScreenAudioPublished
+            let retries = media.screenPublishRetryCount
+            if wasActive && reason.rawValue == 6 && retries < 2 {
+                media.screenPublishRetryCount = retries + 1
+                media.screenPublishLock.unlock()
+                // Reason 6 = PublishStreamForbidden (visibility transition still settling on server):
+                // re-assert visibility and re-publish cleanly once visibility propagates.
+                media.localScreenTelemetry = "等待可见状态同步，正在重试推流..."
+                media.changed()
+                _ = media.room?.setUserVisibility(true)
+                media.screenPublishRetryWork?.cancel()
+                let work = DispatchWorkItem { [weak media] in
+                    guard let media, let room = media.room else { return }
+                    media.screenPublishLock.lock()
+                    let stillActive = media.localScreenPublished && media.activeScreenPublishID == pubID
+                    media.screenPublishLock.unlock()
+                    guard stillActive else { return }
+                    let mt: ByteRTCMediaStreamType = includeAudio ? .both : .video
+                    _ = room.publishStream(.indexScreen, mediaStreamType: mt)
+                }
+                media.screenPublishRetryWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+                return
+            }
             media.localScreenPublished = false
             media.screenPublishLock.unlock()
             if wasActive {
+                media.localScreenTelemetry = nil
+                media.changed()
                 media.screenShareStopped("频道停止了屏幕共享发布（\(reason.rawValue)）")
             }
         }

@@ -1404,7 +1404,7 @@ final class BroadcastIPCServer {
         // Run keepalive timer on keepaliveQueue (so it still fires while readLoop blocks in recv())
         // and serialize frame submission & monotonic timestamps with processIncomingVideo via videoSubmitLock.
         let ka = DispatchSource.makeTimerSource(queue: keepaliveQueue)
-        ka.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
+        ka.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
         ka.setEventHandler { [weak self] in
             guard let self else { return }
             self.videoSubmitLock.lock()
@@ -1414,7 +1414,7 @@ final class BroadcastIPCServer {
             self.stateLock.unlock()
             guard active, !self.broadcastPaused, let pb = self.lastUprightFrame else { return }
             let nowSec = CACurrentMediaTime()
-            guard (nowSec - self.lastVideoFrameAt) >= 0.45 else { return }
+            guard (nowSec - self.lastVideoFrameAt) >= 0.22 else { return }
             let rawNs = Int64(nowSec * 1_000_000_000)
             let monotonicNs = max(rawNs, self.lastSubmittedTimestampNs + 1_000_000)
             self.lastSubmittedTimestampNs = monotonicNs

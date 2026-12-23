@@ -1877,7 +1877,8 @@ final class VoiceStore: ObservableObject {
         }
         do {
             if !mic && invisible {
-                try media.becomeVisible()
+                try await media.becomeVisibleAsync()
+                guard phase == .listening, connectionID == connID else { return }
                 invisible = false
             }
             try media.microphone(!mic)
@@ -2119,7 +2120,15 @@ final class VoiceStore: ObservableObject {
                 return
             }
             if invisible {
-                try media.becomeVisible()
+                try await media.becomeVisibleAsync()
+                guard phase == .listening, connectionID == connID, currentUserID == accountUID,
+                      self.shareOpID == opID, self.pendingBroadcastIPCGen == ipcGen,
+                      broadcastServer.isCurrentClient(ipcGen) else {
+                    if broadcastServer.isCurrentClient(ipcGen) {
+                        broadcastServer.stopActiveBroadcast(reason: "语音频道状态已变更。")
+                    }
+                    return
+                }
                 invisible = false
             }
             let (publishID, actualAudio) = try media.startHeyboxScreenPublish(quality: shareQuality, includeAudio: shareAudioEnabled)
@@ -2318,7 +2327,8 @@ final class VoiceStore: ObservableObject {
             }
             guard phase == .listening, connectionID == connID, currentUserID == accountUID, self.shareOpID == opID else { return }
             if invisible {
-                try media.becomeVisible()
+                try await media.becomeVisibleAsync()
+                guard phase == .listening, connectionID == connID, currentUserID == accountUID, self.shareOpID == opID else { return }
                 invisible = false
             }
             let (publishID, _) = try media.startHeyboxScreenPublish(quality: shareQuality, includeAudio: false)

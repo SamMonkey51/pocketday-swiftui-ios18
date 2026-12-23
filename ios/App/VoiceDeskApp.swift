@@ -3352,7 +3352,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.8.2")
+                            Text("v0.8.3")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
@@ -4417,6 +4417,18 @@ private struct VoiceStageView: View {
                             .padding(.vertical, 5)
                             .background(VDTheme.accentSoft, in: Capsule())
                         }
+                    }
+                }
+
+                if store.localShareMode != .none, let telemetry = store.media.localScreenTelemetry {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(telemetry.hasPrefix("推流中") ? VDTheme.mint : VDTheme.amber)
+                            .frame(width: 6, height: 6)
+                        Text(telemetry)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(VDTheme.textSecondary)
+                            .lineLimit(1)
                     }
                 }
 
