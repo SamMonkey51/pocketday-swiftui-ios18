@@ -1253,27 +1253,29 @@ final class BroadcastIPCServer {
             return
         }
         guard CVPixelBufferLockBaseAddress(rawPB, []) == kCVReturnSuccess else { return }
-        if let yDst = CVPixelBufferGetBaseAddressOfPlane(rawPB, 0),
-           let uvDst = CVPixelBufferGetBaseAddressOfPlane(rawPB, 1) {
-            let yStride = CVPixelBufferGetBytesPerRowOfPlane(rawPB, 0)
-            let uvStride = CVPixelBufferGetBytesPerRowOfPlane(rawPB, 1)
-            let uvHeight = height / 2
-            payload.withUnsafeBytes { raw in
-                let ySrc = raw.baseAddress!.advanced(by: BroadcastIPC.videoMetaSize)
-                if yStride == width {
-                    yDst.copyMemory(from: ySrc, byteCount: yLen)
-                } else {
-                    for row in 0..<height {
-                        yDst.advanced(by: row * yStride).copyMemory(from: ySrc.advanced(by: row * width), byteCount: width)
-                    }
+        guard let yDst = CVPixelBufferGetBaseAddressOfPlane(rawPB, 0),
+              let uvDst = CVPixelBufferGetBaseAddressOfPlane(rawPB, 1) else {
+            CVPixelBufferUnlockBaseAddress(rawPB, [])
+            return
+        }
+        let yStride = CVPixelBufferGetBytesPerRowOfPlane(rawPB, 0)
+        let uvStride = CVPixelBufferGetBytesPerRowOfPlane(rawPB, 1)
+        let uvHeight = height / 2
+        payload.withUnsafeBytes { raw in
+            let ySrc = raw.baseAddress!.advanced(by: BroadcastIPC.videoMetaSize)
+            if yStride == width {
+                yDst.copyMemory(from: ySrc, byteCount: yLen)
+            } else {
+                for row in 0..<height {
+                    yDst.advanced(by: row * yStride).copyMemory(from: ySrc.advanced(by: row * width), byteCount: width)
                 }
-                let uvSrc = ySrc.advanced(by: yLen)
-                if uvStride == width {
-                    uvDst.copyMemory(from: uvSrc, byteCount: uvLen)
-                } else {
-                    for row in 0..<uvHeight {
-                        uvDst.advanced(by: row * uvStride).copyMemory(from: uvSrc.advanced(by: row * width), byteCount: width)
-                    }
+            }
+            let uvSrc = ySrc.advanced(by: yLen)
+            if uvStride == width {
+                uvDst.copyMemory(from: uvSrc, byteCount: uvLen)
+            } else {
+                for row in 0..<uvHeight {
+                    uvDst.advanced(by: row * uvStride).copyMemory(from: uvSrc.advanced(by: row * width), byteCount: width)
                 }
             }
         }

@@ -22,10 +22,18 @@ int VDVolcExSetScreenEncoderConfig(ByteRTCEngine * _Nonnull engine,
 
 /// Converts a CVPixelBuffer (NV12 / I420 / BGRA) to planar I420 and pushes it via
 /// kVideoBufferTypeRawMemory to kStreamIndexScreen (matching the working desktop pipeline).
+/// If outNonBlack is non-null, writes 1 when the 3x3 luma grid has visible non-black pixels, else 0.
 int VDVolcExPushScreenVideoFrame(ByteRTCEngine * _Nonnull engine,
                                  CVPixelBufferRef _Nonnull pixelBuffer,
                                  CMTime timestamp,
-                                 int rotationDegrees);
+                                 int rotationDegrees,
+                                 int * _Nullable outNonBlack);
+
+/// Generates an animated SMPTE-style I420 color-bar diagnostic frame and pushes it to kStreamIndexScreen.
+int VDVolcExPushTestColorBarFrame(ByteRTCEngine * _Nonnull engine,
+                                  int width,
+                                  int height,
+                                  int frameIndex);
 
 /// Re-pushes the most recently converted I420 screen frame with a fresh monotonic timestamp
 /// (e.g. right after onStreamPublishSuccess confirms the screen track is live).

@@ -3352,7 +3352,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.8.3")
+                            Text("v0.8.4")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
@@ -4421,15 +4421,20 @@ private struct VoiceStageView: View {
                 }
 
                 if store.localShareMode != .none, let telemetry = store.media.localScreenTelemetry {
-                    HStack(spacing: 6) {
+                    HStack(alignment: .center, spacing: 6) {
                         Circle()
-                            .fill(telemetry.hasPrefix("推流中") ? VDTheme.mint : VDTheme.amber)
-                            .frame(width: 6, height: 6)
+                            .fill(store.media.localScreenSendingActive ? VDTheme.mint : VDTheme.amber)
+                            .frame(width: 7, height: 7)
                         Text(telemetry)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(VDTheme.textSecondary)
-                            .lineLimit(1)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(VDTheme.textPrimary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(VDTheme.textPrimary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
 
                 switch store.localShareMode {
@@ -4473,9 +4478,24 @@ private struct VoiceStageView: View {
                         .disabled(store.shareBusy)
                     }
 
-                    Text("支持前后摄像头与系统录屏共享，横竖屏切换时自动适配输出画面方向。")
-                        .font(.caption)
-                        .foregroundStyle(VDTheme.textSecondary)
+                    HStack {
+                        Text("支持前后摄像头与系统录屏共享，横竖屏切换时自动适配输出画面方向。")
+                            .font(.caption)
+                            .foregroundStyle(VDTheme.textSecondary)
+                        Spacer(minLength: 8)
+                        Button {
+                            Task { await store.startHeyboxTestColorBars() }
+                        } label: {
+                            Text("彩条测试")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(VDTheme.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(VDTheme.accentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.shareBusy)
+                    }
 
                 case .camera:
                     ZStack(alignment: .bottomTrailing) {
@@ -4598,21 +4618,23 @@ private struct VoiceStageView: View {
                                 .foregroundStyle(VDTheme.mint)
                         }
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("正在共享系统屏幕")
+                            Text(store.isTestColorBarActive ? "正在推送 I420 彩条诊断流" : "正在共享系统屏幕")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(VDTheme.textPrimary)
-                            Text("切到游戏或其他应用并旋转横竖屏时会自动适配方向")
+                            Text(store.isTestColorBarActive ? "绕过相机与录屏直接向黑盒 RTC 推送动态彩条，用于快速排查推流链路" : "切到游戏或其他应用并旋转横竖屏时会自动适配方向")
                                 .font(.caption)
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
                         Spacer()
                     }
 
-                    Toggle("共享应用声音", isOn: Binding(
-                        get: { store.shareAudioEnabled },
-                        set: { store.setShareAudioEnabled($0) }
-                    ))
-                    .font(.subheadline)
+                    if !store.isTestColorBarActive {
+                        Toggle("共享应用声音", isOn: Binding(
+                            get: { store.shareAudioEnabled },
+                            set: { store.setShareAudioEnabled($0) }
+                        ))
+                        .font(.subheadline)
+                    }
 
                     HStack(spacing: 10) {
                         Menu {

@@ -316,27 +316,44 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
     private var volcLocalUser = ""
     private var volcUserVisible = true
     private var visibilityWaiters: [(id: UUID, cont: CheckedContinuation<Void, Error>, timer: DispatchWorkItem)] = []
+    private var volcJoinWaiters: [(id: UUID, cont: CheckedContinuation<Void, Error>, timer: DispatchWorkItem)] = []
     private var voiceTracks: [String: String] = [:]
     private var screenAudio: [String: String] = [:]
     private var subscribedAudio = Set<String>()
     private let screenPublishLock = NSLock()
     private var localScreenPublished = false
     private var localScreenAudioPublished = false
+    private var nextScreenPublishID: UInt64 = 0
     private var activeScreenPublishID: UInt64 = 0
     private var screenPushFailureStreak = 0
     private var screenPushErrorReported = false
     private var screenAudioPushFailureStreak = 0
     private var screenAudioPushErrorReported = false
     private var screenPushedFrameCount: UInt64 = 0
+    private var screenNonBlackFrameCount: UInt64 = 0
     private var screenLastPushRC: Int32 = 0
     private var screenPublishConfirmed = false
+    private var screenPublishStateLabel = "等待发布"
+    private var screenSendStateLabel = "未发首帧"
+    private var screenInputFPS = 0
+    private var screenEncFPS = 0
+    private var screenEncKbps = 0
+    private var screenEncW = 0
+    private var screenEncH = 0
+    private var screenSentFPS = 0
+    private var screenSentKbps = 0
     private var screenPublishRetryCount = 0
     private var screenPublishRetryWork: DispatchWorkItem?
+    private var screenTelemetryTimer: DispatchSourceTimer?
+    private var testColorBarTimer: DispatchSourceTimer?
+    private var testColorBarFrameIndex: Int32 = 0
     private var lastScreenEncWidth = 0
     private var lastScreenEncHeight = 0
     private var lastScreenEncFPS = 0
     private var lastScreenEncBitrate = 0
     private(set) var localScreenTelemetry: String?
+    private(set) var localScreenSendingActive = false
+    var isVolcVisible: Bool { volcUserVisible }
 
     // Agora RTC (OOPZ)
     private var agoraEngine: AgoraRtcEngineKit?
@@ -1039,6 +1056,12 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         }
     }
 
+    @discardableResult
+    func updateVolcToken(_ token: String) -> Int32 {
+        guard activeProvider == .volc, let room, !token.isEmpty else { return -201 }
+        return room.updateToken(token)
+    }
+
     @MainActor
     func becomeVisibleAsync() async throws {
         guard activeProvider == .volc else { return }
@@ -1052,17 +1075,33 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                 guard let self else { return }
                 if let idx = self.visibilityWaiters.firstIndex(where: { $0.id == waiterID }) {
                     let entry = self.visibilityWaiters.remove(at: idx)
-                    if self.room === targetRoom {
-                        // SDK does not re-emit onUserVisibilityChanged if already visible; proceed cleanly.
-                        self.volcUserVisible = true
-                        entry.cont.resume()
-                    } else {
-                        entry.cont.resume(throwing: VoiceError("语音连接已断开"))
-                    }
+                    entry.cont.resume(throwing: VoiceError("等待频道可见状态确认超时"))
                 }
             }
             self.visibilityWaiters.append((id: waiterID, cont: cont, timer: timer))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: timer)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: timer)
+        }
+    }
+
+    @MainActor
+    func reconnectVolcVisibly(_ c: Credentials) async throws {
+        await disconnectAsync()
+        sessionToken = UUID()
+        isMutedPlayback = false
+        surface.backgroundColor = .black
+        activeProvider = .volc
+        try connectVolc(c, invisible: false)
+        let waiterID = UUID()
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let timer = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                if let idx = self.volcJoinWaiters.firstIndex(where: { $0.id == waiterID }) {
+                    let entry = self.volcJoinWaiters.remove(at: idx)
+                    entry.cont.resume(throwing: VoiceError("可见模式重连 RTC 超时"))
+                }
+            }
+            self.volcJoinWaiters.append((id: waiterID, cont: cont, timer: timer))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: timer)
         }
     }
 
@@ -1081,7 +1120,83 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         }
     }
 
+    private func resolveVolcJoinWaiters(result: Result<Void, Error>) {
+        guard !volcJoinWaiters.isEmpty else { return }
+        let pending = volcJoinWaiters
+        volcJoinWaiters.removeAll()
+        for entry in pending {
+            entry.timer.cancel()
+            switch result {
+            case .success:
+                entry.cont.resume()
+            case .failure(let err):
+                entry.cont.resume(throwing: err)
+            }
+        }
+    }
+
     // MARK: - Heybox Local Screen Share Publishing (VolcEngineRTC Ex Screen Stream)
+
+    func pushedScreenFrameCount(for publishID: UInt64) -> UInt64 {
+        screenPublishLock.lock()
+        defer { screenPublishLock.unlock() }
+        guard localScreenPublished, activeScreenPublishID == publishID else { return 0 }
+        return screenPushedFrameCount
+    }
+
+    private func rebuildScreenTelemetryLocked() -> (text: String, sending: Bool) {
+        let pushed = screenPushedFrameCount
+        let nonBlack = screenNonBlackFrameCount
+        let lastRC = screenLastPushRC
+        let pubLabel = screenPublishStateLabel
+        let sendLabel = screenSendStateLabel
+        let encW = screenEncW
+        let encH = screenEncH
+        let encFPS = screenEncFPS
+        let encKbps = screenEncKbps
+        let sentFPS = screenSentFPS
+        let sentKbps = screenSentKbps
+
+        let pushPart: String = (lastRC != 0)
+            ? "推:\(pushed)(错\(lastRC))"
+            : "推:\(pushed)(亮\(nonBlack))"
+        let encDim = (encW > 0 && encH > 0) ? "\(encW)×\(encH) " : ""
+        let encPart = "编:\(encDim)\(encFPS)f \(encKbps)k"
+        let sentPart = "发:\(sentFPS)f \(sentKbps)k"
+        let statePart = (sendLabel != "未发首帧") ? sendLabel : pubLabel
+        let text = "\(pushPart) · \(encPart) · \(sentPart) · \(statePart)"
+        let sending = (sentKbps > 0 || sentFPS > 0 || sendLabel == "已发首帧")
+        return (text, sending)
+    }
+
+    private func refreshScreenTelemetryOnMain() {
+        screenPublishLock.lock()
+        let active = localScreenPublished
+        let result = active ? rebuildScreenTelemetryLocked() : nil
+        screenPublishLock.unlock()
+        guard let result else { return }
+        if localScreenTelemetry != result.text || localScreenSendingActive != result.sending {
+            localScreenTelemetry = result.text
+            localScreenSendingActive = result.sending
+            changed()
+        }
+    }
+
+    private func startScreenTelemetryTimer() {
+        stopScreenTelemetryTimer()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(800), repeating: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            self?.refreshScreenTelemetryOnMain()
+        }
+        screenTelemetryTimer = timer
+        timer.resume()
+    }
+
+    private func stopScreenTelemetryTimer() {
+        screenTelemetryTimer?.cancel()
+        screenTelemetryTimer = nil
+    }
 
     func startHeyboxScreenPublish(quality: HeyboxShareQuality, includeAudio: Bool) throws -> (publishID: UInt64, audioEnabled: Bool) {
         guard activeProvider == .volc, let engine, let room else {
@@ -1093,6 +1208,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
 
         screenPublishRetryWork?.cancel()
         screenPublishRetryWork = nil
+        stopTestColorBarsInternal()
         VDVolcExResetScreenVideoState()
 
         // Configure kStreamIndexScreen external video source via C++ IRTCEngineEx before pushing frames;
@@ -1120,8 +1236,10 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
 
         let mediaType: ByteRTCMediaStreamType = effectiveIncludeAudio ? .both : .video
         screenPublishLock.lock()
-        activeScreenPublishID &+= 1
-        let pubID = activeScreenPublishID
+        nextScreenPublishID &+= 1
+        if nextScreenPublishID == 0 { nextScreenPublishID = 1 }
+        let pubID = nextScreenPublishID
+        activeScreenPublishID = pubID
         localScreenPublished = true
         localScreenAudioPublished = effectiveIncludeAudio
         screenPushFailureStreak = 0
@@ -1129,13 +1247,24 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         screenAudioPushFailureStreak = 0
         screenAudioPushErrorReported = false
         screenPushedFrameCount = 0
+        screenNonBlackFrameCount = 0
         screenLastPushRC = 0
         screenPublishConfirmed = false
+        screenPublishStateLabel = "等待发布"
+        screenSendStateLabel = "未发首帧"
+        screenInputFPS = 0
+        screenEncFPS = 0
+        screenEncKbps = 0
+        screenEncW = 0
+        screenEncH = 0
+        screenSentFPS = 0
+        screenSentKbps = 0
         screenPublishRetryCount = 0
         lastScreenEncWidth = quality.shortEdge
         lastScreenEncHeight = quality.longEdge
         lastScreenEncFPS = quality.fps
         lastScreenEncBitrate = quality.maxBitrateKbps
+        let initialTelemetry = rebuildScreenTelemetryLocked()
         screenPublishLock.unlock()
 
         let pubRC = room.publishStream(.indexScreen, mediaStreamType: mediaType)
@@ -1150,9 +1279,63 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
             throw VoiceError("发布黑盒屏幕共享流失败（RTC \(pubRC)）")
         }
 
-        localScreenTelemetry = "正在建立 RTC 共享流..."
+        localScreenTelemetry = initialTelemetry.text
+        localScreenSendingActive = initialTelemetry.sending
+        startScreenTelemetryTimer()
         changed()
         return (pubID, effectiveIncludeAudio)
+    }
+
+    func startTestColorBars(quality: HeyboxShareQuality, publishID: UInt64) {
+        stopTestColorBarsInternal()
+        let targetW = Int32(quality.longEdge)
+        let targetH = Int32(quality.shortEdge)
+        let fps = max(15, min(quality.fps, 30))
+        testColorBarFrameIndex = 0
+
+        screenPublishLock.lock()
+        if localScreenPublished && activeScreenPublishID == publishID, let activeEngine = engine {
+            if lastScreenEncWidth != Int(targetW) || lastScreenEncHeight != Int(targetH) || lastScreenEncFPS != fps {
+                if VDVolcExSetScreenEncoderConfig(activeEngine, targetW, targetH, Int32(fps), Int32(quality.maxBitrateKbps)) == 0 {
+                    lastScreenEncWidth = Int(targetW)
+                    lastScreenEncHeight = Int(targetH)
+                    lastScreenEncFPS = fps
+                    lastScreenEncBitrate = quality.maxBitrateKbps
+                }
+            }
+        }
+        screenPublishLock.unlock()
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(1000 / fps))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.screenPublishLock.lock()
+            guard self.localScreenPublished,
+                  self.activeScreenPublishID == publishID,
+                  self.activeProvider == .volc,
+                  let activeEngine = self.engine else {
+                self.screenPublishLock.unlock()
+                return
+            }
+            let idx = self.testColorBarFrameIndex
+            self.testColorBarFrameIndex &+= 1
+            let rc = VDVolcExPushTestColorBarFrame(activeEngine, targetW, targetH, idx)
+            self.screenLastPushRC = rc
+            if rc == 0 {
+                self.screenPushFailureStreak = 0
+                self.screenPushedFrameCount &+= 1
+                self.screenNonBlackFrameCount &+= 1
+            }
+            self.screenPublishLock.unlock()
+        }
+        testColorBarTimer = timer
+        timer.resume()
+    }
+
+    private func stopTestColorBarsInternal() {
+        testColorBarTimer?.cancel()
+        testColorBarTimer = nil
     }
 
     @discardableResult
@@ -1187,18 +1370,31 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
     func stopHeyboxScreenPublish() {
         screenPublishRetryWork?.cancel()
         screenPublishRetryWork = nil
+        stopTestColorBarsInternal()
+        stopScreenTelemetryTimer()
         screenPublishLock.lock()
         let wasPublished = localScreenPublished || localScreenAudioPublished
         localScreenPublished = false
         localScreenAudioPublished = false
+        // Only clear activeScreenPublishID; keep nextScreenPublishID strictly monotonic so prior callbacks never match.
         activeScreenPublishID = 0
         screenPushFailureStreak = 0
         screenPushErrorReported = false
         screenAudioPushFailureStreak = 0
         screenAudioPushErrorReported = false
         screenPushedFrameCount = 0
+        screenNonBlackFrameCount = 0
         screenLastPushRC = 0
         screenPublishConfirmed = false
+        screenPublishStateLabel = "等待发布"
+        screenSendStateLabel = "未发首帧"
+        screenInputFPS = 0
+        screenEncFPS = 0
+        screenEncKbps = 0
+        screenEncW = 0
+        screenEncH = 0
+        screenSentFPS = 0
+        screenSentKbps = 0
         screenPublishRetryCount = 0
         lastScreenEncWidth = 0
         lastScreenEncHeight = 0
@@ -1207,8 +1403,9 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         let activeRoom = room
         screenPublishLock.unlock()
         VDVolcExResetScreenVideoState()
-        if localScreenTelemetry != nil {
+        if localScreenTelemetry != nil || localScreenSendingActive {
             localScreenTelemetry = nil
+            localScreenSendingActive = false
             changed()
         }
 
@@ -1284,11 +1481,15 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         case 90, 180, 270: rot = Int32(rotationDegrees)
         default: rot = 0
         }
-        let pushRC = VDVolcExPushScreenVideoFrame(activeEngine, pixelBuffer, timestamp, rot)
+        var nonBlack: Int32 = 0
+        let pushRC = VDVolcExPushScreenVideoFrame(activeEngine, pixelBuffer, timestamp, rot, &nonBlack)
         screenLastPushRC = pushRC
         if pushRC == 0 {
             screenPushFailureStreak = 0
             screenPushedFrameCount &+= 1
+            if nonBlack != 0 {
+                screenNonBlackFrameCount &+= 1
+            }
         } else {
             screenPushFailureStreak += 1
             if screenPushFailureStreak >= 5 && !screenPushErrorReported {
@@ -1963,6 +2164,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
 
         // Volc detach on main thread; blocking leave/destroy runs on volcLifecycleQueue.
         resolveVisibilityWaiters(result: .failure(VoiceError("语音连接已断开")))
+        resolveVolcJoinWaiters(result: .failure(VoiceError("语音连接已断开")))
         volcUserVisible = true
         stopHeyboxScreenPublish()
         let oldRoom = room
@@ -2081,17 +2283,39 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         }
     }
 
+    func rtcEngine(_ engine: ByteRTCEngine, onVideoFrameSendStateChanged streamId: String,
+                   info: ByteRTCStreamInfo, rtcUser user: ByteRTCUser, state: ByteRTCFirstFrameSendState) {
+        guard info.isScreen || info.streamIndex == 1 else { return }
+        let label: String
+        switch state.rawValue {
+        case 0: label = "正在发首帧"
+        case 1: label = "已发首帧"
+        case 2: label = "首帧发送失败"
+        default: label = "发帧态(\(state.rawValue))"
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.engine === engine else { return }
+            self.screenPublishLock.lock()
+            let active = self.localScreenPublished
+            if active {
+                self.screenSendStateLabel = label
+            }
+            self.screenPublishLock.unlock()
+            if active {
+                self.refreshScreenTelemetryOnMain()
+            }
+        }
+    }
+
     func rtcEngine(_ engine: ByteRTCEngine, onRemoteVideoStateChanged streamId: String,
                    info: ByteRTCStreamInfo, withVideoState state: ByteRTCRemoteVideoState,
                    withVideoStateReason reason: ByteRTCRemoteVideoStateChangeReason) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.engine === engine, self.selected == streamId else { return }
-            if state.rawValue == 2 { // Decoding
-                self.firstFrameTimer?.cancel()
-                self.firstFrameTimer = nil
+            if state.rawValue == 2 { // Decoding — keep firstFrameTimer active until onFirstRemoteVideoFrameRendered confirms rendering!
                 self.freezeTimer?.cancel()
                 self.freezeTimer = nil
-                if self.videoStatusText != nil {
+                if self.firstFrameTimer == nil && self.videoStatusText != nil {
                     self.videoStatusText = nil
                     self.changed()
                 }
@@ -2156,6 +2380,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                  state: Int, extraInfo: String) {
         receive(rtcRoom) { media in
             if state == 0 {
+                media.resolveVolcJoinWaiters(result: .success(()))
                 media.syncAudio()
                 // On silent reconnect, re-subscribe active screen video if still available.
                 if let active = media.selected, media.screens[active] != nil {
@@ -2163,7 +2388,9 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                 }
                 media.joined()
             } else if state < 0 {
-                media.failed(state, "RTC 连接已结束（\(state)）")
+                let err = VoiceError("RTC 连接已结束（\(state)）")
+                media.resolveVolcJoinWaiters(result: .failure(err))
+                media.failed(state, err.localizedDescription)
             }
         }
     }
@@ -2235,10 +2462,12 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
             let pubID = media.activeScreenPublishID
             if active {
                 media.screenPublishConfirmed = true
+                media.screenPublishStateLabel = "已发布"
                 media.screenPublishRetryCount = 0
             }
             media.screenPublishLock.unlock()
             guard active, pubID != 0 else { return }
+            media.refreshScreenTelemetryOnMain()
             media.resendLastScreenFrameAsync(expectedPublishID: pubID)
         }
     }
@@ -2248,35 +2477,28 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                  info: ByteRTCStreamInfo, stats: ByteRTCLocalStreamStats) {
         guard info.isScreen || info.streamIndex == 1 || stats.videoStats.isScreen else { return }
         let v = stats.videoStats
-        let sentKbps = Int(v.sentKBitrate.rounded())
+        let inFPS = Int(v.inputFrameRate)
+        let encFPS = Int(v.encoderOutputFrameRate)
         let encKbps = Int(v.encodedBitrate)
-        let kbps = max(sentKbps, encKbps)
-        let fps = max(Int(v.sentFrameRate), Int(v.encoderOutputFrameRate))
+        let sentFPS = Int(v.sentFrameRate)
+        let sentKbps = Int(v.sentKBitrate.rounded())
         let encW = Int(v.encodedFrameWidth)
         let encH = Int(v.encodedFrameHeight)
         receive(rtcRoom) { media in
             media.screenPublishLock.lock()
             let active = media.localScreenPublished
-            let pushed = media.screenPushedFrameCount
-            let lastRC = media.screenLastPushRC
+            if active {
+                media.screenInputFPS = inFPS
+                media.screenEncFPS = encFPS
+                media.screenEncKbps = encKbps
+                media.screenEncW = encW
+                media.screenEncH = encH
+                media.screenSentFPS = sentFPS
+                media.screenSentKbps = sentKbps
+            }
             media.screenPublishLock.unlock()
             guard active else { return }
-            let nextText: String
-            if kbps > 0 {
-                let dim = (encW > 0 && encH > 0) ? "\(encW)×\(encH) · " : ""
-                let rateText = kbps >= 1000
-                    ? String(format: "%.1fMbps", Double(kbps) / 1000.0)
-                    : "\(kbps)kbps"
-                nextText = "推流中 · \(dim)\(fps)fps · \(rateText)"
-            } else if lastRC != 0 {
-                nextText = "推帧异常（RTC \(lastRC)）"
-            } else {
-                nextText = "已送帧 \(pushed) · 等待编码"
-            }
-            if media.localScreenTelemetry != nextText {
-                media.localScreenTelemetry = nextText
-                media.changed()
-            }
+            media.refreshScreenTelemetryOnMain()
         }
     }
 
@@ -2290,10 +2512,12 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                 let pubID = media.activeScreenPublishID
                 if active {
                     media.screenPublishConfirmed = true
+                    media.screenPublishStateLabel = "已发布"
                     media.screenPublishRetryCount = 0
                 }
                 media.screenPublishLock.unlock()
                 if active && pubID != 0 {
+                    media.refreshScreenTelemetryOnMain()
                     media.resendLastScreenFrameAsync(expectedPublishID: pubID)
                 }
                 return
@@ -2306,11 +2530,9 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
             let retries = media.screenPublishRetryCount
             if wasActive && reason.rawValue == 6 && retries < 2 {
                 media.screenPublishRetryCount = retries + 1
+                media.screenPublishStateLabel = "受限(6)重试中"
                 media.screenPublishLock.unlock()
-                // Reason 6 = PublishStreamForbidden (visibility transition still settling on server):
-                // re-assert visibility and re-publish cleanly once visibility propagates.
-                media.localScreenTelemetry = "等待可见状态同步，正在重试推流..."
-                media.changed()
+                media.refreshScreenTelemetryOnMain()
                 _ = media.room?.setUserVisibility(true)
                 media.screenPublishRetryWork?.cancel()
                 let work = DispatchWorkItem { [weak media] in
@@ -2327,9 +2549,12 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                 return
             }
             media.localScreenPublished = false
+            media.screenPublishStateLabel = "已停止(\(reason.rawValue))"
             media.screenPublishLock.unlock()
+            media.stopScreenTelemetryTimer()
             if wasActive {
                 media.localScreenTelemetry = nil
+                media.localScreenSendingActive = false
                 media.changed()
                 media.screenShareStopped("频道停止了屏幕共享发布（\(reason.rawValue)）")
             }

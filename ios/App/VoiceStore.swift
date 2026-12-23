@@ -169,6 +169,7 @@ final class VoiceStore: ObservableObject {
     @Published private(set) var sharePausedReason: String?
     @Published private(set) var shareResolutionText: String?
     @Published private(set) var shareBusy = false
+    @Published private(set) var isTestColorBarActive = false
     @Published var showBroadcastSheet = false
     @Published var pendingStealthShareKind: LocalShareMode?
 
@@ -2102,8 +2103,9 @@ final class VoiceStore: ObservableObject {
         }
 
         do {
+            var forceVisibleReconnect = false
             if auth.upgradeSignalingOnConnect && !signalingInChannel {
-                try await ensureHeyboxSignalingForShare(
+                forceVisibleReconnect = try await ensureHeyboxSignalingForShare(
                     expectedConnID: connID,
                     expectedUserID: accountUID,
                     expectedOpID: opID,
@@ -2119,18 +2121,13 @@ final class VoiceStore: ObservableObject {
                 }
                 return
             }
-            if invisible {
-                try await media.becomeVisibleAsync()
-                guard phase == .listening, connectionID == connID, currentUserID == accountUID,
-                      self.shareOpID == opID, self.pendingBroadcastIPCGen == ipcGen,
-                      broadcastServer.isCurrentClient(ipcGen) else {
-                    if broadcastServer.isCurrentClient(ipcGen) {
-                        broadcastServer.stopActiveBroadcast(reason: "语音频道状态已变更。")
-                    }
-                    return
-                }
-                invisible = false
-            }
+            try await ensureHeyboxVisibleRTCForShare(
+                expectedConnID: connID,
+                expectedUserID: accountUID,
+                expectedOpID: opID,
+                expectedIPCGen: ipcGen,
+                forceReconnect: forceVisibleReconnect
+            )
             let (publishID, actualAudio) = try media.startHeyboxScreenPublish(quality: shareQuality, includeAudio: shareAudioEnabled)
             if shareAudioEnabled != actualAudio {
                 shareAudioEnabled = actualAudio
@@ -2213,10 +2210,11 @@ final class VoiceStore: ObservableObject {
         }
     }
 
+    @discardableResult
     private func ensureHeyboxSignalingForShare(expectedConnID: UUID, expectedUserID: String,
-                                               expectedOpID: UInt64, expectedIPCGen: UInt64? = nil) async throws {
+                                               expectedOpID: UInt64, expectedIPCGen: UInt64? = nil) async throws -> Bool {
         guard phase == .listening, joinedPlatform == .xhh, connectionID == expectedConnID,
-              currentUserID == expectedUserID, shareOpID == expectedOpID, !signalingInChannel else { return }
+              currentUserID == expectedUserID, shareOpID == expectedOpID, !signalingInChannel else { return false }
         if let ipcGen = expectedIPCGen {
             guard pendingBroadcastIPCGen == ipcGen, broadcastServer.isCurrentClient(ipcGen) else {
                 throw CancellationError()
@@ -2229,7 +2227,7 @@ final class VoiceStore: ObservableObject {
         guard !trimmed.isEmpty else {
             throw VoiceError("公开频道共享需要有效的黑盒账号 Cookie")
         }
-        let live = try await Signal.join(room: roomID, channel: chID, cookie: trimmed, rtcOnly: false)
+        var live = try await Signal.join(room: roomID, channel: chID, cookie: trimmed, rtcOnly: false)
         let ipcStillAlive = expectedIPCGen.map { pendingBroadcastIPCGen == $0 && broadcastServer.isCurrentClient($0) } ?? true
         guard phase == .listening, joinedPlatform == .xhh,
               connectionID == expectedConnID, currentUserID == expectedUserID,
@@ -2238,13 +2236,70 @@ final class VoiceStore: ObservableObject {
             if !live.session_id.isEmpty { await Signal.leave(live.session_id) }
             throw CancellationError()
         }
-        credentials?.session_id = live.session_id
-        credentials?.source = "本机实时 · 信令在线"
+        let exp = TicketResolver.storeLive(live, room: roomID)
+        live.source = "本机实时 · 信令在线"
+        live.expireAt = exp
+        let prevCred = credentials
+        credentials = live
         signalingInChannel = true
+        refreshLocalTickets()
         credentialWatcher?.cancel()
         credentialWatcher = nil
         if !live.session_id.isEmpty {
             startSignalMonitor(sessionID: live.session_id)
+        }
+
+        let sameIdentity = (prevCred?.app_id == live.app_id &&
+                            prevCred?.channel_id == live.channel_id &&
+                            prevCred?.user_id == live.user_id)
+        if sameIdentity {
+            let updRC = media.updateVolcToken(live.token)
+            return updRC != 0
+        }
+        return true
+    }
+
+    private func ensureHeyboxVisibleRTCForShare(expectedConnID: UUID, expectedUserID: String,
+                                                expectedOpID: UInt64, expectedIPCGen: UInt64? = nil,
+                                                forceReconnect: Bool) async throws {
+        func stillValid() -> Bool {
+            let ipcOK = expectedIPCGen.map { pendingBroadcastIPCGen == $0 && broadcastServer.isCurrentClient($0) } ?? true
+            return phase == .listening && joinedPlatform == .xhh &&
+                connectionID == expectedConnID && currentUserID == expectedUserID &&
+                shareOpID == expectedOpID && ipcOK
+        }
+
+        var needReconnect = forceReconnect
+        if !needReconnect && (invisible || !media.isVolcVisible) {
+            do {
+                try await media.becomeVisibleAsync()
+                guard stillValid() else { throw CancellationError() }
+                invisible = false
+            } catch {
+                guard stillValid() else { throw CancellationError() }
+                // Fall back to a clean visible RTC reconnect (matching desktop userVisibility=true)
+                // whenever in-place visibility switching times out or is refused.
+                needReconnect = true
+            }
+        }
+
+        if needReconnect {
+            guard let cred = credentials else {
+                throw VoiceError("当前频道凭据缺失，无法切换为可见推流")
+            }
+            let wasMuted = muted
+            let wasMic = mic
+            try await media.reconnectVolcVisibly(cred)
+            guard stillValid() else { throw CancellationError() }
+            invisible = false
+            if wasMuted {
+                try? media.setMuted(true)
+            }
+            if wasMic {
+                if (try? media.microphone(true)) == nil {
+                    mic = false
+                }
+            }
         }
     }
 
@@ -2318,19 +2373,21 @@ final class VoiceStore: ObservableObject {
         }
 
         do {
+            var forceVisibleReconnect = false
             if upgradeSignaling && !signalingInChannel {
-                try await ensureHeyboxSignalingForShare(
+                forceVisibleReconnect = try await ensureHeyboxSignalingForShare(
                     expectedConnID: connID,
                     expectedUserID: accountUID,
                     expectedOpID: opID
                 )
             }
             guard phase == .listening, connectionID == connID, currentUserID == accountUID, self.shareOpID == opID else { return }
-            if invisible {
-                try await media.becomeVisibleAsync()
-                guard phase == .listening, connectionID == connID, currentUserID == accountUID, self.shareOpID == opID else { return }
-                invisible = false
-            }
+            try await ensureHeyboxVisibleRTCForShare(
+                expectedConnID: connID,
+                expectedUserID: accountUID,
+                expectedOpID: opID,
+                forceReconnect: forceVisibleReconnect
+            )
             let (publishID, _) = try media.startHeyboxScreenPublish(quality: shareQuality, includeAudio: false)
 
             shareConfigLock.lock()
@@ -2374,11 +2431,28 @@ final class VoiceStore: ObservableObject {
             case .success(let hasTorch):
                 cameraTorchAvailable = hasTorch
                 cameraTorchOn = false
+                isTestColorBarActive = false
                 shareLifetimeID &+= 1
                 localShareMode = .camera
                 sharePausedReason = nil
                 shareResolutionText = shareQuality.label
-                notice = "已开始黑盒相机共享"
+
+                // Wait briefly for the first real camera frame to reach VolcEngineRTC before announcing on Heybox HTTP.
+                var gotFirstFrame = false
+                for _ in 0..<40 {
+                    if media.pushedScreenFrameCount(for: publishID) > 0 {
+                        gotFirstFrame = true
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(50))
+                    guard phase == .listening, connectionID == connID, currentUserID == accountUID,
+                          self.shareOpID == opID, localShareMode == .camera else { return }
+                }
+                if gotFirstFrame {
+                    notice = "已开始黑盒相机共享"
+                } else {
+                    notice = "相机已启动但尚未产出首帧，请查看下方推流状态"
+                }
                 scheduleHeyboxScreenShareAnnounce(connID: connID, lifetimeID: shareLifetimeID)
             case .failure(let err):
                 shareConfigLock.lock()
@@ -2391,6 +2465,60 @@ final class VoiceStore: ObservableObject {
                 media.stopHeyboxScreenPublish()
                 error = err.localizedDescription
             }
+        } catch {
+            if !(error is CancellationError) {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    func startHeyboxTestColorBars() async {
+        guard phase == .listening, joinedPlatform == .xhh, !shareBusy, let connID = connectionID else { return }
+        let accountUID = currentUserID
+        shareOpID &+= 1
+        let opID = shareOpID
+        shareBusy = true
+        defer { if self.shareOpID == opID { self.shareBusy = false } }
+
+        broadcastAuthorization = nil
+        broadcastServer.stopListening()
+        if localShareMode != .none {
+            await stopHeyboxLocalShare(stopExtension: true)
+            guard phase == .listening, connectionID == connID, currentUserID == accountUID, self.shareOpID == opID else { return }
+        }
+
+        do {
+            var forceVisibleReconnect = false
+            if !signalingInChannel {
+                forceVisibleReconnect = try await ensureHeyboxSignalingForShare(
+                    expectedConnID: connID,
+                    expectedUserID: accountUID,
+                    expectedOpID: opID
+                )
+            }
+            guard phase == .listening, connectionID == connID, currentUserID == accountUID, self.shareOpID == opID else { return }
+            try await ensureHeyboxVisibleRTCForShare(
+                expectedConnID: connID,
+                expectedUserID: accountUID,
+                expectedOpID: opID,
+                forceReconnect: forceVisibleReconnect
+            )
+            let (publishID, _) = try media.startHeyboxScreenPublish(quality: shareQuality, includeAudio: false)
+            media.startTestColorBars(quality: shareQuality, publishID: publishID)
+
+            shareConfigLock.lock()
+            activeShareGeneration &+= 1
+            activeShareSource = .screen
+            activeMediaPublishID = publishID
+            shareConfigLock.unlock()
+
+            shareLifetimeID &+= 1
+            isTestColorBarActive = true
+            localShareMode = .screen
+            sharePausedReason = nil
+            shareResolutionText = "彩条 \(shareQuality.longEdge)×\(shareQuality.shortEdge)"
+            notice = "已开始 I420 彩条诊断推流"
+            scheduleHeyboxScreenShareAnnounce(connID: connID, lifetimeID: shareLifetimeID)
         } catch {
             if !(error is CancellationError) {
                 self.error = error.localizedDescription
@@ -2449,6 +2577,7 @@ final class VoiceStore: ObservableObject {
         media.stopHeyboxScreenPublish()
 
         localShareMode = .none
+        isTestColorBarActive = false
         cameraTorchAvailable = false
         cameraTorchOn = false
         sharePausedReason = nil
@@ -2496,6 +2625,7 @@ final class VoiceStore: ObservableObject {
         media.stopHeyboxScreenPublish()
 
         localShareMode = .none
+        isTestColorBarActive = false
         cameraTorchAvailable = false
         cameraTorchOn = false
         sharePausedReason = nil

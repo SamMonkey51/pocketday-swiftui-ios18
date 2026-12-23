@@ -189,6 +189,20 @@ bool ConvertPixelBufferToI420(CVPixelBufferRef pixelBuffer,
     return true;
 }
 
+bool SampleI420NonBlack(const std::vector<uint8_t> &buf, int w, int h) {
+    if (w < 4 || h < 4 || buf.size() < static_cast<size_t>(w) * static_cast<size_t>(h)) {
+        return false;
+    }
+    for (int row = 1; row <= 3; ++row) {
+        for (int col = 1; col <= 3; ++col) {
+            if (buf[static_cast<size_t>(h * row / 4) * static_cast<size_t>(w) + static_cast<size_t>(w * col / 4)] > 25) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 int PushCachedI420Locked(bytertc::IRTCEngineEx *ex, CachedI420Frame &cache) {
     if (!ex || cache.width < 2 || cache.height < 2) {
         return -2;
@@ -283,8 +297,10 @@ int VDVolcExSetScreenEncoderConfig(ByteRTCEngine * _Nonnull engine,
 int VDVolcExPushScreenVideoFrame(ByteRTCEngine * _Nonnull engine,
                                  CVPixelBufferRef _Nonnull pixelBuffer,
                                  CMTime timestamp,
-                                 int rotationDegrees) {
+                                 int rotationDegrees,
+                                 int * _Nullable outNonBlack) {
     (void)timestamp;
+    if (outNonBlack) *outNonBlack = 0;
     if (!engine || !pixelBuffer) {
         return -2;
     }
@@ -303,6 +319,82 @@ int VDVolcExPushScreenVideoFrame(ByteRTCEngine * _Nonnull engine,
     cache.width = w;
     cache.height = h;
     cache.rotation = ToVolcRotation(rotationDegrees);
+    if (outNonBlack) {
+        *outNonBlack = SampleI420NonBlack(cache.data, w, h) ? 1 : 0;
+    }
+    return PushCachedI420Locked(ex, cache);
+}
+
+int VDVolcExPushTestColorBarFrame(ByteRTCEngine * _Nonnull engine,
+                                  int width,
+                                  int height,
+                                  int frameIndex) {
+    if (!engine) {
+        return -2;
+    }
+    bytertc::IRTCEngineEx *ex = VDGetNativeEngineEx(engine);
+    if (!ex) {
+        return -201;
+    }
+    const int evenW = width & ~1;
+    const int evenH = height & ~1;
+    if (evenW < 16 || evenH < 16 || evenW > 4096 || evenH > 4096) {
+        return -2;
+    }
+
+    // 8 standard BT.601 color bars: white, yellow, cyan, green, magenta, red, blue, dark gray
+    static const uint8_t kBarY[8] = { 235, 210, 170, 145, 106,  81,  41,  64 };
+    static const uint8_t kBarU[8] = { 128,  16, 166,  54, 202,  90, 240, 128 };
+    static const uint8_t kBarV[8] = { 128, 146,  16,  34, 222, 240, 110, 128 };
+
+    CachedI420Frame &cache = ScreenFrameCache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    const size_t yArea = static_cast<size_t>(evenW) * static_cast<size_t>(evenH);
+    const int halfW = evenW / 2;
+    const int halfH = evenH / 2;
+    const size_t uvArea = static_cast<size_t>(halfW) * static_cast<size_t>(halfH);
+    cache.data.resize(yArea + uvArea * 2);
+    uint8_t *yDst = cache.data.data();
+    uint8_t *uDst = yDst + yArea;
+    uint8_t *vDst = uDst + uvArea;
+
+    const int bandY = (frameIndex * 12) % evenH;
+    const int bandH = std::max(16, evenH / 16);
+
+    for (int row = 0; row < evenH; ++row) {
+        uint8_t *yRow = yDst + static_cast<size_t>(row) * evenW;
+        const bool inBand = (row >= bandY && row < bandY + bandH);
+        if (inBand) {
+            std::memset(yRow, 235, static_cast<size_t>(evenW));
+        } else {
+            for (int col = 0; col < evenW; ++col) {
+                int bar = (col * 8) / evenW;
+                if (bar > 7) bar = 7;
+                yRow[col] = kBarY[bar];
+            }
+        }
+    }
+    for (int row = 0; row < halfH; ++row) {
+        uint8_t *uRow = uDst + static_cast<size_t>(row) * halfW;
+        uint8_t *vRow = vDst + static_cast<size_t>(row) * halfW;
+        const int fullRow = row * 2;
+        const bool inBand = (fullRow >= bandY && fullRow < bandY + bandH);
+        if (inBand) {
+            std::memset(uRow, 128, static_cast<size_t>(halfW));
+            std::memset(vRow, 128, static_cast<size_t>(halfW));
+        } else {
+            for (int col = 0; col < halfW; ++col) {
+                int bar = (col * 8) / halfW;
+                if (bar > 7) bar = 7;
+                uRow[col] = kBarU[bar];
+                vRow[col] = kBarV[bar];
+            }
+        }
+    }
+
+    cache.width = evenW;
+    cache.height = evenH;
+    cache.rotation = bytertc::kVideoRotation0;
     return PushCachedI420Locked(ex, cache);
 }
 
