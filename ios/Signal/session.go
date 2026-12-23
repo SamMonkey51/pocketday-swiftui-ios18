@@ -48,10 +48,11 @@ type voiceSession struct {
 	id, channelID string
 	userID        string
 	*channelSocket
-	active       atomic.Bool
-	screenOnce   sync.Once
-	screenSem    chan struct{}
-	screenReport *screenAnnouncement
+	active          atomic.Bool
+	closing         atomic.Bool
+	screenOnce      sync.Once
+	screenSem       chan struct{}
+	screenReport    *screenAnnouncement
 	cancelMu        sync.Mutex
 	screenCancel    context.CancelFunc
 	screenCancelSeq uint64
@@ -137,8 +138,14 @@ func acquireChannel(ctx context.Context, ws *channelSocket, channels []channelOp
 	if err := writeExitChannel(ws, channelID); err != nil {
 		return credentials{}, fmt.Errorf("发送频道退出信令失败: %w", err)
 	}
-	// Briefly wait for the exit_channel ack so the exit frame is processed before closing TCP.
-	_, _ = waitRPC(ws.webSocket, 2, 350*time.Millisecond)
+	// Require server acknowledgement of exit_channel before reporting stealth prefetch success.
+	exitAck, err := waitRPC(ws.webSocket, 2, 3*time.Second)
+	if err != nil {
+		return credentials{}, fmt.Errorf("等待频道退出信令确认失败: %w", err)
+	}
+	if stringValue(exitAck, "status") != "ok" {
+		return credentials{}, errors.New("服务器拒绝频道退出信令，已中止预取以保护隐身")
+	}
 	if !stop() {
 		return credentials{}, ctx.Err()
 	}
@@ -178,8 +185,19 @@ func joinChannel(ctx context.Context, ws *channelSocket, channels []channelOptio
 		if err := writeExitChannel(ws, channelID); err != nil {
 			return nil, credentials{}, fmt.Errorf("发送频道退出信令失败: %w", err)
 		}
+		exitAck, err := waitRPC(ws.webSocket, 2, 3*time.Second)
+		if err != nil {
+			_ = writeExitChannel(ws, channelID)
+			return nil, credentials{}, fmt.Errorf("频道退出信令未被服务端确认，已中止以保护隐身: %w", err)
+		}
+		if stringValue(exitAck, "status") != "ok" {
+			return nil, credentials{}, errors.New("服务器拒绝频道退出信令，已中止以保护隐身")
+		}
 	}
 	if !stop() {
+		if !rtcOnly {
+			_ = writeExitChannel(ws, channelID)
+		}
 		return nil, credentials{}, ctx.Err()
 	}
 	sess := &voiceSession{id: c.Session, channelID: channelID, userID: userID, channelSocket: ws}
@@ -232,12 +250,13 @@ func (s *voiceSession) maintain() {
 }
 
 func (s *voiceSession) close() {
+	s.closing.Store(true)
 	wasActive := s.active.Swap(false)
 	// Cancel any in-flight screen-share HTTP request immediately so teardown stays bounded.
 	s.cancelScreenRequest()
 	// Always attempt idempotent HTTP /screen_share/end cleanup even if the WebSocket already dropped.
 	endCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	_ = s.endScreenShare(endCtx)
+	_ = s.endScreenShareTerminal(endCtx)
 	cancel()
 	if wasActive && !s.channelExited.Swap(true) && s.channelSocket != nil && s.channelSocket.webSocket != nil {
 		_ = writeExitChannel(s.channelSocket, s.channelID)

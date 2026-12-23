@@ -4,6 +4,7 @@ import AVKit
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
     static var orientationMask: UIInterfaceOrientationMask = .portrait
+    @MainActor static var activeStagePresentationID: UUID?
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
@@ -3351,7 +3352,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.8.1")
+                            Text("v0.8.2")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
@@ -3400,6 +3401,7 @@ private struct VoiceStageView: View {
     @State private var waitExpired = false
     @State private var lastExitFullscreenAt = Date.distantPast
     @State private var expandedMemberVolumeID: String?
+    @State private var stagePresentationID = UUID()
 
     private var isFullscreen: Bool {
         guard store.phase == .listening else { return false }
@@ -3464,6 +3466,7 @@ private struct VoiceStageView: View {
                 .preferredColorScheme(VDTheme.scheme)
         }
         .onAppear {
+            AppDelegate.activeStagePresentationID = stagePresentationID
             UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
@@ -3502,7 +3505,10 @@ private struct VoiceStageView: View {
             if fullscreenMode != .none {
                 fullscreenMode = .none
             }
+            let leavingID = stagePresentationID
             Task { @MainActor in
+                guard AppDelegate.activeStagePresentationID == leavingID else { return }
+                AppDelegate.activeStagePresentationID = nil
                 AppDelegate.setOrientation(landscape: false, preferred: .portrait)
             }
         }

@@ -42,6 +42,7 @@ final class SharePicture: NSObject, AVPictureInPictureControllerDelegate {
     private weak var host: UIView?
     private weak var configuredHost: UIView?
     private var setupTask: Task<Void, Never>?
+    private var setupTaskID: UInt64 = 0
     var failure: ((String) -> Void)?
 
     func prepare(_ view: UIView, host: UIView) {
@@ -83,10 +84,17 @@ final class SharePicture: NSObject, AVPictureInPictureControllerDelegate {
     private func schedulePiPSetup(for targetHost: UIView) {
         setupTask?.cancel()
         setupTask = nil
+        setupTaskID &+= 1
+        let taskID = setupTaskID
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
         setupTask = Task { @MainActor [weak self, weak targetHost] in
+            defer {
+                if let self, self.setupTaskID == taskID {
+                    self.setupTask = nil
+                }
+            }
             do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-            guard let self, let targetHost, self.host === targetHost else { return }
+            guard let self, let targetHost, self.setupTaskID == taskID, self.host === targetHost else { return }
             self.rebuildControllerIfReady(for: targetHost)
         }
     }

@@ -23,6 +23,8 @@ enum BroadcastPacketType: UInt8 {
     case audioApp = 4
     case stop = 5
     case reject = 6
+    case pause = 7
+    case resume = 8
 }
 
 enum BroadcastAcceptDecision {

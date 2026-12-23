@@ -197,6 +197,10 @@ func TestRTCOnlyImmediateExitAndNoDuplicateExit(t *testing.T) {
 		if err := json.Unmarshal(payload, &req); err != nil || req.Method != "chatroom/channel/exit_channel" {
 			t.Errorf("expected immediate exit_channel, got %s %v", payload, err)
 		}
+		if err := server.WriteJSON(map[string]any{"id": 2, "status": "ok"}); err != nil {
+			serverDone <- err
+			return
+		}
 		// After session.close(), socket should close without sending a second exit_channel.
 		extra, err := server.readText(time.Second)
 		if err == nil {
@@ -214,6 +218,38 @@ func TestRTCOnlyImmediateExitAndNoDuplicateExit(t *testing.T) {
 	session.close()
 	if err := <-serverDone; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRTCOnlyFailsWhenExitAckRejectedOrClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reject bool
+	}{
+		{"exit_rejected", true},
+		{"exit_closed_without_ack", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local, remote := net.Pipe()
+			defer local.Close()
+			defer remote.Close()
+			client := &channelSocket{webSocket: &webSocket{conn: local, r: bufio.NewReader(local)}, roomID: "12", wsID: "sid"}
+			server := &webSocket{conn: remote, r: bufio.NewReader(remote)}
+			go func() {
+				_, _ = server.readText(time.Second)
+				_ = server.WriteJSON(map[string]any{"id": 1, "status": "ok", "result": map[string]string{"app_id": "app", "token": "tok", "api_type": "volc"}})
+				_, _ = server.readText(time.Second)
+				if tc.reject {
+					_ = server.WriteJSON(map[string]any{"id": 2, "status": "failed", "msg": "denied"})
+				} else {
+					_ = remote.Close()
+				}
+			}()
+			session, cred, err := joinChannel(context.Background(), client, []channelOption{{ChannelID: "34"}}, "34", "56", true)
+			if err == nil || session != nil || cred.Token != "" {
+				t.Fatalf("expected rtc_only failure when exit ack fails, got session=%v cred=%+v err=%v", session, cred, err)
+			}
+		})
 	}
 }
 

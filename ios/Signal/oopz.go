@@ -2466,6 +2466,16 @@ func enterOopzVoiceChannel(ctx context.Context, auth oopzAuth, areaID, channelID
 	if err != nil {
 		return oopzEnterVoiceResult{}, err
 	}
+	// Install compensating quitChannel cleanup immediately after server accepted entry,
+	// so invalid credentials or mid-flight cancellation never leave a live Oopz membership behind.
+	shouldCompensateQuit := true
+	defer func() {
+		if shouldCompensateQuit {
+			quitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = quitOopzVoiceChannel(quitCtx, auth, areaID, channelID)
+			cancel()
+		}
+	}()
 	obj, _ := data.(map[string]any)
 	nowSec := time.Now().Unix()
 	out := oopzEnterVoiceResult{
@@ -2547,10 +2557,18 @@ func enterOopzVoiceChannel(ctx context.Context, auth oopzAuth, areaID, channelID
 	}
 
 	if rtcOnly {
-		if err := quitOopzVoiceChannel(ctx, auth, areaID, channelID); err == nil {
-			out.ChannelExited = true
+		quitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := quitOopzVoiceChannel(quitCtx, auth, areaID, channelID)
+		cancel()
+		if err != nil {
+			// Keep shouldCompensateQuit = true for one more bounded attempt in defer, and fail stealth entry clearly.
+			return oopzEnterVoiceResult{}, fmt.Errorf("Oopz 退出频道信令失败，已中止以保护隐身: %w", err)
 		}
+		out.ChannelExited = true
+		shouldCompensateQuit = false
+		return out, nil
 	}
+	shouldCompensateQuit = false
 	return out, nil
 }
 

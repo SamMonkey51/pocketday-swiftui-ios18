@@ -16,6 +16,14 @@ type screenAnnouncement struct {
 	sessionID string
 }
 
+// screenRejectionError distinguishes a confirmed upstream refusal (safe to clear optimistic state)
+// from ambiguous network/timeout/decode failures where the server may have accepted /start.
+type screenRejectionError struct {
+	msg string
+}
+
+func (e *screenRejectionError) Error() string { return e.msg }
+
 func validShareQuality(resolution, fps int64) bool {
 	switch resolution {
 	case 360, 480, 720, 1080, 1440, 2160:
@@ -53,6 +61,9 @@ func postSignedRoomJSON(ctx context.Context, cookie, roomID, path string, payloa
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			return nil, &screenRejectionError{msg: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+		}
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	var env map[string]any
@@ -66,7 +77,7 @@ func postSignedRoomJSON(ctx context.Context, cookie, roomID, path string, payloa
 		if msg == "" {
 			msg = "服务端未接受请求"
 		}
-		return nil, errors.New(msg)
+		return nil, &screenRejectionError{msg: msg}
 	}
 	res := mapValue(env, "result")
 	if res == nil {
@@ -116,9 +127,14 @@ func (s *voiceSession) cancelScreenRequest() {
 	}
 }
 
-func (s *voiceSession) registerCancel(ctx context.Context) (context.Context, func()) {
+func (s *voiceSession) registerCancel(ctx context.Context, allowDuringClose bool) (context.Context, func(), error) {
 	reqCtx, cancel := context.WithCancel(ctx)
 	s.cancelMu.Lock()
+	if !allowDuringClose && s.closing.Load() {
+		s.cancelMu.Unlock()
+		cancel()
+		return nil, func() {}, context.Canceled
+	}
 	prev := s.screenCancel
 	s.screenCancelSeq++
 	seq := s.screenCancelSeq
@@ -134,7 +150,7 @@ func (s *voiceSession) registerCancel(ctx context.Context) (context.Context, fun
 			s.screenCancel = nil
 		}
 		s.cancelMu.Unlock()
-	}
+	}, nil
 }
 
 func (s *voiceSession) startOrUpdateScreenShare(ctx context.Context, cookie string, resolution, frameRate int64) error {
@@ -146,7 +162,10 @@ func (s *voiceSession) startOrUpdateScreenShare(ctx context.Context, cookie stri
 		return errors.New("共享需要当前频道账号的有效 Cookie")
 	}
 
-	reqCtx, cleanup := s.registerCancel(ctx)
+	reqCtx, cleanup, regErr := s.registerCancel(ctx, false)
+	if regErr != nil {
+		return regErr
+	}
 	defer cleanup()
 
 	if err := s.lockScreen(reqCtx); err != nil {
@@ -154,7 +173,7 @@ func (s *voiceSession) startOrUpdateScreenShare(ctx context.Context, cookie stri
 	}
 	defer s.unlockScreen()
 
-	if s.channelID == "" || s.channelExited.Load() || !s.active.Load() {
+	if s.closing.Load() || s.channelID == "" || s.channelExited.Load() || !s.active.Load() {
 		return errors.New("请先在共享频道保留房间信令")
 	}
 
@@ -169,8 +188,8 @@ func (s *voiceSession) startOrUpdateScreenShare(ctx context.Context, cookie stri
 		payload["session_id"] = s.screenReport.sessionID
 	}
 
-	// Optimistically record cookie before network call so if canceled mid-flight after server accepted,
-	// subsequent endScreenShare() still issues an idempotent /screen_share/end cleanup.
+	// Optimistically record cookie before network call so if transport/timeout/decode fails
+	// ambiguously after server accepted, subsequent endScreenShare() still issues /screen_share/end.
 	prevReport := s.screenReport
 	if prevReport == nil {
 		s.screenReport = &screenAnnouncement{cookie: trimmed}
@@ -178,8 +197,9 @@ func (s *voiceSession) startOrUpdateScreenShare(ctx context.Context, cookie stri
 
 	res, err := postSignedRoomJSON(reqCtx, trimmed, s.roomID, path, payload)
 	if err != nil {
-		// Restore nil only if error wasn't a mid-flight cancellation (e.g. clear rejection).
-		if prevReport == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		// Clear optimistic announcement only on confirmed upstream refusal (4xx or status != ok).
+		var rej *screenRejectionError
+		if prevReport == nil && errors.As(err, &rej) {
 			s.screenReport = nil
 		}
 		return fmt.Errorf("黑盒共享上报失败：%w", err)
@@ -193,7 +213,18 @@ func (s *voiceSession) startOrUpdateScreenShare(ctx context.Context, cookie stri
 }
 
 func (s *voiceSession) endScreenShare(ctx context.Context) error {
-	reqCtx, cleanup := s.registerCancel(ctx)
+	return s.endScreenShareInternal(ctx, false)
+}
+
+func (s *voiceSession) endScreenShareTerminal(ctx context.Context) error {
+	return s.endScreenShareInternal(ctx, true)
+}
+
+func (s *voiceSession) endScreenShareInternal(ctx context.Context, allowDuringClose bool) error {
+	reqCtx, cleanup, regErr := s.registerCancel(ctx, allowDuringClose)
+	if regErr != nil {
+		return regErr
+	}
 	defer cleanup()
 
 	if err := s.lockScreen(reqCtx); err != nil {

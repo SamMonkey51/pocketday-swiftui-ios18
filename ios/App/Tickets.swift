@@ -330,6 +330,27 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
 }
 
 enum TicketResolver {
+    static func isPrivateOrLocalHost(_ host: String) -> Bool {
+        let lower = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        if lower == "localhost" || lower.hasSuffix(".local") || lower == "::1" {
+            return true
+        }
+        if lower.hasPrefix("fe80:") || lower.hasPrefix("fc") || lower.hasPrefix("fd") {
+            return lower.contains(":")
+        }
+        let parts = lower.split(separator: ".")
+        if parts.count == 4, let a = Int(parts[0]), let b = Int(parts[1]),
+           let c = Int(parts[2]), let d = Int(parts[3]),
+           (0...255).contains(a), (0...255).contains(b), (0...255).contains(c), (0...255).contains(d) {
+            if a == 127 || a == 10 { return true }
+            if a == 192 && b == 168 { return true }
+            if a == 172 && (16...31).contains(b) { return true }
+            if a == 169 && b == 254 { return true }
+            if a == 100 && (64...127).contains(b) { return true } // Tailscale / CGNAT
+        }
+        return false
+    }
+
     static func baseComponents(_ raw: String) -> URLComponents? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -338,15 +359,25 @@ enum TicketResolver {
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
             normalized = trimmed
         } else if trimmed.hasPrefix("[") {
-            normalized = "http://" + trimmed
+            let hostPart = trimmed.split(separator: "]", maxSplits: 1).first.map(String.init) ?? trimmed
+            let scheme = isPrivateOrLocalHost(hostPart) ? "http://" : "https://"
+            normalized = scheme + trimmed
         } else {
             let colons = trimmed.filter { $0 == ":" }.count
             if colons > 1 {
-                normalized = "http://[\(trimmed)]:18790"
+                let scheme = isPrivateOrLocalHost(trimmed) ? "http://" : "https://"
+                normalized = scheme + "[\(trimmed)]:18790"
             } else if colons == 1 {
-                normalized = "http://" + trimmed
+                let hostPart = String(trimmed.split(separator: ":", maxSplits: 1).first ?? "")
+                let scheme = isPrivateOrLocalHost(hostPart) ? "http://" : "https://"
+                normalized = scheme + trimmed
             } else {
-                normalized = "http://" + trimmed + ":18790"
+                let hostPart = String(trimmed.split(separator: "/", maxSplits: 1).first ?? "")
+                if isPrivateOrLocalHost(hostPart) {
+                    normalized = "http://" + trimmed + ":18790"
+                } else {
+                    normalized = "https://" + trimmed
+                }
             }
         }
         guard let url = URLComponents(string: normalized),
@@ -443,6 +474,12 @@ enum TicketResolver {
     }
 
     static func syncCookie(address: String, key: String, user: String, cookie: String) async throws {
+        guard let comps = baseComponents(address), let host = comps.host else {
+            throw VoiceError("远端服务器地址格式无效")
+        }
+        if comps.scheme?.lowercased() == "http" && !isPrivateOrLocalHost(host) {
+            throw VoiceError("为保护账号安全，向公网远端服务同步 Cookie 时必须使用 HTTPS")
+        }
         let body = try JSONEncoder().encode(["cookie": cookie])
         struct Receipt: Decodable { let saved: Bool; let user_id: String }
         let (data, _) = try await send(address, key: key, user: user, method: "POST", path: "api/remote/cookie", body: body, timeout: 8)

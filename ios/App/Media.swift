@@ -152,9 +152,161 @@ private final class AgoraWatchProxy: NSObject, AgoraRtcEngineDelegate {
     }
 }
 
+private final class AgoraMainProxy: NSObject, AgoraRtcEngineDelegate {
+    let token: UUID
+    weak var owner: Media?
+
+    init(token: UUID, owner: Media) {
+        self.token = token
+        self.owner = owner
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, didJoinChannel channel: String, withUid uid: UInt, elapsed: Int) {
+        let tok = token
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleAgoraDidJoin(engine: engine, token: tok, channel: channel, uid: uid)
+        }
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, didOccurError errorCode: AgoraErrorCode) {
+        let code = errorCode.rawValue
+        guard code != 0 else { return }
+        let tok = token
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleAgoraError(engine: engine, token: tok, code: code)
+        }
+    }
+
+    func rtcEngineRequestToken(_ engine: AgoraRtcEngineKit) {
+        let tok = token
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleAgoraRequestToken(engine: engine, token: tok)
+        }
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, connectionChangedTo state: AgoraConnectionState,
+                   reason: AgoraConnectionChangedReason) {
+        let tok = token
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleAgoraConnectionChanged(engine: engine, token: tok, state: state, reason: reason)
+        }
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, didJoinedOfUid uid: UInt, elapsed: Int) {
+        let tok = token
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleAgoraUserJoined(engine: engine, token: tok, uid: uid)
+        }
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, didUpdatedUserInfo userInfo: AgoraUserInfo, withUid uid: UInt) {
+        let account = userInfo.userAccount ?? ""
+        guard !account.isEmpty else { return }
+        let tok = token
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleAgoraUpdatedUserInfo(engine: engine, token: tok, account: account, uid: uid)
+        }
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, didOfflineOfUid uid: UInt, reason: AgoraUserOfflineReason) {
+        let tok = token
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleAgoraUserOffline(engine: engine, token: tok, uid: uid)
+        }
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, remoteVideoStateChangedOfUid uid: UInt,
+                   state: AgoraVideoRemoteState, reason: AgoraVideoRemoteReason, elapsed: Int) {
+        let tok = token
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleAgoraRemoteVideoState(engine: engine, token: tok, uid: uid, state: state)
+        }
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, firstRemoteVideoDecodedOfUid uid: UInt, size: CGSize, elapsed: Int) {
+        let tok = token
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleAgoraFirstRemoteVideoDecoded(engine: engine, token: tok, uid: uid)
+        }
+    }
+
+    func rtcEngine(_ engine: AgoraRtcEngineKit, reportAudioVolumeIndicationOfSpeakers speakers: [AgoraRtcAudioVolumeInfo],
+                   totalVolume: Int) {
+        let tok = token
+        let snapshot: [(uid: UInt, volume: Int, vad: Bool)] = speakers.map { ($0.uid, Int($0.volume), $0.vad != 0) }
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleAgoraVolumeIndication(engine: engine, token: tok, speakers: snapshot)
+        }
+    }
+}
+
+private final class TRTCDelegateProxy: NSObject, TRTCCloudDelegate {
+    let token: UUID
+    weak var owner: Media?
+
+    init(token: UUID, owner: Media) {
+        self.token = token
+        self.owner = owner
+    }
+
+    func onEnterRoom(_ result: Int) {
+        let tok = token
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleTRTCEnterRoom(token: tok, result: result)
+        }
+    }
+
+    func onError(_ errCode: TXLiteAVError, errMsg: String?, extInfo: [AnyHashable: Any]?) {
+        let code = Int(errCode.rawValue)
+        guard code != 0 else { return }
+        let tok = token
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleTRTCError(token: tok, code: code, errMsg: errMsg)
+        }
+    }
+
+    func onExitRoom(_ reason: Int) {
+        let tok = token
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleTRTCExitRoom(token: tok, reason: reason)
+        }
+    }
+
+    func onUserSubStreamAvailable(_ userId: String, available: Bool) {
+        let tok = token
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleTRTCSubStreamAvailable(token: tok, userId: userId, available: available)
+        }
+    }
+
+    func onFirstVideoFrame(_ userId: String, streamType: TRTCVideoStreamType, width: Int32, height: Int32) {
+        guard streamType == .sub else { return }
+        let tok = token
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleTRTCFirstVideoFrame(token: tok, userId: userId)
+        }
+    }
+
+    func onRemoteUserLeaveRoom(_ userId: String, reason: Int) {
+        let tok = token
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleTRTCRemoteUserLeave(token: tok, userId: userId)
+        }
+    }
+
+    func onUserVoiceVolume(_ userVolumes: [TRTCVolumeInfo], totalVolume: Int) {
+        let tok = token
+        let snapshot: [(userId: String, volume: Int)] = userVolumes.map { ($0.userId ?? "", Int($0.volume)) }
+        DispatchQueue.main.async { [weak owner] in
+            owner?.handleTRTCVoiceVolume(token: tok, volumes: snapshot)
+        }
+    }
+}
+
 // All mutations and UI notifications run on the main queue. A callback queued by
 // a previous room must never attach a stream to the next room's canvas.
-final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRtcEngineDelegate, AgoraAudioFrameDelegate, TRTCCloudDelegate, TRTCAudioFrameDelegate {
+final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAudioFrameDelegate, TRTCAudioFrameDelegate {
+    private static let volcLifecycleQueue = DispatchQueue(label: "org.voicedesk.volc.lifecycle", qos: .userInitiated)
     private(set) var activeProvider: RTCProvider = .volc
     private var sessionToken = UUID()
 
@@ -168,6 +320,11 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     private let screenPublishLock = NSLock()
     private var localScreenPublished = false
     private var localScreenAudioPublished = false
+    private var activeScreenPublishID: UInt64 = 0
+    private var screenPushFailureStreak = 0
+    private var screenPushErrorReported = false
+    private var screenAudioPushFailureStreak = 0
+    private var screenAudioPushErrorReported = false
     private var lastScreenEncWidth = 0
     private var lastScreenEncHeight = 0
     private var lastScreenEncFPS = 0
@@ -175,6 +332,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
 
     // Agora RTC (OOPZ)
     private var agoraEngine: AgoraRtcEngineKit?
+    private var agoraMainProxy: AgoraMainProxy?
     private var agoraMainChannel = ""
     private var agoraLocalAccount = ""
     private var agoraUIDToAccount: [UInt: String] = [:]
@@ -189,6 +347,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
 
     // TRTC (OOPZ)
     private var trtcCloud: TRTCCloud?
+    private var trtcDelegateProxy: TRTCDelegateProxy?
     private var trtcLocalUser = ""
     private var trtcActiveSubWatchUser: String?
     private var trtcSubViewStarted = false
@@ -215,6 +374,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     private var isMutedPlayback = false
 
     // Raw PCM mic metering for Agora & TRTC (pre-mute so voice gate never deadlocks while muted)
+    private let micMeterLock = NSLock()
     private var rawMicPeakDB: Int = -100
     private var rawMicPeakLinear: Int = 0
     private var rawMicFrameCount: Int = 0
@@ -730,12 +890,18 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     }
 
     private func connectVolc(_ c: Credentials, invisible: Bool) throws {
+        // Ensure any in-flight async Volc teardown on volcLifecycleQueue finishes before constructing a new engine.
+        Self.volcLifecycleQueue.sync {}
         let config = ByteRTCEngineConfig()
         config.appID = c.app_id
         config.parameters = [:]
-        engine = ByteRTCEngineEx.createRTCEngineEx(config, delegate: self)
-        guard let engine, let target = engine.createRTCRoomEx(c.channel_id) else {
-            if engine != nil { ByteRTCEngineEx.destroyRTCVideoEx() }
+        // Use createRTCEngineExMulti/destroyRTCEngineExMulti to bypass a VolcEngineRTC 3.60.108
+        // iOS SDK bug where createRTCEngineEx (isMulti=NO) constructs plain IRTCEngine instead
+        // of IRTCEngineEx and causes destroyRTCEngineEx to leak the C++ engine / UAF on leave.
+        let created = ByteRTCEngineEx.createRTCEngineExMulti(config, delegate: self) as? ByteRTCEngineEx
+        engine = created
+        guard let engine = created, let target = engine.createRTCRoomEx(c.channel_id) else {
+            if let old = created { ByteRTCEngineEx.destroyRTCEngineExMulti(old) }
             engine = nil
             throw VoiceError("无法创建 RTC 房间")
         }
@@ -768,7 +934,14 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         settings.isAutoSubscribeAudio = false
         settings.isAutoSubscribeVideo = false
         let status = target.joinRoom(c.token, userInfo: user, userVisibility: !invisible, roomConfig: settings)
-        guard status == 0 else { throw VoiceError("RTC 入房失败（\(status)）") }
+        guard status == 0 else {
+            target.delegate = nil
+            target.destroy()
+            room = nil
+            ByteRTCEngineEx.destroyRTCEngineExMulti(engine)
+            self.engine = nil
+            throw VoiceError("RTC 入房失败（\(status)）")
+        }
     }
 
     private func connectAgora(_ c: Credentials) throws {
@@ -776,7 +949,10 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         config.appId = c.app_id
         config.channelProfile = .liveBroadcasting
         config.audioScenario = .gameStreaming
-        let kit = AgoraRtcEngineKit.sharedEngine(with: config, delegate: self)
+        let proxy = AgoraMainProxy(token: sessionToken, owner: self)
+        let kit = AgoraRtcEngineKit.sharedEngine(with: config, delegate: proxy)
+        kit.delegate = proxy
+        agoraMainProxy = proxy
         agoraEngine = kit
         agoraMainChannel = c.channel_id
         agoraLocalAccount = c.user_id
@@ -809,6 +985,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             rc = kit.joinChannel(byToken: c.token, channelId: c.channel_id, userAccount: c.user_id, mediaOptions: opts, joinSuccess: nil)
         }
         guard rc == 0 else {
+            kit.delegate = nil
+            agoraMainProxy = nil
             AgoraRtcEngineKit.destroy()
             agoraEngine = nil
             throw VoiceError("Oopz Agora 入房失败（\(rc)）")
@@ -820,9 +998,11 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             throw VoiceError("Oopz TRTC AppID 无效")
         }
         let cloud = TRTCCloud.sharedInstance()
+        let proxy = TRTCDelegateProxy(token: sessionToken, owner: self)
+        trtcDelegateProxy = proxy
         trtcCloud = cloud
         trtcLocalUser = c.user_id
-        cloud.addDelegate(self)
+        cloud.addDelegate(proxy)
 
         let params = TRTCParams()
         params.sdkAppId = sdkAppID
@@ -852,62 +1032,87 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
 
     // MARK: - Heybox Local Screen Share Publishing (VolcEngineRTC Ex Screen Stream)
 
-    func startHeyboxScreenPublish(quality: HeyboxShareQuality, includeAudio: Bool) throws {
+    func startHeyboxScreenPublish(quality: HeyboxShareQuality, includeAudio: Bool) throws -> (publishID: UInt64, audioEnabled: Bool) {
         guard activeProvider == .volc, let engine, let room else {
             throw VoiceError("仅黑盒语音频道支持本地屏幕共享")
         }
-        guard engine.responds(to: NSSelectorFromString("pushScreenVideoFrame:time:rotation:")),
-              room.responds(to: NSSelectorFromString("publishStream:mediaStreamType:")) else {
+        guard room.responds(to: NSSelectorFromString("publishStream:mediaStreamType:")) else {
             throw VoiceError("当前 VolcEngineRTC 运行时不支持屏幕共享推流")
         }
 
-        let enc = ByteRTCVideoEncoderConfig()
-        enc.width = quality.shortEdge
-        enc.height = quality.longEdge
-        enc.frameRate = quality.fps
-        enc.maxBitrate = quality.maxBitrateKbps
-        enc.encoderPreference = .maintainFramerate
-        if engine.responds(to: NSSelectorFromString("setScreenVideoEncoderConfig:")) {
-            let encRC = engine.setScreenVideoEncoderConfig(enc)
-            guard encRC == 0 else {
-                throw VoiceError("配置共享视频编码失败（RTC \(encRC)）")
-            }
+        // Configure kStreamIndexScreen external video source via C++ IRTCEngineEx before pushing frames;
+        // without this, VolcEngineRTC keeps the screen stream on internal capture and drops pushed frames (-3).
+        var audioRC: Int32 = 0
+        let srcRC = VDVolcExConfigureScreenExternal(engine, &audioRC)
+        guard srcRC == 0 else {
+            throw VoiceError("配置黑盒外部共享视频源失败（RTC \(srcRC)）")
+        }
+        let effectiveIncludeAudio = includeAudio && (audioRC == 0)
+        if includeAudio && audioRC != 0 {
+            warning("共享音频源初始化失败（RTC \(audioRC)），本次仅共享画面")
         }
 
-        let mediaType: ByteRTCMediaStreamType = includeAudio ? .both : .video
+        let encRC = VDVolcExSetScreenEncoderConfig(
+            engine,
+            Int32(quality.shortEdge),
+            Int32(quality.longEdge),
+            Int32(quality.fps),
+            Int32(quality.maxBitrateKbps)
+        )
+        guard encRC == 0 else {
+            throw VoiceError("配置共享视频编码失败（RTC \(encRC)）")
+        }
+
+        let mediaType: ByteRTCMediaStreamType = effectiveIncludeAudio ? .both : .video
         let pubRC = room.publishStream(.indexScreen, mediaStreamType: mediaType)
         guard pubRC == 0 else {
             throw VoiceError("发布黑盒屏幕共享流失败（RTC \(pubRC)）")
         }
 
         screenPublishLock.lock()
+        activeScreenPublishID &+= 1
+        let pubID = activeScreenPublishID
         localScreenPublished = true
-        localScreenAudioPublished = includeAudio
+        localScreenAudioPublished = effectiveIncludeAudio
+        screenPushFailureStreak = 0
+        screenPushErrorReported = false
+        screenAudioPushFailureStreak = 0
+        screenAudioPushErrorReported = false
         lastScreenEncWidth = quality.shortEdge
         lastScreenEncHeight = quality.longEdge
         lastScreenEncFPS = quality.fps
         lastScreenEncBitrate = quality.maxBitrateKbps
         screenPublishLock.unlock()
+        return (pubID, effectiveIncludeAudio)
     }
 
-    func updateHeyboxScreenAudioPublish(_ includeAudio: Bool) {
-        guard activeProvider == .volc, let room else { return }
+    @discardableResult
+    func updateHeyboxScreenAudioPublish(_ includeAudio: Bool) -> Bool {
+        guard activeProvider == .volc, let room else { return false }
         screenPublishLock.lock()
         let active = localScreenPublished
         let prevAudio = localScreenAudioPublished
         screenPublishLock.unlock()
-        guard active, prevAudio != includeAudio else { return }
+        guard active else { return false }
+        guard prevAudio != includeAudio else { return true }
 
+        if includeAudio, let engine, engine.responds(to: NSSelectorFromString("setScreenAudioSourceType:")) {
+            _ = engine.setScreenAudioSourceType(.external)
+        }
         let sel = includeAudio ? "publishStream:mediaStreamType:" : "unpublishStream:mediaStreamType:"
-        guard room.responds(to: NSSelectorFromString(sel)) else { return }
+        guard room.responds(to: NSSelectorFromString(sel)) else { return false }
         let rc: Int32 = includeAudio
             ? room.publishStream(.indexScreen, mediaStreamType: .audio)
             : room.unpublishStream(.indexScreen, mediaStreamType: .audio)
         if rc == 0 {
             screenPublishLock.lock()
             localScreenAudioPublished = includeAudio
+            screenAudioPushFailureStreak = 0
+            screenAudioPushErrorReported = false
             screenPublishLock.unlock()
+            return true
         }
+        return false
     }
 
     func stopHeyboxScreenPublish() {
@@ -915,6 +1120,11 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         let wasPublished = localScreenPublished || localScreenAudioPublished
         localScreenPublished = false
         localScreenAudioPublished = false
+        activeScreenPublishID = 0
+        screenPushFailureStreak = 0
+        screenPushErrorReported = false
+        screenAudioPushFailureStreak = 0
+        screenAudioPushErrorReported = false
         lastScreenEncWidth = 0
         lastScreenEncHeight = 0
         lastScreenEncFPS = 0
@@ -930,7 +1140,9 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     }
 
     func pushExternalScreenVideoFrame(_ pixelBuffer: CVPixelBuffer, timestamp: CMTime,
-                                      quality: HeyboxShareQuality, rotationDegrees: UInt16 = 0) {
+                                      quality: HeyboxShareQuality, rotationDegrees: UInt16 = 0,
+                                      publishID: UInt64) {
+        guard publishID != 0 else { return }
         let srcW = CVPixelBufferGetWidth(pixelBuffer)
         let srcH = CVPixelBufferGetHeight(pixelBuffer)
         guard srcW >= 2, srcH >= 2 else { return }
@@ -942,24 +1154,26 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
             maxShortEdge: quality.shortEdge
         )
 
+        var reportFailureRC: Int32?
         screenPublishLock.lock()
-        defer { screenPublishLock.unlock() }
-        guard localScreenPublished, activeProvider == .volc, let activeEngine = engine else {
+        guard localScreenPublished, activeScreenPublishID == publishID, activeProvider == .volc, let activeEngine = engine else {
+            screenPublishLock.unlock()
             return
         }
         let needsEncoderUpdate = (lastScreenEncWidth != target.width ||
                                   lastScreenEncHeight != target.height ||
                                   lastScreenEncFPS != quality.fps ||
                                   lastScreenEncBitrate != quality.maxBitrateKbps)
-        if needsEncoderUpdate && activeEngine.responds(to: NSSelectorFromString("setScreenVideoEncoderConfig:")) {
-            let enc = ByteRTCVideoEncoderConfig()
-            enc.width = target.width
-            enc.height = target.height
-            enc.frameRate = quality.fps
-            enc.maxBitrate = quality.maxBitrateKbps
-            enc.encoderPreference = .maintainFramerate
+        if needsEncoderUpdate {
             // Only commit cached dimensions when SDK accepts reconfiguration so failures retry cleanly.
-            if activeEngine.setScreenVideoEncoderConfig(enc) == 0 {
+            let encRC = VDVolcExSetScreenEncoderConfig(
+                activeEngine,
+                Int32(target.width),
+                Int32(target.height),
+                Int32(quality.fps),
+                Int32(quality.maxBitrateKbps)
+            )
+            if encRC == 0 {
                 lastScreenEncWidth = target.width
                 lastScreenEncHeight = target.height
                 lastScreenEncFPS = quality.fps
@@ -972,14 +1186,32 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         case 90, 180, 270: rot = Int32(rotationDegrees)
         default: rot = 0
         }
-        _ = activeEngine.pushScreenVideoFrame(pixelBuffer, time: timestamp, rotation: rot)
+        let pushRC = VDVolcExPushScreenVideoFrame(activeEngine, pixelBuffer, timestamp, rot)
+        if pushRC == 0 {
+            screenPushFailureStreak = 0
+        } else {
+            screenPushFailureStreak += 1
+            if screenPushFailureStreak >= 5 && !screenPushErrorReported {
+                screenPushErrorReported = true
+                reportFailureRC = pushRC
+            }
+        }
+        screenPublishLock.unlock()
+
+        if let rc = reportFailureRC {
+            DispatchQueue.main.async { [weak self] in
+                self?.warning("黑盒屏幕共享推帧异常（RTC \(rc)）")
+            }
+        }
     }
 
-    func pushExternalScreenAudioFrame(_ pcmData: Data) {
-        guard pcmData.count == 480 * 2 * 2 else { return }
+    func pushExternalScreenAudioFrame(_ pcmData: Data, publishID: UInt64) {
+        guard publishID != 0, pcmData.count == 480 * 2 * 2 else { return }
+        var reportAudioRC: Int32?
         screenPublishLock.lock()
-        defer { screenPublishLock.unlock() }
-        guard localScreenPublished, localScreenAudioPublished, activeProvider == .volc, let activeEngine = engine else {
+        guard localScreenPublished, localScreenAudioPublished, activeScreenPublishID == publishID,
+              activeProvider == .volc, let activeEngine = engine else {
+            screenPublishLock.unlock()
             return
         }
 
@@ -988,7 +1220,23 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         frame.samples = 480
         frame.channel = .stereo
         frame.sampleRate = ByteRTCAudioSampleRate(rawValue: 48000)!
-        _ = activeEngine.pushScreenAudioFrame(frame)
+        let rc = activeEngine.pushScreenAudioFrame(frame)
+        if rc == 0 {
+            screenAudioPushFailureStreak = 0
+        } else {
+            screenAudioPushFailureStreak += 1
+            if screenAudioPushFailureStreak >= 10 && !screenAudioPushErrorReported {
+                screenAudioPushErrorReported = true
+                reportAudioRC = rc
+            }
+        }
+        screenPublishLock.unlock()
+
+        if let rc = reportAudioRC {
+            DispatchQueue.main.async { [weak self] in
+                self?.warning("黑盒共享音频推流异常（RTC \(rc)）")
+            }
+        }
     }
 
     func microphone(_ enabled: Bool) throws {
@@ -1046,6 +1294,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
                 micActive = false
                 transmitting = false
                 setLocalLevel(-100, linear: 0, vad: false)
+                resetRawMicAccumulators()
                 agoraEngine.setAudioFrameDelegate(nil)
                 let opts = AgoraRtcChannelMediaOptions()
                 opts.publishMicrophoneTrack = false
@@ -1070,6 +1319,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
                 micActive = false
                 transmitting = false
                 setLocalLevel(-100, linear: 0, vad: false)
+                resetRawMicAccumulators()
                 trtcCloud.setAudioFrameDelegate(nil)
                 trtcCloud.muteLocalAudio(true)
                 trtcCloud.stopLocalAudio()
@@ -1596,35 +1846,47 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         }
     }
 
-    func disconnect() {
+    private func resetRawMicAccumulators() {
+        micMeterLock.lock()
+        rawMicPeakDB = -100
+        rawMicPeakLinear = 0
+        rawMicFrameCount = 0
+        micMeterLock.unlock()
+    }
+
+    private func detachAllAndExtractVolcTeardown() -> (volcRoom: ByteRTCRoomEx?, volcEngine: ByteRTCEngineEx?) {
         sessionToken = UUID()
         cancelVideoTimers()
         clearGracePublisher()
         gateCloseTimer?.cancel()
         gateCloseTimer = nil
 
-        // Volc teardown
+        // Volc detach on main thread; blocking leave/destroy runs on volcLifecycleQueue.
         stopHeyboxScreenPublish()
-        room?.delegate = nil
+        let oldRoom = room
+        oldRoom?.delegate = nil
+        oldRoom?.delegateEx = nil
         if let old = selected, activeProvider == .volc {
             _ = engine?.setRemoteVideoCanvas(old, withCanvas: nil)
-            _ = room?.subscribeStreamVideo(old, subscribe: false)
+            _ = oldRoom?.subscribeStreamVideo(old, subscribe: false)
         }
         _ = engine?.stopAudioCapture()
-        _ = room?.leave()
-        room?.destroy()
         room = nil
-        if engine != nil { ByteRTCEngineEx.destroyRTCVideoEx() }
+        screenPublishLock.lock()
+        let oldEngine = engine
         engine = nil
+        screenPublishLock.unlock()
 
         // Agora teardown
         stopAgoraWatchInternal()
         if let agoraEngine {
+            agoraEngine.delegate = nil
             agoraEngine.setAudioFrameDelegate(nil)
             agoraEngine.leaveChannel(nil)
             AgoraRtcEngineKit.destroy()
             self.agoraEngine = nil
         }
+        agoraMainProxy = nil
         agoraMainChannel = ""
         agoraLocalAccount = ""
         agoraUIDToAccount.removeAll()
@@ -1636,20 +1898,21 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
                 trtcCloud.stopRemoteView(prev, streamType: .sub)
                 trtcActiveSubWatchUser = nil
             }
+            if let proxy = trtcDelegateProxy {
+                trtcCloud.removeDelegate(proxy)
+            }
             trtcCloud.setAudioFrameDelegate(nil)
             trtcCloud.stopLocalAudio()
             trtcCloud.exitRoom()
-            trtcCloud.removeDelegate(self)
             self.trtcCloud = nil
         }
+        trtcDelegateProxy = nil
         trtcLocalUser = ""
         trtcSubViewStarted = false
         volcLocalUser = ""
         canvasBoundInWindow = false
         userVolumes.removeAll()
-        rawMicPeakDB = -100
-        rawMicPeakLinear = 0
-        rawMicFrameCount = 0
+        resetRawMicAccumulators()
         lastRawMicFrameAt = 0
         lastSDKLocalReportAt = 0
         lastSDKLocalVAD = false
@@ -1668,6 +1931,35 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         pttPressed = false
         isMutedPlayback = false
         setLocalLevel(-100, linear: 0, vad: false)
+
+        return (oldRoom, oldEngine)
+    }
+
+    func disconnect() {
+        let (oldRoom, oldEngine) = detachAllAndExtractVolcTeardown()
+        guard oldRoom != nil || oldEngine != nil else { return }
+        Self.volcLifecycleQueue.sync {
+            _ = oldRoom?.leave()
+            oldRoom?.destroy()
+            if let oldEngine {
+                ByteRTCEngineEx.destroyRTCEngineExMulti(oldEngine)
+            }
+        }
+    }
+
+    func disconnectAsync() async {
+        let (oldRoom, oldEngine) = detachAllAndExtractVolcTeardown()
+        guard oldRoom != nil || oldEngine != nil else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            Self.volcLifecycleQueue.async {
+                _ = oldRoom?.leave()
+                oldRoom?.destroy()
+                if let oldEngine {
+                    ByteRTCEngineEx.destroyRTCEngineExMulti(oldEngine)
+                }
+                continuation.resume()
+            }
+        }
     }
 
     // MARK: - VolcEngineRTC Delegates
@@ -1778,8 +2070,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
                  info: ByteRTCStreamInfo, isPublish: Bool) {
         guard info.isScreen || info.streamIndex == 1 else { return }
         let publisher = info.userId
-        guard volcLocalUser.isEmpty || publisher != volcLocalUser else { return }
         receive(rtcRoom) { media in
+            guard media.volcLocalUser.isEmpty || publisher != media.volcLocalUser else { return }
             if isPublish {
                 let wasSelected = (media.selected == id)
                 media.screens[id] = publisher
@@ -1916,201 +2208,165 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         }
     }
 
-    // MARK: - AgoraRtcEngineDelegate (OOPZ Agora)
+    // MARK: - Agora Main Channel Handlers (called on main queue from AgoraMainProxy)
 
-    func rtcEngine(_ engine: AgoraRtcEngineKit, didJoinChannel channel: String, withUid uid: UInt, elapsed: Int) {
-        let token = sessionToken
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
-            if !self.agoraLocalAccount.isEmpty {
-                self.agoraUIDToAccount[uid] = self.agoraLocalAccount
-                self.agoraAccountToUID[self.agoraLocalAccount] = uid
-            }
-            // Re-apply Oopz audio processing right after channel join (mirrors Oopz desktop fix for first-join AINS).
-            self.applyAgoraOopzAudioProcessing()
-            self.joined()
+    fileprivate func handleAgoraDidJoin(engine: AgoraRtcEngineKit, token: UUID, channel: String, uid: UInt) {
+        guard sessionToken == token, agoraEngine === engine else { return }
+        if !agoraLocalAccount.isEmpty {
+            agoraUIDToAccount[uid] = agoraLocalAccount
+            agoraAccountToUID[agoraLocalAccount] = uid
+        }
+        // Re-apply Oopz audio processing right after channel join (mirrors Oopz desktop fix for first-join AINS).
+        applyAgoraOopzAudioProcessing()
+        joined()
+    }
+
+    fileprivate func handleAgoraError(engine: AgoraRtcEngineKit, token: UUID, code: Int) {
+        guard sessionToken == token, agoraEngine === engine else { return }
+        if code == 109 || code == 110 {
+            failed(-1000 - abs(code), "Oopz 语音凭据已失效（Agora \(code)）")
         }
     }
 
-    func rtcEngine(_ engine: AgoraRtcEngineKit, didOccurError errorCode: AgoraErrorCode) {
-        let token = sessionToken
-        let code = errorCode.rawValue
-        guard code != 0 else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
-            if code == 109 || code == 110 {
-                self.failed(-1000 - abs(code), "Oopz 语音凭据已失效（Agora \(code)）")
-            }
+    fileprivate func handleAgoraRequestToken(engine: AgoraRtcEngineKit, token: UUID) {
+        guard sessionToken == token, agoraEngine === engine else { return }
+        failed(-1109, "Oopz 语音凭据已过期，请重新加入")
+    }
+
+    fileprivate func handleAgoraConnectionChanged(engine: AgoraRtcEngineKit, token: UUID,
+                                                  state: AgoraConnectionState, reason: AgoraConnectionChangedReason) {
+        guard sessionToken == token, agoraEngine === engine else { return }
+        if state == .connected {
+            joined()
+        } else if state == .failed {
+            let failCode: Int
+            if reason == .reasonTokenExpired { failCode = -1109 }
+            else if reason == .reasonInvalidToken { failCode = -1110 }
+            else { failCode = -1005 }
+            failed(failCode, "Oopz Agora 连接断开（\(reason.rawValue)）")
         }
     }
 
-    func rtcEngineRequestToken(_ engine: AgoraRtcEngineKit) {
-        let token = sessionToken
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
-            self.failed(-1109, "Oopz 语音凭据已过期，请重新加入")
+    fileprivate func handleAgoraUserJoined(engine: AgoraRtcEngineKit, token: UUID, uid: UInt) {
+        guard sessionToken == token, agoraEngine === engine else { return }
+        let numKey = String(uid)
+        if let info = engine.getUserInfo(byUid: uid, withError: nil),
+           let acct = info.userAccount, !acct.isEmpty {
+            agoraUIDToAccount[uid] = acct
+            agoraAccountToUID[acct] = uid
+            if let pending = userVolumes[acct] ?? userVolumes[numKey] {
+                applyPerUserVolume(userID: acct, commonID: numKey, volume: pending)
+            }
+        } else if let pending = userVolumes[numKey] {
+            applyPerUserVolume(userID: numKey, commonID: numKey, volume: pending)
         }
     }
 
-    func rtcEngine(_ engine: AgoraRtcEngineKit, connectionChangedTo state: AgoraConnectionState,
-                   reason: AgoraConnectionChangedReason) {
-        let token = sessionToken
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
-            if state == .connected {
-                self.joined()
-            } else if state == .failed {
-                let failCode: Int
-                if reason == .reasonTokenExpired { failCode = -1109 }
-                else if reason == .reasonInvalidToken { failCode = -1110 }
-                else { failCode = -1005 }
-                self.failed(failCode, "Oopz Agora 连接断开（\(reason.rawValue)）")
-            }
+    fileprivate func handleAgoraUpdatedUserInfo(engine: AgoraRtcEngineKit, token: UUID, account: String, uid: UInt) {
+        guard sessionToken == token, agoraEngine === engine else { return }
+        agoraUIDToAccount[uid] = account
+        agoraAccountToUID[account] = uid
+        let numKey = String(uid)
+        if let pending = userVolumes[account] ?? userVolumes[numKey] {
+            applyPerUserVolume(userID: account, commonID: numKey, volume: pending)
+        }
+        if screens[numKey] == numKey {
+            screens[numKey] = account
+            changed()
         }
     }
 
-    func rtcEngine(_ engine: AgoraRtcEngineKit, didJoinedOfUid uid: UInt, elapsed: Int) {
-        let token = sessionToken
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
-            let numKey = String(uid)
-            if let info = engine.getUserInfo(byUid: uid, withError: nil),
-               let acct = info.userAccount, !acct.isEmpty {
-                self.agoraUIDToAccount[uid] = acct
-                self.agoraAccountToUID[acct] = uid
-                if let pending = self.userVolumes[acct] ?? self.userVolumes[numKey] {
-                    self.applyPerUserVolume(userID: acct, commonID: numKey, volume: pending)
-                }
-            } else if let pending = self.userVolumes[numKey] {
-                self.applyPerUserVolume(userID: numKey, commonID: numKey, volume: pending)
+    fileprivate func handleAgoraUserOffline(engine: AgoraRtcEngineKit, token: UUID, uid: UInt) {
+        guard sessionToken == token, agoraEngine === engine else { return }
+        let numKey = String(uid)
+        let acct = agoraUIDToAccount[uid]
+        speakingUsers.remove(numKey)
+        if let acct { speakingUsers.remove(acct) }
+        screens.removeValue(forKey: numKey)
+        if let acct { screens.removeValue(forKey: acct) }
+        if agoraMainWatchUID == uid {
+            select(nil)
+        }
+        changed()
+    }
+
+    fileprivate func handleAgoraRemoteVideoState(engine: AgoraRtcEngineKit, token: UUID, uid: UInt, state: AgoraVideoRemoteState) {
+        guard sessionToken == token, agoraEngine === engine else { return }
+        let numKey = String(uid)
+        var publisher = agoraUIDToAccount[uid] ?? numKey
+        if publisher == numKey, let info = engine.getUserInfo(byUid: uid, withError: nil),
+           let acct = info.userAccount, !acct.isEmpty {
+            agoraUIDToAccount[uid] = acct
+            agoraAccountToUID[acct] = uid
+            publisher = acct
+        }
+        if state == .starting || state == .decoding {
+            screens[numKey] = publisher
+            if agoraMainWatchUID == uid && state == .decoding {
+                firstFrameTimer?.cancel()
+                firstFrameTimer = nil
+                videoStatusText = nil
             }
+            changed()
+        } else if state == .stopped {
+            screens.removeValue(forKey: numKey)
+            if agoraMainWatchUID == uid {
+                select(nil)
+            }
+            changed()
         }
     }
 
-    func rtcEngine(_ engine: AgoraRtcEngineKit, didUpdatedUserInfo userInfo: AgoraUserInfo, withUid uid: UInt) {
-        let token = sessionToken
-        let account = userInfo.userAccount ?? ""
-        guard !account.isEmpty else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
-            self.agoraUIDToAccount[uid] = account
-            self.agoraAccountToUID[account] = uid
-            let numKey = String(uid)
-            if let pending = self.userVolumes[account] ?? self.userVolumes[numKey] {
-                self.applyPerUserVolume(userID: account, commonID: numKey, volume: pending)
-            }
-            if self.screens[numKey] == numKey {
-                self.screens[numKey] = account
-                self.changed()
-            }
-        }
-    }
-
-    func rtcEngine(_ engine: AgoraRtcEngineKit, didOfflineOfUid uid: UInt, reason: AgoraUserOfflineReason) {
-        let token = sessionToken
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
-            let numKey = String(uid)
-            let acct = self.agoraUIDToAccount[uid]
-            self.speakingUsers.remove(numKey)
-            if let acct { self.speakingUsers.remove(acct) }
-            self.screens.removeValue(forKey: numKey)
-            if let acct { self.screens.removeValue(forKey: acct) }
-            if self.agoraMainWatchUID == uid {
-                self.select(nil)
-            }
-            self.changed()
-        }
-    }
-
-    func rtcEngine(_ engine: AgoraRtcEngineKit, remoteVideoStateChangedOfUid uid: UInt,
-                   state: AgoraVideoRemoteState, reason: AgoraVideoRemoteReason, elapsed: Int) {
-        let token = sessionToken
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
-            let numKey = String(uid)
-            var publisher = self.agoraUIDToAccount[uid] ?? numKey
-            if publisher == numKey, let info = engine.getUserInfo(byUid: uid, withError: nil),
-               let acct = info.userAccount, !acct.isEmpty {
-                self.agoraUIDToAccount[uid] = acct
-                self.agoraAccountToUID[acct] = uid
-                publisher = acct
-            }
-            if state == .starting || state == .decoding {
-                self.screens[numKey] = publisher
-                if self.agoraMainWatchUID == uid && state == .decoding {
-                    self.firstFrameTimer?.cancel()
-                    self.firstFrameTimer = nil
-                    self.videoStatusText = nil
-                }
-                self.changed()
-            } else if state == .stopped {
-                self.screens.removeValue(forKey: numKey)
-                if self.agoraMainWatchUID == uid {
-                    self.select(nil)
-                }
-                self.changed()
+    fileprivate func handleAgoraFirstRemoteVideoDecoded(engine: AgoraRtcEngineKit, token: UUID, uid: UInt) {
+        guard sessionToken == token, agoraEngine === engine else { return }
+        if agoraMainWatchUID == uid {
+            firstFrameTimer?.cancel()
+            firstFrameTimer = nil
+            if videoStatusText != nil {
+                videoStatusText = nil
+                changed()
             }
         }
     }
 
-    func rtcEngine(_ engine: AgoraRtcEngineKit, firstRemoteVideoDecodedOfUid uid: UInt, size: CGSize, elapsed: Int) {
-        let token = sessionToken
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
-            if self.agoraMainWatchUID == uid {
-                self.firstFrameTimer?.cancel()
-                self.firstFrameTimer = nil
-                if self.videoStatusText != nil {
-                    self.videoStatusText = nil
-                    self.changed()
+    fileprivate func handleAgoraVolumeIndication(engine: AgoraRtcEngineKit, token: UUID,
+                                                 speakers: [(uid: UInt, volume: Int, vad: Bool)]) {
+        guard sessionToken == token, agoraEngine === engine else { return }
+        var nextSpeaking = Set<String>()
+        var sawLocal = false
+        var sawRemote = false
+        var localVol = 0
+        var localVad = false
+        for sp in speakers {
+            if sp.uid == 0 {
+                sawLocal = true
+                localVol = sp.volume
+                localVad = sp.vad
+            } else {
+                sawRemote = true
+                if sp.volume >= 15 {
+                    let key = agoraUIDToAccount[sp.uid] ?? String(sp.uid)
+                    nextSpeaking.insert(key)
+                    nextSpeaking.insert(String(sp.uid))
                 }
             }
         }
-    }
-
-    func rtcEngine(_ engine: AgoraRtcEngineKit, reportAudioVolumeIndicationOfSpeakers speakers: [AgoraRtcAudioVolumeInfo],
-                   totalVolume: Int) {
-        let token = sessionToken
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.agoraEngine === engine else { return }
-            var nextSpeaking = Set<String>()
-            var sawLocal = false
-            var sawRemote = false
-            var localVol = 0
-            var localVad = false
-            for sp in speakers {
-                let vol = Int(sp.volume)
-                if sp.uid == 0 {
-                    sawLocal = true
-                    localVol = vol
-                    localVad = sp.vad != 0
-                } else {
-                    sawRemote = true
-                    if vol >= 15 {
-                        let key = self.agoraUIDToAccount[sp.uid] ?? String(sp.uid)
-                        nextSpeaking.insert(key)
-                        nextSpeaking.insert(String(sp.uid))
-                    }
-                }
+        let now = CACurrentMediaTime()
+        if sawLocal {
+            if localVol > 0 {
+                lastSDKLocalReportAt = now
+                lastSDKLocalVAD = localVad
             }
-            let now = CACurrentMediaTime()
-            if sawLocal {
-                if localVol > 0 {
-                    self.lastSDKLocalReportAt = now
-                    self.lastSDKLocalVAD = localVad
-                }
-                let hasRawPCM = (now - self.lastRawMicFrameAt) < 0.5
-                if !hasRawPCM && (localVol > 0 || self.transmitting) {
-                    let db = localVol <= 0 ? -100 : max(-70, min(0, Int(20.0 * log10(Double(localVol) / 255.0))))
-                    self.updateLocalGate(clampedDB: db, linear: localVol, vad: localVad)
-                }
+            let hasRawPCM = (now - lastRawMicFrameAt) < 0.5
+            if !hasRawPCM && (localVol > 0 || transmitting) {
+                let db = localVol <= 0 ? -100 : max(-70, min(0, Int(20.0 * log10(Double(localVol) / 255.0))))
+                updateLocalGate(clampedDB: db, linear: localVol, vad: localVad)
             }
-            if sawRemote || !sawLocal {
-                if self.speakingUsers != nextSpeaking {
-                    self.speakingUsers = nextSpeaking
-                    self.changed()
-                }
+        }
+        if sawRemote || !sawLocal {
+            if speakingUsers != nextSpeaking {
+                speakingUsers = nextSpeaking
+                changed()
             }
         }
     }
@@ -2133,15 +2389,20 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
     }
 
     private func ingestRawMicFrame(db: Int, linear: Int, provider: RTCProvider) {
+        micMeterLock.lock()
         if db > rawMicPeakDB { rawMicPeakDB = db }
         if linear > rawMicPeakLinear { rawMicPeakLinear = linear }
         rawMicFrameCount += 1
-        guard rawMicFrameCount >= 4 else { return }
+        guard rawMicFrameCount >= 4 else {
+            micMeterLock.unlock()
+            return
+        }
         let peakDB = rawMicPeakDB
         let peakLinear = rawMicPeakLinear
         rawMicPeakDB = -100
         rawMicPeakLinear = 0
         rawMicFrameCount = 0
+        micMeterLock.unlock()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.activeProvider == provider, self.micActive else { return }
             let now = CACurrentMediaTime()
@@ -2192,122 +2453,96 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraRt
         ingestRawMicFrame(db: db, linear: linear, provider: .trtc)
     }
 
-    // MARK: - TRTCCloudDelegate (OOPZ TRTC)
+    // MARK: - TRTC Handlers (called on main queue from TRTCDelegateProxy)
 
-    func onEnterRoom(_ result: Int) {
-        let token = sessionToken
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
-            if result > 0 {
-                self.applyTRTCOopzAudioProcessing()
-                self.joined()
-            } else {
-                self.failed(result < 0 ? result : -1000, "Oopz TRTC 入房失败（\(result)）")
+    fileprivate func handleTRTCEnterRoom(token: UUID, result: Int) {
+        guard sessionToken == token, activeProvider == .trtc else { return }
+        if result > 0 {
+            applyTRTCOopzAudioProcessing()
+            joined()
+        } else {
+            failed(result < 0 ? result : -1000, "Oopz TRTC 入房失败（\(result)）")
+        }
+    }
+
+    fileprivate func handleTRTCError(token: UUID, code: Int, errMsg: String?) {
+        guard sessionToken == token, activeProvider == .trtc else { return }
+        if code == -3320 || code == -100018 || code < -3000 {
+            failed(code, errMsg ?? "Oopz TRTC 错误（\(code)）")
+        }
+    }
+
+    fileprivate func handleTRTCExitRoom(token: UUID, reason: Int) {
+        guard sessionToken == token, activeProvider == .trtc else { return }
+        if reason != 0 {
+            failed(-1001, "Oopz TRTC 房间已退出（\(reason)）")
+        }
+    }
+
+    fileprivate func handleTRTCSubStreamAvailable(token: UUID, userId: String, available: Bool) {
+        guard sessionToken == token, activeProvider == .trtc else { return }
+        if available {
+            screens[userId] = userId
+            if trtcActiveSubWatchUser == userId, let trtcCloud = trtcCloud {
+                trtcCloud.muteRemoteVideoStream(userId, streamType: .sub, mute: false)
+                let rp = TRTCRenderParams()
+                rp.fillMode = fillScreen ? .fill : .fit
+                rp.rotation = ._0
+                trtcCloud.setRemoteRenderParams(userId, streamType: .sub, params: rp)
+                trtcCloud.startRemoteView(userId, streamType: .sub, view: surface)
+                trtcSubViewStarted = true
+            }
+        } else {
+            screens.removeValue(forKey: userId)
+            if trtcActiveSubWatchUser == userId {
+                select(nil)
+            }
+        }
+        changed()
+    }
+
+    fileprivate func handleTRTCFirstVideoFrame(token: UUID, userId: String) {
+        guard sessionToken == token, activeProvider == .trtc else { return }
+        if trtcActiveSubWatchUser == userId {
+            firstFrameTimer?.cancel()
+            firstFrameTimer = nil
+            if videoStatusText != nil {
+                videoStatusText = nil
+                changed()
             }
         }
     }
 
-    func onError(_ errCode: TXLiteAVError, errMsg: String?, extInfo: [AnyHashable: Any]?) {
-        let token = sessionToken
-        let code = Int(errCode.rawValue)
-        guard code != 0 else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
-            if code == -3320 || code == -100018 || code < -3000 {
-                self.failed(code, errMsg ?? "Oopz TRTC 错误（\(code)）")
-            }
+    fileprivate func handleTRTCRemoteUserLeave(token: UUID, userId: String) {
+        guard sessionToken == token, activeProvider == .trtc else { return }
+        speakingUsers.remove(userId)
+        screens.removeValue(forKey: userId)
+        if trtcActiveSubWatchUser == userId {
+            select(nil)
         }
+        changed()
     }
 
-    func onExitRoom(_ reason: Int) {
-        let token = sessionToken
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
-            if reason != 0 {
-                self.failed(-1001, "Oopz TRTC 房间已退出（\(reason)）")
+    fileprivate func handleTRTCVoiceVolume(token: UUID, volumes: [(userId: String, volume: Int)]) {
+        guard sessionToken == token, activeProvider == .trtc else { return }
+        var nextSpeaking = Set<String>()
+        var localVol = 0
+        for item in volumes {
+            if item.userId.isEmpty || item.userId == trtcLocalUser {
+                localVol = item.volume
+            } else if item.volume >= 10 {
+                nextSpeaking.insert(item.userId)
             }
         }
-    }
-
-    func onUserSubStreamAvailable(_ userId: String, available: Bool) {
-        let token = sessionToken
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
-            if available {
-                self.screens[userId] = userId
-                if self.trtcActiveSubWatchUser == userId, let trtcCloud = self.trtcCloud {
-                    trtcCloud.muteRemoteVideoStream(userId, streamType: .sub, mute: false)
-                    let rp = TRTCRenderParams()
-                    rp.fillMode = self.fillScreen ? .fill : .fit
-                    rp.rotation = ._0
-                    trtcCloud.setRemoteRenderParams(userId, streamType: .sub, params: rp)
-                    trtcCloud.startRemoteView(userId, streamType: .sub, view: self.surface)
-                    self.trtcSubViewStarted = true
-                }
-            } else {
-                self.screens.removeValue(forKey: userId)
-                if self.trtcActiveSubWatchUser == userId {
-                    self.select(nil)
-                }
-            }
-            self.changed()
+        let now = CACurrentMediaTime()
+        let hasRawPCM = (now - lastRawMicFrameAt) < 0.5
+        if !hasRawPCM {
+            let db = localVol <= 0 ? -100 : max(-70, min(0, Int(20.0 * log10(Double(localVol) / 100.0))))
+            updateLocalGate(clampedDB: db, linear: localVol * 255 / 100, vad: localVol >= 8)
         }
-    }
-
-    func onFirstVideoFrame(_ userId: String, streamType: TRTCVideoStreamType, width: Int32, height: Int32) {
-        guard streamType == .sub else { return }
-        let token = sessionToken
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
-            if self.trtcActiveSubWatchUser == userId {
-                self.firstFrameTimer?.cancel()
-                self.firstFrameTimer = nil
-                if self.videoStatusText != nil {
-                    self.videoStatusText = nil
-                    self.changed()
-                }
-            }
-        }
-    }
-
-    func onRemoteUserLeaveRoom(_ userId: String, reason: Int) {
-        let token = sessionToken
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
-            self.speakingUsers.remove(userId)
-            self.screens.removeValue(forKey: userId)
-            if self.trtcActiveSubWatchUser == userId {
-                self.select(nil)
-            }
-            self.changed()
-        }
-    }
-
-    func onUserVoiceVolume(_ userVolumes: [TRTCVolumeInfo], totalVolume: Int) {
-        let token = sessionToken
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.sessionToken == token, self.activeProvider == .trtc else { return }
-            var nextSpeaking = Set<String>()
-            var localVol = 0
-            for item in userVolumes {
-                let uid = item.userId ?? ""
-                let vol = Int(item.volume)
-                if uid.isEmpty || uid == self.trtcLocalUser {
-                    localVol = vol
-                } else if vol >= 10 {
-                    nextSpeaking.insert(uid)
-                }
-            }
-            let now = CACurrentMediaTime()
-            let hasRawPCM = (now - self.lastRawMicFrameAt) < 0.5
-            if !hasRawPCM {
-                let db = localVol <= 0 ? -100 : max(-70, min(0, Int(20.0 * log10(Double(localVol) / 100.0))))
-                self.updateLocalGate(clampedDB: db, linear: localVol * 255 / 100, vad: localVol >= 8)
-            }
-            if self.speakingUsers != nextSpeaking {
-                self.speakingUsers = nextSpeaking
-                self.changed()
-            }
+        if speakingUsers != nextSpeaking {
+            speakingUsers = nextSpeaking
+            changed()
         }
     }
 }

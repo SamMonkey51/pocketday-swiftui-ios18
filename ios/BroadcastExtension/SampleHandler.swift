@@ -102,8 +102,31 @@ final class SampleHandler: RPBroadcastSampleHandler {
         startControlReader(fd: fd)
     }
 
-    override func broadcastPaused() {}
-    override func broadcastResumed() {}
+    override func broadcastPaused() {
+        audioLock.lock()
+        audioRing.removeAll(keepingCapacity: false)
+        audioLock.unlock()
+
+        writeLock.lock()
+        stateLock.lock()
+        let fd = (!finished && socketFD >= 0) ? socketFD : -1
+        stateLock.unlock()
+        if fd >= 0 {
+            _ = BroadcastSocketIO.sendPacket(fd: fd, type: .pause, payload: Data())
+        }
+        writeLock.unlock()
+    }
+
+    override func broadcastResumed() {
+        writeLock.lock()
+        stateLock.lock()
+        let fd = (!finished && socketFD >= 0) ? socketFD : -1
+        stateLock.unlock()
+        if fd >= 0 {
+            _ = BroadcastSocketIO.sendPacket(fd: fd, type: .resume, payload: Data())
+        }
+        writeLock.unlock()
+    }
 
     override func broadcastFinished() {
         tearDown(notifyFinished: false, message: nil)

@@ -39,6 +39,10 @@ final class VoiceStore: ObservableObject {
     }
 
     private static let rtcAuthErrors: Set<Int> = [-1000, -1009, -1010, -1025, -1026, -1109, -1110, -3320, -100018]
+    // Always report 480p / 15fps to Heybox HTTP screen-share signaling (matching desktop app),
+    // while sending the user's real selected resolution & FPS to VolcEngineRTC.
+    private static let heyboxReportedShareResolution = 480
+    private static let heyboxReportedShareFPS = 15
 
     @Published var remember = false {
         didSet {
@@ -259,6 +263,7 @@ final class VoiceStore: ObservableObject {
     }()
     private var activeShareSource: LocalShareMode = .none
     private var activeShareGeneration: UInt64 = 0
+    private var activeMediaPublishID: UInt64 = 0
     private var lastReportedShareDimW = 0
     private var lastReportedShareDimH = 0
     private var lastReportedShareFPS = 0
@@ -274,6 +279,8 @@ final class VoiceStore: ObservableObject {
 
     private var credentials: Credentials?
     private var connectionID: UUID?
+    private var joinRequestID: UInt64 = 0
+    private var joinedRoomSnapshot: VoiceRoom?
     private var joinedRoomID: String?
     private var joinedRawRoomID: String?
     private(set) var joinedPlatform: VoicePlatform = .xhh
@@ -394,6 +401,9 @@ final class VoiceStore: ObservableObject {
 
     func logoutAccount() {
         guard phase == .idle, !loading else { return }
+        joinRequestID &+= 1
+        resolvingChannelID = nil
+        pendingStealthJoin = nil
         if let existing = activeCaptcha {
             activeCaptcha = nil
             existing.finish(nil)
@@ -523,6 +533,8 @@ final class VoiceStore: ObservableObject {
             error = "退出 Oopz 账号前请先离开当前 Oopz 语音频道"
             return
         }
+        joinRequestID &+= 1
+        pendingPasswordJoin = nil
         if let existing = activeCaptcha {
             activeCaptcha = nil
             existing.finish(nil)
@@ -677,21 +689,22 @@ final class VoiceStore: ObservableObject {
                   activeTextChannel?.id == targetChannel.id else { return }
 
             chatError = nil
+            let uniqueIncoming = deduplicateChatMessages(incoming)
             if isInitialOrRefresh {
                 if silent && !chatMessages.isEmpty {
-                    let merged = mergeLiveChatMessages(existing: chatMessages, incoming: incoming)
+                    let merged = mergeLiveChatMessages(existing: chatMessages, incoming: uniqueIncoming)
                     if merged != chatMessages {
                         chatMessages = merged
                     }
                 } else {
-                    if chatMessages != incoming {
-                        chatMessages = incoming
+                    if chatMessages != uniqueIncoming {
+                        chatMessages = uniqueIncoming
                     }
                     chatHasMore = incoming.count >= 40
                 }
             } else {
                 let existingIDs = Set(chatMessages.map(\.id))
-                let prepended = incoming.filter { !existingIDs.contains($0.id) }
+                let prepended = uniqueIncoming.filter { !existingIDs.contains($0.id) }
                 if !prepended.isEmpty {
                     chatMessages = prepended + chatMessages
                 }
@@ -707,9 +720,24 @@ final class VoiceStore: ObservableObject {
         }
     }
 
+    private func deduplicateChatMessages(_ list: [ChatMessage]) -> [ChatMessage] {
+        var result = [ChatMessage]()
+        result.reserveCapacity(list.count)
+        var indexByID = [String: Int]()
+        for item in list {
+            if let idx = indexByID[item.id] {
+                result[idx] = item
+            } else {
+                indexByID[item.id] = result.count
+                result.append(item)
+            }
+        }
+        return result
+    }
+
     private func mergeLiveChatMessages(existing: [ChatMessage], incoming: [ChatMessage]) -> [ChatMessage] {
         guard !incoming.isEmpty else { return existing }
-        var byID = Dictionary(uniqueKeysWithValues: incoming.map { ($0.id, $0) })
+        var byID = Dictionary(incoming.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         var result = [ChatMessage]()
         result.reserveCapacity(existing.count + incoming.count)
         for old in existing {
@@ -1419,31 +1447,38 @@ final class VoiceStore: ObservableObject {
 
     func confirmPendingStealthJoin(_ pending: PendingStealthJoin) async {
         pendingStealthJoin = nil
-        if room?.id != pending.room.id {
-            room = pending.room
-        }
-        await join(pending.channel, watching: pending.publisher, allowLiveAcquire: true)
+        await joinRoom(pending.room, channel: pending.channel, watching: pending.publisher, allowLiveAcquire: true)
     }
 
     func confirmPendingPasswordJoin(_ pending: PendingPasswordJoin, password: String) async {
         pendingPasswordJoin = nil
-        if room?.id != pending.room.id {
-            room = pending.room
-        }
-        await join(pending.channel, watching: pending.publisher, allowLiveAcquire: true, password: password)
+        await joinRoom(pending.room, channel: pending.channel, watching: pending.publisher, allowLiveAcquire: true, password: password)
     }
 
     func join(_ target: VoiceChannel, watching publisher: String? = nil, allowLiveAcquire: Bool = false, password: String = "") async {
-        guard let room, !loading, phase == .idle, resolvingChannelID == nil else { return }
-        let stealth = joinInvisible
+        guard let room else { return }
+        await joinRoom(room, channel: target, watching: publisher, allowLiveAcquire: allowLiveAcquire, password: password)
+    }
 
-        if room.platform == .oopz {
-            await joinOopz(room: room, target: target, watching: publisher, password: password, stealth: stealth)
+    private func joinRoom(_ targetRoom: VoiceRoom, channel target: VoiceChannel,
+                          watching publisher: String? = nil, allowLiveAcquire: Bool = false,
+                          password: String = "", stealthOverride: Bool? = nil,
+                          expectedAccountID: String? = nil, ignoreLoading: Bool = false) async {
+        guard (ignoreLoading || !loading), phase == .idle, resolvingChannelID == nil else { return }
+        let stealth = stealthOverride ?? joinInvisible
+
+        if targetRoom.platform == .oopz {
+            if let expected = expectedAccountID, !expected.isEmpty, oopzAuth?.uid != expected { return }
+            await joinOopz(room: targetRoom, target: target, watching: publisher, password: password, stealth: stealth)
             return
         }
 
         let trimmedCookie = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
         let user = currentUserID
+        if let expected = expectedAccountID, !expected.isEmpty, user != expected { return }
+
+        joinRequestID &+= 1
+        let reqID = joinRequestID
 
         // Step 1: In stealth mode, resolve local/remote cache BEFORE switching to connecting view
         // so we NEVER flash screens or accidentally send enter_channel/exit_channel.
@@ -1451,10 +1486,17 @@ final class VoiceStore: ObservableObject {
         if stealth {
             resolvingChannelID = target.id
             let lookup = await TicketResolver.resolveCached(
-                user: user, room: room.room_id, channel: target.id,
+                user: user, room: targetRoom.room_id, channel: target.id,
                 address: remoteURL, key: apiKey
             )
-            resolvingChannelID = nil
+            if joinRequestID == reqID {
+                resolvingChannelID = nil
+            }
+            guard joinRequestID == reqID, phase == .idle,
+                  currentUserID == user,
+                  cookie.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedCookie else {
+                return
+            }
             switch lookup {
             case .hit(let cred):
                 cachedCredential = cred
@@ -1464,7 +1506,7 @@ final class VoiceStore: ObservableObject {
                 return
             case .miss:
                 if !allowLiveAcquire && (strictStealth || target.count > 0) {
-                    pendingStealthJoin = PendingStealthJoin(room: room, channel: target, publisher: publisher)
+                    pendingStealthJoin = PendingStealthJoin(room: targetRoom, channel: target, publisher: publisher)
                     return
                 }
             }
@@ -1474,8 +1516,9 @@ final class VoiceStore: ObservableObject {
         showVoiceStage = true
         requestedPublisher = publisher
         channel = target
-        joinedRoomID = room.id
-        joinedRawRoomID = room.room_id
+        joinedRoomSnapshot = targetRoom
+        joinedRoomID = targetRoom.id
+        joinedRawRoomID = targetRoom.room_id
         joinedPlatform = .xhh
         invisible = stealth
         signalingInChannel = !stealth
@@ -1490,16 +1533,16 @@ final class VoiceStore: ObservableObject {
                 signalingInChannel = false
                 resolved = cached
             } else if stealth {
-                var live = try await Signal.join(room: room.room_id, channel: target.id, cookie: trimmedCookie, rtcOnly: true)
-                let exp = TicketResolver.storeLive(live, room: room.room_id)
+                var live = try await Signal.join(room: targetRoom.room_id, channel: target.id, cookie: trimmedCookie, rtcOnly: true)
+                let exp = TicketResolver.storeLive(live, room: targetRoom.room_id)
                 live.source = "短暂取票 · 已退信令"
                 live.expireAt = exp
                 signalingInChannel = false
                 resolved = live
                 refreshLocalTickets()
             } else {
-                var live = try await Signal.join(room: room.room_id, channel: target.id, cookie: trimmedCookie, rtcOnly: false)
-                let exp = TicketResolver.storeLive(live, room: room.room_id)
+                var live = try await Signal.join(room: targetRoom.room_id, channel: target.id, cookie: trimmedCookie, rtcOnly: false)
+                let exp = TicketResolver.storeLive(live, room: targetRoom.room_id)
                 live.source = "本机实时 · 信令在线"
                 live.expireAt = exp
                 signalingInChannel = true
@@ -1569,6 +1612,7 @@ final class VoiceStore: ObservableObject {
         showVoiceStage = true
         requestedPublisher = publisher
         channel = target
+        joinedRoomSnapshot = room
         joinedRoomID = room.id
         joinedRawRoomID = room.room_id
         joinedPlatform = .oopz
@@ -1586,6 +1630,9 @@ final class VoiceStore: ObservableObject {
                 resolved = cached
             } else {
                 let res = try await Signal.oopzEnter(auth: auth, areaID: room.room_id, channelID: target.id, password: password, rtcOnly: stealth)
+                if stealth && !res.channel_exited {
+                    throw VoiceError("Oopz 未确认退出频道信令，已取消加入以保护隐身")
+                }
                 let expDate = Date(timeIntervalSince1970: TimeInterval(res.expire_at))
                 let ticket = Ticket.makeOopz(
                     user: auth.uid, area: room.room_id, channel: target.id,
@@ -1595,9 +1642,6 @@ final class VoiceStore: ObservableObject {
                 TicketStore.saveOopzTicket(ticket)
                 refreshLocalTickets()
 
-                if stealth && !res.channel_exited {
-                    throw VoiceError("Oopz 未确认退出频道信令，已取消加入以保护隐身")
-                }
                 signalingInChannel = !stealth
                 resolved = Credentials(
                     session_id: "",
@@ -1697,26 +1741,33 @@ final class VoiceStore: ObservableObject {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
                 guard phase == .listening, !signalingInChannel,
                       joinedPlatform == .xhh,
+                      let connID = connectionID,
                       let expireAt = credentials?.expireAt,
                       expireAt.timeIntervalSinceNow < 900,
                       hasRemoteConfigured,
                       let roomID = joinedRawRoomID, let channelID = channel?.id else { continue }
+                let expectedUser = currentUserID
                 if let fresh = await TicketResolver.fetchRemoteCredential(address: remoteURL, key: apiKey,
-                                                                          user: currentUserID, room: roomID, channel: channelID),
+                                                                          user: expectedUser, room: roomID, channel: channelID),
                    let freshExp = fresh.expireDate, freshExp.timeIntervalSinceNow > 1800 {
+                    guard !Task.isCancelled, phase == .listening, !signalingInChannel,
+                          joinedPlatform == .xhh, connectionID == connID,
+                          currentUserID == expectedUser, joinedRawRoomID == roomID,
+                          channel?.id == channelID else { continue }
                     let normalized = Ticket.make(user: fresh.user_id, room: fresh.room_id, channel: fresh.channel_id,
                                                  app: fresh.app_id, token: fresh.token, expireAt: freshExp)
                     TicketStore.saveTicket(normalized)
                     credentials?.expireAt = freshExp
                     refreshLocalTickets()
-                    notice = "已从远端静默同步最新凭据"
+                    notice = "已同步远端新缓存凭据（下次重连生效）"
                 }
             }
         }
     }
 
     private func scheduleReconnect() {
-        guard let target = channel, phase == .listening else {
+        let fallbackRoom = joinedRoomSnapshot ?? joinedRoomID.flatMap { findRoom(by: $0) }
+        guard let target = channel, let targetRoom = fallbackRoom, phase == .listening else {
             error = "连接已断开，请重新进入"
             Task { await leave() }
             return
@@ -1724,7 +1775,9 @@ final class VoiceStore: ObservableObject {
         let publisher = media.selected.flatMap { media.screens[$0] } ?? requestedPublisher
         let wasMuted = muted
         let wasSignaling = signalingInChannel
+        let wasStealth = invisible
         let sound = media.sharedSound
+        let expectedAccount = (targetRoom.platform == .oopz) ? (oopzAuth?.uid ?? "") : currentUserID
         phase = .leaving
         reconnecting = true
         retryTask = Task {
@@ -1738,8 +1791,18 @@ final class VoiceStore: ObservableObject {
             reconnecting = false
             retryTask = nil
             media.sharedSound = sound
+            // Reconnect against the exact joined room snapshot and stealth mode, never the browsed room/toggle.
             // In stealth mode, NEVER allow live enter/exit during auto-reconnect.
-            await join(target, watching: publisher, allowLiveAcquire: wasSignaling)
+            await joinRoom(
+                targetRoom,
+                channel: target,
+                watching: publisher,
+                allowLiveAcquire: wasSignaling,
+                password: "",
+                stealthOverride: wasStealth,
+                expectedAccountID: expectedAccount,
+                ignoreLoading: true
+            )
             if wasMuted && credentials != nil {
                 do { try media.setMuted(true); muted = true }
                 catch { self.error = error.localizedDescription }
@@ -1748,6 +1811,7 @@ final class VoiceStore: ObservableObject {
     }
 
     func leave() async {
+        joinRequestID &+= 1
         retryTask?.cancel()
         retryTask = nil
         reconnecting = false
@@ -1761,6 +1825,7 @@ final class VoiceStore: ObservableObject {
     }
 
     private func finishLeaving(keepStage: Bool = false) async {
+        joinRequestID &+= 1
         signalMonitor?.cancel()
         signalMonitor = nil
         credentialWatcher?.cancel()
@@ -1773,7 +1838,7 @@ final class VoiceStore: ObservableObject {
         requestedPublisher = nil
         tearDownHeyboxLocalShareOnLeave()
         stopPlaybackControls()
-        media.disconnect()
+        await media.disconnectAsync()
         mic = false
         micPending = false
         muted = false
@@ -1793,6 +1858,7 @@ final class VoiceStore: ObservableObject {
             await Signal.leave(session)
         }
         channel = nil
+        joinedRoomSnapshot = nil
         joinedRoomID = nil
         joinedRawRoomID = nil
         joinedPlatform = .xhh
@@ -1866,14 +1932,15 @@ final class VoiceStore: ObservableObject {
         let handleFrame: (CVPixelBuffer, CMTime, UInt16, LocalShareMode, UInt64) -> Void = { [weak self] pb, ts, rot, source, gen in
             guard let self else { return }
             self.shareConfigLock.lock()
-            guard self.activeShareSource == source, self.activeShareGeneration == gen else {
+            guard self.activeShareSource == source, self.activeShareGeneration == gen, self.activeMediaPublishID != 0 else {
                 self.shareConfigLock.unlock()
                 return
             }
             let quality = self.activeShareQualityCopy
+            let publishID = self.activeMediaPublishID
             self.shareConfigLock.unlock()
 
-            self.media.pushExternalScreenVideoFrame(pb, timestamp: ts, quality: quality, rotationDegrees: rot)
+            self.media.pushExternalScreenVideoFrame(pb, timestamp: ts, quality: quality, rotationDegrees: rot, publishID: publishID)
 
             let srcW = CVPixelBufferGetWidth(pb)
             let srcH = CVPixelBufferGetHeight(pb)
@@ -1906,15 +1973,23 @@ final class VoiceStore: ObservableObject {
         cameraCapturer.onVideoFrame = { pb, ts, gen in
             handleFrame(pb, ts, 0, .camera, gen)
         }
-        cameraCapturer.onInterrupted = { [weak self] reason in
+        cameraCapturer.onInterrupted = { [weak self] reason, gen in
             Task { @MainActor [weak self] in
                 guard let self, self.localShareMode == .camera else { return }
+                self.shareConfigLock.lock()
+                let matches = (self.activeShareSource == .camera && self.activeShareGeneration == gen)
+                self.shareConfigLock.unlock()
+                guard matches else { return }
                 self.sharePausedReason = reason
             }
         }
-        cameraCapturer.onError = { [weak self] message in
+        cameraCapturer.onError = { [weak self] message, gen in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.localShareMode == .camera else { return }
+                self.shareConfigLock.lock()
+                let matches = (self.activeShareSource == .camera && self.activeShareGeneration == gen)
+                self.shareConfigLock.unlock()
+                guard matches else { return }
                 self.error = message
                 await self.stopHeyboxLocalShare(stopExtension: true)
             }
@@ -1961,6 +2036,13 @@ final class VoiceStore: ObservableObject {
             }
         }
 
+        broadcastServer.onBroadcastPaused = { [weak self] paused, ipcGen in
+            Task { @MainActor [weak self] in
+                guard let self, self.localShareMode == .screen, self.activeBroadcastIPCGen == ipcGen else { return }
+                self.sharePausedReason = paused ? "系统录屏已暂停" : nil
+            }
+        }
+
         broadcastServer.onVideoFrame = { [weak self] pb, ts, rot, ipcGen in
             guard let self else { return }
             self.shareConfigLock.lock()
@@ -1974,10 +2056,11 @@ final class VoiceStore: ObservableObject {
         broadcastServer.onAudioFrame = { [weak self] pcm, ipcGen in
             guard let self else { return }
             self.shareConfigLock.lock()
-            let matches = (self.activeShareSource == .screen && self.activeBroadcastIPCGen == ipcGen)
+            let matches = (self.activeShareSource == .screen && self.activeBroadcastIPCGen == ipcGen && self.activeMediaPublishID != 0)
+            let publishID = self.activeMediaPublishID
             self.shareConfigLock.unlock()
             guard matches else { return }
-            self.media.pushExternalScreenAudioFrame(pcm)
+            self.media.pushExternalScreenAudioFrame(pcm, publishID: publishID)
         }
     }
 
@@ -2039,12 +2122,17 @@ final class VoiceStore: ObservableObject {
                 try media.becomeVisible()
                 invisible = false
             }
-            try media.startHeyboxScreenPublish(quality: shareQuality, includeAudio: shareAudioEnabled)
+            let (publishID, actualAudio) = try media.startHeyboxScreenPublish(quality: shareQuality, includeAudio: shareAudioEnabled)
+            if shareAudioEnabled != actualAudio {
+                shareAudioEnabled = actualAudio
+                broadcastServer.updateConfig(shareQuality.broadcastConfig(shareAudio: actualAudio))
+            }
 
             shareConfigLock.lock()
             activeShareGeneration &+= 1
             activeShareSource = .screen
             activeBroadcastIPCGen = ipcGen
+            activeMediaPublishID = publishID
             lastReportedShareDimW = 0
             lastReportedShareDimH = 0
             lastReportedShareFPS = 0
@@ -2158,8 +2246,8 @@ final class VoiceStore: ObservableObject {
 
         shareAnnounceSeq &+= 1
         let seq = shareAnnounceSeq
-        let res = shareQuality.shortEdge
-        let fps = shareQuality.fps
+        let res = Self.heyboxReportedShareResolution
+        let fps = Self.heyboxReportedShareFPS
         let prevTask = shareAnnounceTask
 
         shareAnnounceTask = Task { @MainActor [weak self] in
@@ -2233,12 +2321,13 @@ final class VoiceStore: ObservableObject {
                 try media.becomeVisible()
                 invisible = false
             }
-            try media.startHeyboxScreenPublish(quality: shareQuality, includeAudio: false)
+            let (publishID, _) = try media.startHeyboxScreenPublish(quality: shareQuality, includeAudio: false)
 
             shareConfigLock.lock()
             activeShareGeneration &+= 1
             let camGen = activeShareGeneration
             activeShareSource = .camera
+            activeMediaPublishID = publishID
             lastReportedShareDimW = 0
             lastReportedShareDimH = 0
             lastReportedShareFPS = 0
@@ -2262,6 +2351,7 @@ final class VoiceStore: ObservableObject {
                 if stillOwnsGen {
                     activeShareGeneration &+= 1
                     activeShareSource = .none
+                    activeMediaPublishID = 0
                 }
                 shareConfigLock.unlock()
                 if stillOwnsGen {
@@ -2285,6 +2375,7 @@ final class VoiceStore: ObservableObject {
                 if activeShareGeneration == camGen && activeShareSource == .camera {
                     activeShareGeneration &+= 1
                     activeShareSource = .none
+                    activeMediaPublishID = 0
                 }
                 shareConfigLock.unlock()
                 media.stopHeyboxScreenPublish()
@@ -2330,6 +2421,7 @@ final class VoiceStore: ObservableObject {
         activeShareGeneration &+= 1
         activeShareSource = .none
         activeBroadcastIPCGen = 0
+        activeMediaPublishID = 0
         lastReportedShareDimW = 0
         lastReportedShareDimH = 0
         lastReportedShareFPS = 0
@@ -2383,6 +2475,7 @@ final class VoiceStore: ObservableObject {
         activeShareGeneration &+= 1
         activeShareSource = .none
         activeBroadcastIPCGen = 0
+        activeMediaPublishID = 0
         lastReportedShareDimW = 0
         lastReportedShareDimH = 0
         lastReportedShareFPS = 0
@@ -2456,17 +2549,21 @@ final class VoiceStore: ObservableObject {
             broadcastServer.updateConfig(quality.broadcastConfig(shareAudio: shareAudioEnabled))
             shareResolutionText = quality.label
         }
-        if localShareMode != .none && signalingInChannel, let connID = connectionID {
-            scheduleHeyboxScreenShareAnnounce(connID: connID, lifetimeID: shareLifetimeID)
-        }
+        // Heybox HTTP signaling always stays fixed at 480p / 15fps; only capture & VolcEngineRTC
+        // encoder adopt the user's real selected resolution and FPS.
     }
 
     func setShareAudioEnabled(_ enabled: Bool) {
         guard shareAudioEnabled != enabled else { return }
-        shareAudioEnabled = enabled
         if localShareMode == .screen {
+            guard media.updateHeyboxScreenAudioPublish(enabled) else {
+                error = "切换共享音频状态失败，请稍后重试"
+                return
+            }
+            shareAudioEnabled = enabled
             broadcastServer.updateConfig(shareQuality.broadcastConfig(shareAudio: enabled))
-            media.updateHeyboxScreenAudioPublish(enabled)
+        } else {
+            shareAudioEnabled = enabled
         }
     }
 }

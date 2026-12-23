@@ -229,8 +229,8 @@ final class CameraShareCapturer: NSObject, AVCaptureVideoDataOutputSampleBufferD
     @MainActor private var lastLandscapeAngleByPosition: [AVCaptureDevice.Position: CGFloat] = [:]
 
     var onVideoFrame: ((CVPixelBuffer, CMTime, UInt64) -> Void)?
-    var onInterrupted: ((String?) -> Void)?
-    var onError: ((String) -> Void)?
+    var onInterrupted: ((String?, UInt64) -> Void)?
+    var onError: ((String, UInt64) -> Void)?
     var onTorchAvailabilityChanged: ((Bool, Bool) -> Void)?
 
     @MainActor
@@ -541,8 +541,8 @@ final class CameraShareCapturer: NSObject, AVCaptureVideoDataOutputSampleBufferD
             }
             let ranges = device.activeFormat.videoSupportedFrameRateRanges
             if let range = ranges.first(where: { $0.maxFrameRate >= targetFPS }) ?? ranges.max(by: { $0.maxFrameRate < $1.maxFrameRate }) {
-                let clampedFPS = min(max(targetFPS, range.minFrameRate), range.maxFrameRate)
-                let dur = CMTime(value: 1, timescale: CMTimeScale(max(1, Int32(clampedFPS.rounded()))))
+                let requested = CMTime(value: 1, timescale: CMTimeScale(max(1, quality.fps)))
+                let dur = CMTimeMaximum(range.minFrameDuration, CMTimeMinimum(requested, range.maxFrameDuration))
                 device.activeVideoMinFrameDuration = dur
                 device.activeVideoMaxFrameDuration = dur
             }
@@ -569,6 +569,11 @@ final class CameraShareCapturer: NSObject, AVCaptureVideoDataOutputSampleBufferD
         removeNotificationsLocked()
         let center = NotificationCenter.default
         let t1 = center.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: .main) { [weak self] note in
+            guard let self else { return }
+            self.stateLock.lock()
+            let gen = self.running ? self.activeGeneration : 0
+            self.stateLock.unlock()
+            guard gen != 0 else { return }
             let reason = (note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? NSNumber).flatMap {
                 AVCaptureSession.InterruptionReason(rawValue: $0.intValue)
             }
@@ -583,18 +588,27 @@ final class CameraShareCapturer: NSObject, AVCaptureVideoDataOutputSampleBufferD
             default:
                 text = "相机采集暂时中断，恢复后将自动继续"
             }
-            self?.onInterrupted?(text)
+            self.onInterrupted?(text, gen)
         }
         let t2 = center.addObserver(forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: .main) { [weak self] _ in
-            self?.onInterrupted?(nil)
-            self?.resumeIfNeeded()
+            guard let self else { return }
+            self.stateLock.lock()
+            let gen = self.running ? self.activeGeneration : 0
+            self.stateLock.unlock()
+            guard gen != 0 else { return }
+            self.onInterrupted?(nil, gen)
+            self.resumeIfNeeded()
         }
         let t3 = center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: .main) { [weak self] note in
             guard let self else { return }
+            self.stateLock.lock()
+            let gen = self.running ? self.activeGeneration : 0
+            self.stateLock.unlock()
+            guard gen != 0 else { return }
             if let err = note.userInfo?[AVCaptureSessionErrorKey] as? AVError, err.code == .mediaServicesWereReset {
                 self.resumeIfNeeded()
             } else {
-                self.onError?("摄像头采集发生异常，已停止相机共享")
+                self.onError?("摄像头采集发生异常，已停止相机共享", gen)
             }
         }
         notificationTokens = [t1, t2, t3]
@@ -748,6 +762,21 @@ final class CameraShareCapturer: NSObject, AVCaptureVideoDataOutputSampleBufferD
 // MARK: - Broadcast IPC Server (Kernel-Authenticated App Group UNIX Domain Socket)
 
 final class BroadcastIPCServer {
+    private final class DecisionBox {
+        private let lock = NSLock()
+        private var value: BroadcastAcceptDecision = .reject("无法获取录屏共享配置。")
+        func set(_ newValue: BroadcastAcceptDecision) {
+            lock.lock()
+            value = newValue
+            lock.unlock()
+        }
+        func get() -> BroadcastAcceptDecision {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+    }
+
     private let listenQueue = DispatchQueue(label: "org.voicedesk.broadcast.server.listen", qos: .utility)
     private let clientQueue = DispatchQueue(label: "org.voicedesk.broadcast.server.client", qos: .userInitiated)
     private let keepaliveQueue = DispatchQueue(label: "org.voicedesk.broadcast.server.keepalive", qos: .utility)
@@ -755,6 +784,7 @@ final class BroadcastIPCServer {
     private let stateLock = NSLock()
     private let writeLock = NSLock()
     private let audioLock = NSLock()
+    private let videoSubmitLock = NSLock()
 
     private var listenFD: Int32 = -1
     private var listenGeneration: UInt64 = 0
@@ -774,10 +804,14 @@ final class BroadcastIPCServer {
     private var rotationSession: VTPixelRotationSession?
     private var rotationSessionDegrees: UInt16 = 0
 
-    // Static-screen keepalive & 10ms audio pacer (timers mutated strictly under stateLock)
+    // Protected exclusively by videoSubmitLock (serialized across clientQueue & keepaliveQueue)
     private var lastUprightFrame: CVPixelBuffer?
     private var lastFrameRotation: UInt16 = 0
     private var lastVideoFrameAt: CFTimeInterval = 0
+    private var lastSubmittedTimestampNs: Int64 = 0
+    private var broadcastPaused = false
+
+    // Static-screen keepalive & 10ms audio pacer (timers mutated strictly under stateLock)
     private var timerGeneration: UInt64 = 0
     private var keepaliveTimer: DispatchSourceTimer?
     private var audioTimer: DispatchSourceTimer?
@@ -788,6 +822,7 @@ final class BroadcastIPCServer {
     var shouldAcceptConnection: (() -> BroadcastAcceptDecision)?
     var onBroadcastConnected: ((UInt64) -> Void)?
     var onBroadcastEnded: ((UInt64) -> Void)?
+    var onBroadcastPaused: ((Bool, UInt64) -> Void)?
     var onVideoFrame: ((CVPixelBuffer, CMTime, UInt16, UInt64) -> Void)?
     var onAudioFrame: ((Data, UInt64) -> Void)?
 
@@ -900,8 +935,6 @@ final class BroadcastIPCServer {
         let prevGen = clientGeneration
         clientFD = -1
         clientGeneration &+= 1
-        lastUprightFrame = nil
-        lastFrameRotation = 0
         stateLock.unlock()
 
         if fd >= 0 {
@@ -909,6 +942,11 @@ final class BroadcastIPCServer {
             Darwin.shutdown(fd, SHUT_RDWR)
         }
         writeLock.unlock()
+
+        videoSubmitLock.lock()
+        lastUprightFrame = nil
+        lastFrameRotation = 0
+        videoSubmitLock.unlock()
 
         stopTimers(forGeneration: prevGen)
     }
@@ -970,12 +1008,12 @@ final class BroadcastIPCServer {
                     if errno == EINTR || errno == EAGAIN { continue }
                     return
                 }
-                self.handleIncomingClient(cfd)
+                self.handleIncomingClient(cfd, expectedListenGen: generation)
             }
         }
     }
 
-    private func handleIncomingClient(_ cfd: Int32) {
+    private func handleIncomingClient(_ cfd: Int32, expectedListenGen: UInt64) {
         BroadcastSocketIO.configureUnix(cfd, bufferBytes: 1024 * 1024)
         BroadcastSocketIO.setTimeout(cfd, milliseconds: 3000, option: SO_RCVTIMEO)
 
@@ -989,7 +1027,7 @@ final class BroadcastIPCServer {
         let clientToken = hello.payload.subdata(in: 1..<(1 + BroadcastIPC.tokenLength))
 
         stateLock.lock()
-        let alreadyActive = clientFD >= 0 || !serverRunning || Date() >= listenExpiresAt
+        let alreadyActive = clientFD >= 0 || !serverRunning || listenGeneration != expectedListenGen || Date() >= listenExpiresAt
         let expectedToken = expectedSessionToken
         stateLock.unlock()
 
@@ -1008,14 +1046,14 @@ final class BroadcastIPCServer {
             guard let handler = shouldAcceptConnection else {
                 return .reject("VoiceDesk 当前未在黑盒语音频道中。")
             }
-            var result: BroadcastAcceptDecision = .reject("无法获取录屏共享配置。")
+            let box = DecisionBox()
             let sem = DispatchSemaphore(value: 0)
             DispatchQueue.main.async {
-                result = handler()
+                box.set(handler())
                 sem.signal()
             }
             _ = sem.wait(timeout: .now() + 2.0)
-            return result
+            return box.get()
         }()
 
         switch decision {
@@ -1026,29 +1064,58 @@ final class BroadcastIPCServer {
         case .accept(let initialConfig):
             BroadcastSocketIO.setTimeout(cfd, milliseconds: 0, option: SO_RCVTIMEO)
             BroadcastSocketIO.setTimeout(cfd, milliseconds: 1000, option: SO_SNDTIMEO)
+
+            // Atomically re-validate listener generation & single-use token and claim the client slot before sending .config.
+            stateLock.lock()
+            let stillValid = serverRunning &&
+                listenGeneration == expectedListenGen &&
+                clientFD < 0 &&
+                Date() < listenExpiresAt &&
+                expectedSessionToken == clientToken
+            guard stillValid else {
+                stateLock.unlock()
+                _ = BroadcastSocketIO.sendPacket(fd: cfd, type: .reject, payload: Data("录屏共享授权已失效，请重新点击「录屏共享」。".utf8))
+                Darwin.close(cfd)
+                return
+            }
+            // Consume single-use ticket & stop listening immediately while holding stateLock.
+            serverRunning = false
+            listenGeneration &+= 1
+            listenExpiresAt = .distantPast
+            expectedSessionToken = nil
+            BroadcastSharedAuth.clearTicketAndSocket()
+
+            clientFD = cfd
+            clientGeneration &+= 1
+            let connGen = clientGeneration
+            stateLock.unlock()
+
+            videoSubmitLock.lock()
+            lastUprightFrame = nil
+            lastFrameRotation = 0
+            lastVideoFrameAt = 0
+            lastSubmittedTimestampNs = 0
+            broadcastPaused = false
+            videoSubmitLock.unlock()
+
             writeLock.lock()
             let sent = BroadcastSocketIO.sendPacket(
                 fd: cfd,
                 type: .config,
                 payload: initialConfig.encode(echoToken: clientToken)
             )
-            writeLock.unlock()
-            guard sent else {
+            if !sent {
+                stateLock.lock()
+                if clientFD == cfd && clientGeneration == connGen {
+                    clientFD = -1
+                    clientGeneration &+= 1
+                }
+                stateLock.unlock()
+                Darwin.shutdown(cfd, SHUT_RDWR)
                 Darwin.close(cfd)
-                return
             }
-
-            // Consume single-use ticket & stop listening immediately.
-            stopListening()
-
-            stateLock.lock()
-            clientFD = cfd
-            clientGeneration &+= 1
-            let connGen = clientGeneration
-            lastUprightFrame = nil
-            lastFrameRotation = 0
-            lastVideoFrameAt = 0
-            stateLock.unlock()
+            writeLock.unlock()
+            guard sent else { return }
 
             startTimers(forGeneration: connGen)
             DispatchQueue.main.async { [weak self] in
@@ -1070,14 +1137,19 @@ final class BroadcastIPCServer {
             if clientFD == fd && clientGeneration == generation {
                 clientFD = -1
                 clientGeneration &+= 1
-                lastUprightFrame = nil
-                lastFrameRotation = 0
                 shouldNotifyEnded = true
             }
             stateLock.unlock()
             Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
             writeLock.unlock()
+
+            videoSubmitLock.lock()
+            lastUprightFrame = nil
+            lastFrameRotation = 0
+            lastSubmittedTimestampNs = 0
+            broadcastPaused = false
+            videoSubmitLock.unlock()
 
             releaseVideoResourcesOnClientQueue()
             stopTimers(forGeneration: generation)
@@ -1098,11 +1170,44 @@ final class BroadcastIPCServer {
 
             switch packet.type {
             case .videoFrame:
+                videoSubmitLock.lock()
+                let wasPaused = broadcastPaused
+                if wasPaused { broadcastPaused = false }
+                videoSubmitLock.unlock()
+                if wasPaused {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onBroadcastPaused?(false, generation)
+                    }
+                }
                 autoreleasepool {
                     processIncomingVideo(packet.payload, generation: generation)
                 }
             case .audioApp:
-                processIncomingAudio(packet.payload)
+                videoSubmitLock.lock()
+                let pausedNow = broadcastPaused
+                videoSubmitLock.unlock()
+                if !pausedNow {
+                    processIncomingAudio(packet.payload)
+                }
+            case .pause:
+                videoSubmitLock.lock()
+                broadcastPaused = true
+                lastUprightFrame = nil
+                lastFrameRotation = 0
+                videoSubmitLock.unlock()
+                audioLock.lock()
+                audioRing.removeAll(keepingCapacity: true)
+                audioLock.unlock()
+                DispatchQueue.main.async { [weak self] in
+                    self?.onBroadcastPaused?(true, generation)
+                }
+            case .resume:
+                videoSubmitLock.lock()
+                broadcastPaused = false
+                videoSubmitLock.unlock()
+                DispatchQueue.main.async { [weak self] in
+                    self?.onBroadcastPaused?(false, generation)
+                }
             default:
                 break
             }
@@ -1189,20 +1294,24 @@ final class BroadcastIPCServer {
             remainingRotation = 0
         }
 
+        videoSubmitLock.lock()
         stateLock.lock()
-        guard clientGeneration == generation, clientFD >= 0 else {
-            stateLock.unlock()
+        let active = (clientGeneration == generation && clientFD >= 0)
+        stateLock.unlock()
+        guard active, !broadcastPaused else {
+            videoSubmitLock.unlock()
             return
         }
+        let nowSec = CACurrentMediaTime()
         lastUprightFrame = finalPB
         lastFrameRotation = remainingRotation
-        lastVideoFrameAt = CACurrentMediaTime()
-        stateLock.unlock()
-
-        let cmTime = tsNs > 0
-            ? CMTime(value: tsNs, timescale: 1_000_000_000)
-            : CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 1_000_000_000)
+        lastVideoFrameAt = nowSec
+        let rawNs: Int64 = tsNs > 0 ? tsNs : Int64(nowSec * 1_000_000_000)
+        let monotonicNs = max(rawNs, lastSubmittedTimestampNs + 1_000_000)
+        lastSubmittedTimestampNs = monotonicNs
+        let cmTime = CMTime(value: monotonicNs, timescale: 1_000_000_000)
         onVideoFrame?(finalPB, cmTime, remainingRotation, generation)
+        videoSubmitLock.unlock()
     }
 
     private func rotatePixelBufferToUpright(_ src: CVPixelBuffer, width: Int, height: Int, degrees: UInt16) -> CVPixelBuffer? {
@@ -1292,20 +1401,25 @@ final class BroadcastIPCServer {
     }
 
     private func startTimers(forGeneration generation: UInt64) {
+        // Run keepalive timer on keepaliveQueue (so it still fires while readLoop blocks in recv())
+        // and serialize frame submission & monotonic timestamps with processIncomingVideo via videoSubmitLock.
         let ka = DispatchSource.makeTimerSource(queue: keepaliveQueue)
         ka.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
         ka.setEventHandler { [weak self] in
             guard let self else { return }
+            self.videoSubmitLock.lock()
+            defer { self.videoSubmitLock.unlock() }
             self.stateLock.lock()
             let active = (self.clientFD >= 0 && self.clientGeneration == generation)
-            let pb = self.lastUprightFrame
-            let rot = self.lastFrameRotation
-            let age = CACurrentMediaTime() - self.lastVideoFrameAt
             self.stateLock.unlock()
-            if active, let pb, age >= 0.45 {
-                let ts = CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 1_000_000_000)
-                self.onVideoFrame?(pb, ts, rot, generation)
-            }
+            guard active, !self.broadcastPaused, let pb = self.lastUprightFrame else { return }
+            let nowSec = CACurrentMediaTime()
+            guard (nowSec - self.lastVideoFrameAt) >= 0.45 else { return }
+            let rawNs = Int64(nowSec * 1_000_000_000)
+            let monotonicNs = max(rawNs, self.lastSubmittedTimestampNs + 1_000_000)
+            self.lastSubmittedTimestampNs = monotonicNs
+            let ts = CMTime(value: monotonicNs, timescale: 1_000_000_000)
+            self.onVideoFrame?(pb, ts, self.lastFrameRotation, generation)
         }
 
         let at = DispatchSource.makeTimerSource(queue: audioQueue)

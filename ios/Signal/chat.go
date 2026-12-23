@@ -938,9 +938,22 @@ func fetchHeyboxChatMessages(ctx context.Context, cookie, roomID, channelID, bef
 		}
 	}
 	msgs := make([]heyboxChatMessage, 0, len(rawList))
+	seen := make(map[string]int, len(rawList))
 	for _, item := range rawList {
 		if obj, ok := item.(map[string]any); ok {
-			msgs = append(msgs, normalizeHeyboxChatMessage(obj, roomID, channelID))
+			m := normalizeHeyboxChatMessage(obj, roomID, channelID)
+			dedupKey := m.MessageID
+			if dedupKey == "" {
+				dedupKey = m.ImSeq
+			}
+			if dedupKey != "" {
+				if idx, exists := seen[dedupKey]; exists {
+					msgs[idx] = m
+					continue
+				}
+				seen[dedupKey] = len(msgs)
+			}
+			msgs = append(msgs, m)
 		}
 	}
 	// Reverse newest-first -> chronological oldest -> newest.
