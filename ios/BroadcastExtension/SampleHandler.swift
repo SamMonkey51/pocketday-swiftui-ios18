@@ -104,7 +104,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func broadcastPaused() {
         audioLock.lock()
-        audioRing.removeAll(keepingCapacity: false)
+        audioConverter?.reset()
         audioLock.unlock()
 
         writeLock.lock()
