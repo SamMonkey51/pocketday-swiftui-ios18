@@ -3352,7 +3352,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.8.5")
+                            Text("v0.8.6")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
@@ -4504,6 +4504,18 @@ private struct VoiceStageView: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
                                 .background(VDTheme.accentSoft, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.shareBusy)
+                        Button {
+                            Task { await store.runPureCppMode0Diagnostic() }
+                        } label: {
+                            Text("C++直推")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(VDTheme.amber)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(VDTheme.textPrimary.opacity(0.08), in: Capsule())
                         }
                         .buttonStyle(.plain)
                         .disabled(store.shareBusy)

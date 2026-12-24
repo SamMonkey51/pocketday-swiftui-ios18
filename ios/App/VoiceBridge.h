@@ -1,5 +1,6 @@
 #ifndef VD_VOICE_BRIDGE_H
 #define VD_VOICE_BRIDGE_H
+#import <Foundation/Foundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <VolcEngineRTC/VolcEngineRTC.h>
@@ -29,11 +30,23 @@ int VDVolcExSetScreenEncoderConfig(ByteRTCEngine * _Nonnull engine,
 /// encoded frames and IDR keyframes produced by the local encoder (matching PC rtc_worker_main.cpp).
 int VDVolcExSetLocalEncodedObserver(ByteRTCEngine * _Nonnull engine, int enable);
 
-/// Reads atomic counters from the local encoded video frame observer.
+/// Reads atomic counters and the first 8 bytes (hex, NUL-terminated) of the latest I-frame
+/// from the local encoded video frame observer.
 void VDVolcExGetLocalEncodedStats(uint64_t * _Nullable outEncodedFrames,
                                   uint64_t * _Nullable outKeyframes,
                                   int * _Nullable outCodecType,
-                                  int * _Nullable outLastKeyBytes);
+                                  int * _Nullable outLastKeyBytes,
+                                  char * _Nullable outKeyHeadHex,
+                                  int keyHeadHexCap);
+
+/// Runs an isolated pure C++ IRTCEngineEx::createRTCEngineExMulti test mirroring Windows
+/// volc_tx_probe.cpp mode 0 verbatim (1920x1080@15fps 3500kbps I420 color bars on kStreamIndexScreen).
+/// Must be called on a background thread while no other engine holds the same room/uid.
+NSString * _Nonnull VDVolcExRunPureCppMode0Test(NSString * _Nonnull appID,
+                                                NSString * _Nonnull roomID,
+                                                NSString * _Nonnull userID,
+                                                NSString * _Nonnull token,
+                                                int durationSeconds);
 
 /// Converts a CVPixelBuffer (NV12 / I420 / BGRA) to planar I420 and pushes it via
 /// kVideoBufferTypeRawMemory to kStreamIndexScreen (matching the working desktop pipeline).

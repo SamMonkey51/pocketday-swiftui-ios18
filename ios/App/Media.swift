@@ -921,7 +921,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         Self.volcLifecycleQueue.sync {}
         let config = ByteRTCEngineConfig()
         config.appID = c.app_id
-        config.parameters = [:]
+        // Leave config.parameters nil to match desktop EngineConfig{}.parameters = nullptr.
         // Use createRTCEngineExMulti/destroyRTCEngineExMulti to bypass a VolcEngineRTC 3.60.108
         // iOS SDK bug where createRTCEngineEx (isMulti=NO) constructs plain IRTCEngine instead
         // of IRTCEngineEx and causes destroyRTCEngineEx to leak the C++ engine / UAF on leave.
@@ -936,11 +936,6 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
             _ = engine.setAnsMode(mode)
         }
         _ = engine.setCaptureVolume(Int32(micGain))
-
-        // Configure external screen audio source for ReplayKit screen sharing (verified in VolcEngineRTC binary).
-        if engine.responds(to: NSSelectorFromString("setScreenAudioSourceType:")) {
-            _ = engine.setScreenAudioSourceType(.external)
-        }
 
         let propConfig = ByteRTCAudioPropertiesConfig()
         propConfig.interval = 100
@@ -1163,7 +1158,9 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         var obsKeyframes: UInt64 = 0
         var obsCodecType: Int32 = 0
         var obsLastKeyBytes: Int32 = 0
-        VDVolcExGetLocalEncodedStats(&obsEncFrames, &obsKeyframes, &obsCodecType, &obsLastKeyBytes)
+        var headBuf = [CChar](repeating: 0, count: 17)
+        VDVolcExGetLocalEncodedStats(&obsEncFrames, &obsKeyframes, &obsCodecType, &obsLastKeyBytes, &headBuf, Int32(headBuf.count))
+        let headHex = String(cString: headBuf)
         let codecName: String = {
             switch obsCodecType {
             case 1: return "H264"
@@ -1175,7 +1172,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
             if obsEncFrames == 0 && obsKeyframes == 0 { return "" }
             let kb = obsLastKeyBytes > 0 ? " \(obsLastKeyBytes / 1024)KB" : ""
             let cn = codecName.isEmpty ? "" : " \(codecName)"
-            return " · I:\(obsKeyframes)/\(obsEncFrames)\(cn)\(kb)"
+            let hx = headHex.isEmpty ? "" : " \(headHex)"
+            return " · I:\(obsKeyframes)/\(obsEncFrames)\(cn)\(kb)\(hx)"
         }()
 
         let pushPart: String = (lastRC != 0)
@@ -1222,7 +1220,11 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
     func startHeyboxScreenPublish(quality: HeyboxShareQuality,
                                   includeAudio: Bool,
                                   keyFrameIntervalMs: Int32 = 0,
-                                  contentCategory: Int32 = 1) throws -> (publishID: UInt64, audioEnabled: Bool) {
+                                  contentCategory: Int32 = 1,
+                                  initialWidth: Int? = nil,
+                                  initialHeight: Int? = nil,
+                                  fpsOverride: Int? = nil,
+                                  maxBitrateOverride: Int? = nil) throws -> (publishID: UInt64, audioEnabled: Bool) {
         guard activeProvider == .volc, let engine, let room else {
             throw VoiceError("仅黑盒语音频道支持本地屏幕共享")
         }
@@ -1235,6 +1237,10 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         stopTestColorBarsInternal()
         VDVolcExResetScreenVideoState()
         _ = VDVolcExSetLocalEncodedObserver(engine, 1)
+
+        if includeAudio && engine.responds(to: NSSelectorFromString("setScreenAudioSourceType:")) {
+            _ = engine.setScreenAudioSourceType(.external)
+        }
 
         // Configure kStreamIndexScreen external video source via C++ IRTCEngineEx before pushing frames;
         // without this, VolcEngineRTC keeps the screen stream on internal capture and drops pushed frames (-3).
@@ -1249,12 +1255,18 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
             warning("共享音频源初始化失败（RTC \(audioRC)），本次仅共享画面")
         }
 
+        // Configure final encoder dimensions ONCE before publishStream to match Windows working flow
+        // and avoid mid-publish portrait->landscape encoder reconfiguration.
+        let encWidth = (initialWidth ?? quality.shortEdge) & ~1
+        let encHeight = (initialHeight ?? quality.longEdge) & ~1
+        let encFPS = fpsOverride ?? quality.fps
+        let encBitrate = maxBitrateOverride ?? quality.maxBitrateKbps
         let encRC = VDVolcExSetScreenEncoderConfig(
             engine,
-            Int32(quality.shortEdge),
-            Int32(quality.longEdge),
-            Int32(quality.fps),
-            Int32(quality.maxBitrateKbps),
+            Int32(encWidth),
+            Int32(encHeight),
+            Int32(encFPS),
+            Int32(encBitrate),
             keyFrameIntervalMs
         )
         guard encRC == 0 else {
@@ -1288,10 +1300,10 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         screenSentFPS = 0
         screenSentKbps = 0
         screenPublishRetryCount = 0
-        lastScreenEncWidth = quality.shortEdge
-        lastScreenEncHeight = quality.longEdge
-        lastScreenEncFPS = quality.fps
-        lastScreenEncBitrate = quality.maxBitrateKbps
+        lastScreenEncWidth = encWidth
+        lastScreenEncHeight = encHeight
+        lastScreenEncFPS = encFPS
+        lastScreenEncBitrate = encBitrate
         lastScreenEncKeyIntervalMs = keyFrameIntervalMs
         lastScreenContentCategory = contentCategory
         let initialTelemetry = rebuildScreenTelemetryLocked()
@@ -1317,28 +1329,16 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         return (pubID, effectiveIncludeAudio)
     }
 
-    func startTestColorBars(quality: HeyboxShareQuality, publishID: UInt64) {
+    func startTestColorBars(width: Int = 1920, height: Int = 1080, fps: Int = 15, publishID: UInt64) {
         stopTestColorBarsInternal()
-        let targetW = Int32(quality.longEdge)
-        let targetH = Int32(quality.shortEdge)
-        let fps = max(15, min(quality.fps, 30))
+        let targetW = Int32(width & ~1)
+        let targetH = Int32(height & ~1)
+        let effectiveFPS = max(10, min(fps, 30))
         testColorBarFrameIndex = 0
 
-        screenPublishLock.lock()
-        if localScreenPublished && activeScreenPublishID == publishID, let activeEngine = engine {
-            if lastScreenEncWidth != Int(targetW) || lastScreenEncHeight != Int(targetH) || lastScreenEncFPS != fps {
-                if VDVolcExSetScreenEncoderConfig(activeEngine, targetW, targetH, Int32(fps), Int32(quality.maxBitrateKbps), lastScreenEncKeyIntervalMs) == 0 {
-                    lastScreenEncWidth = Int(targetW)
-                    lastScreenEncHeight = Int(targetH)
-                    lastScreenEncFPS = fps
-                    lastScreenEncBitrate = quality.maxBitrateKbps
-                }
-            }
-        }
-        screenPublishLock.unlock()
-
+        let intervalMs = max(16, 1000 / effectiveFPS)
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
-        timer.schedule(deadline: .now(), repeating: .milliseconds(1000 / fps))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(intervalMs))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.screenPublishLock.lock()
@@ -2508,7 +2508,6 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
             media.screenPublishLock.unlock()
             guard active, pubID != 0 else { return }
             media.refreshScreenTelemetryOnMain()
-            media.resendLastScreenFrameAsync(expectedPublishID: pubID)
         }
     }
 
@@ -2558,7 +2557,6 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                 media.screenPublishLock.unlock()
                 if active && pubID != 0 {
                     media.refreshScreenTelemetryOnMain()
-                    media.resendLastScreenFrameAsync(expectedPublishID: pubID)
                 }
                 return
             }

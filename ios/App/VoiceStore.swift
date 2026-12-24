@@ -271,6 +271,8 @@ final class VoiceStore: ObservableObject {
     private var lastReportedShareDimW = 0
     private var lastReportedShareDimH = 0
     private var lastReportedShareFPS = 0
+    private var pendingCameraDimW = 0
+    private var pendingCameraDimH = 0
     private var shareOpID: UInt64 = 0
     private var shareLifetimeID: UInt64 = 0
     private var shareAnnounceSeq: UInt64 = 0
@@ -1936,25 +1938,36 @@ final class VoiceStore: ObservableObject {
     private func setupHeyboxLocalShareCallbacks() {
         let handleFrame: (CVPixelBuffer, CMTime, UInt16, LocalShareMode, UInt64) -> Void = { [weak self] pb, ts, rot, source, gen in
             guard let self else { return }
+            let srcW = CVPixelBufferGetWidth(pb)
+            let srcH = CVPixelBufferGetHeight(pb)
+            let dispW = (rot == 90 || rot == 270) ? srcH : srcW
+            let dispH = (rot == 90 || rot == 270) ? srcW : srcH
+
             self.shareConfigLock.lock()
-            guard self.activeShareSource == source, self.activeShareGeneration == gen, self.activeMediaPublishID != 0 else {
+            guard self.activeShareSource == source, self.activeShareGeneration == gen else {
                 self.shareConfigLock.unlock()
                 return
             }
             let quality = self.activeShareQualityCopy
+            let scaled = BroadcastOrientation.scaledEvenDimensions(
+                width: dispW, height: dispH,
+                maxLongEdge: quality.longEdge, maxShortEdge: quality.shortEdge
+            )
+            if self.activeMediaPublishID == 0 {
+                // Capture first frame's exact orientation/dimensions before publishStream so
+                // setVideoEncoderConfig is called once with final dimensions (matching desktop).
+                if source == .camera && self.pendingCameraDimW == 0 {
+                    self.pendingCameraDimW = scaled.width
+                    self.pendingCameraDimH = scaled.height
+                }
+                self.shareConfigLock.unlock()
+                return
+            }
             let publishID = self.activeMediaPublishID
             self.shareConfigLock.unlock()
 
             self.media.pushExternalScreenVideoFrame(pb, timestamp: ts, quality: quality, rotationDegrees: rot, publishID: publishID)
 
-            let srcW = CVPixelBufferGetWidth(pb)
-            let srcH = CVPixelBufferGetHeight(pb)
-            let dispW = (rot == 90 || rot == 270) ? srcH : srcW
-            let dispH = (rot == 90 || rot == 270) ? srcW : srcH
-            let scaled = BroadcastOrientation.scaledEvenDimensions(
-                width: dispW, height: dispH,
-                maxLongEdge: quality.longEdge, maxShortEdge: quality.shortEdge
-            )
             self.shareConfigLock.lock()
             let stillSame = (self.activeShareSource == source && self.activeShareGeneration == gen)
             let changed = stillSame && (scaled.width != self.lastReportedShareDimW ||
@@ -2391,21 +2404,20 @@ final class VoiceStore: ObservableObject {
                 expectedOpID: opID,
                 forceReconnect: forceVisibleReconnect
             )
-            let (publishID, _) = try media.startHeyboxScreenPublish(
-                quality: shareQuality,
-                includeAudio: false,
-                keyFrameIntervalMs: 2000,
-                contentCategory: cameraHardwareEncoder ? 0 : 1
-            )
 
+            // Start camera capture FIRST to observe the exact first-frame dimensions (landscape vs portrait)
+            // before configuring the VolcEngineRTC encoder and publishing — matching Windows desktop flow
+            // and eliminating mid-publish portrait->landscape encoder reconfiguration.
             shareConfigLock.lock()
             activeShareGeneration &+= 1
             let camGen = activeShareGeneration
             activeShareSource = .camera
-            activeMediaPublishID = publishID
+            activeMediaPublishID = 0
             lastReportedShareDimW = 0
             lastReportedShareDimH = 0
             lastReportedShareFPS = 0
+            pendingCameraDimW = 0
+            pendingCameraDimH = 0
             shareConfigLock.unlock()
 
             let startResult: Result<Bool, Error> = await withCheckedContinuation { continuation in
@@ -2437,13 +2449,50 @@ final class VoiceStore: ObservableObject {
             }
             switch startResult {
             case .success(let hasTorch):
+                // Wait up to 1.5s for the first camera frame's exact dimensions before publishing RTC.
+                var probedW = 0
+                var probedH = 0
+                for _ in 0..<30 {
+                    shareConfigLock.lock()
+                    probedW = pendingCameraDimW
+                    probedH = pendingCameraDimH
+                    shareConfigLock.unlock()
+                    if probedW > 0 && probedH > 0 { break }
+                    try? await Task.sleep(for: .milliseconds(50))
+                    guard phase == .listening, connectionID == connID, currentUserID == accountUID, self.shareOpID == opID else {
+                        cameraCapturer.stop()
+                        return
+                    }
+                }
+                let finalW = probedW > 0 ? probedW : (cameraOrientationMode == .portrait ? shareQuality.shortEdge : shareQuality.longEdge)
+                let finalH = probedH > 0 ? probedH : (cameraOrientationMode == .portrait ? shareQuality.longEdge : shareQuality.shortEdge)
+                let (publishID, _) = try media.startHeyboxScreenPublish(
+                    quality: shareQuality,
+                    includeAudio: false,
+                    keyFrameIntervalMs: cameraHardwareEncoder ? 2000 : 0,
+                    contentCategory: cameraHardwareEncoder ? 0 : 1,
+                    initialWidth: finalW,
+                    initialHeight: finalH
+                )
+                shareConfigLock.lock()
+                let stillSame = (activeShareGeneration == camGen && activeShareSource == .camera)
+                if stillSame {
+                    activeMediaPublishID = publishID
+                }
+                shareConfigLock.unlock()
+                guard stillSame else {
+                    cameraCapturer.stop()
+                    media.stopHeyboxScreenPublish()
+                    return
+                }
+
                 cameraTorchAvailable = hasTorch
                 cameraTorchOn = false
                 isTestColorBarActive = false
                 shareLifetimeID &+= 1
                 localShareMode = .camera
                 sharePausedReason = nil
-                shareResolutionText = shareQuality.label
+                shareResolutionText = "\(finalW)×\(finalH) · \(shareQuality.fps)fps"
 
                 // Wait briefly for the first real camera frame to reach VolcEngineRTC before announcing on Heybox HTTP.
                 var gotFirstFrame = false
@@ -2470,7 +2519,7 @@ final class VoiceStore: ObservableObject {
                     activeMediaPublishID = 0
                 }
                 shareConfigLock.unlock()
-                media.stopHeyboxScreenPublish()
+                cameraCapturer.stop()
                 error = err.localizedDescription
             }
         } catch {
@@ -2514,10 +2563,14 @@ final class VoiceStore: ObservableObject {
             let (publishID, _) = try media.startHeyboxScreenPublish(
                 quality: shareQuality,
                 includeAudio: false,
-                keyFrameIntervalMs: 2000,
-                contentCategory: cameraHardwareEncoder ? 0 : 1
+                keyFrameIntervalMs: 0,
+                contentCategory: 1,
+                initialWidth: 1920,
+                initialHeight: 1080,
+                fpsOverride: 15,
+                maxBitrateOverride: 3500
             )
-            media.startTestColorBars(quality: shareQuality, publishID: publishID)
+            media.startTestColorBars(width: 1920, height: 1080, fps: 15, publishID: publishID)
 
             shareConfigLock.lock()
             activeShareGeneration &+= 1
@@ -2529,14 +2582,38 @@ final class VoiceStore: ObservableObject {
             isTestColorBarActive = true
             localShareMode = .screen
             sharePausedReason = nil
-            shareResolutionText = "彩条 \(shareQuality.longEdge)×\(shareQuality.shortEdge)"
-            notice = "已开始 I420 彩条诊断推流"
+            shareResolutionText = "彩条 1920×1080 · 15fps"
+            notice = "已开始 Win同参 I420 彩条推流"
             scheduleHeyboxScreenShareAnnounce(connID: connID, lifetimeID: shareLifetimeID)
         } catch {
             if !(error is CancellationError) {
                 self.error = error.localizedDescription
             }
         }
+    }
+
+    func runPureCppMode0Diagnostic() async {
+        guard phase == .listening, joinedPlatform == .xhh, !shareBusy, let cred = credentials else { return }
+        shareOpID &+= 1
+        let opID = shareOpID
+        shareBusy = true
+        defer { if self.shareOpID == opID { self.shareBusy = false } }
+
+        if localShareMode != .none {
+            await stopHeyboxLocalShare(stopExtension: true)
+        }
+        notice = "正在断开语音并执行纯 C++ Win同参直推(12秒)..."
+        await media.disconnectAsync()
+        let resultText: String = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let txt = VDVolcExRunPureCppMode0Test(cred.app_id, cred.channel_id, cred.user_id, cred.token, 12)
+                cont.resume(returning: txt)
+            }
+        }
+        if phase == .listening, let curCred = credentials {
+            try? await media.reconnectVolcVisibly(curCred)
+        }
+        notice = resultText
     }
 
     func prepareHeyboxScreenBroadcast(upgradeSignaling: Bool) async {
