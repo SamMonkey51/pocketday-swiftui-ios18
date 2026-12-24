@@ -260,7 +260,8 @@ func TestHeyboxDeviceTokenFlowAndSanitization(t *testing.T) {
 		case "/rc/box_data/callback":
 			callbackCalls++
 			_ = r.ParseForm()
-			if r.FormValue("box_data") != "D_encrypted_box_data_payload_1234" {
+			boxData := r.FormValue("box_data")
+			if boxData != "D_encrypted_box_data_payload_1234" && !strings.HasPrefix(boxData, "D_large_box_") {
 				_ = json.NewEncoder(w).Encode(map[string]any{"status": "failed", "msg": "bad box_data"})
 				return
 			}
@@ -360,6 +361,13 @@ func TestHeyboxDeviceTokenFlowAndSanitization(t *testing.T) {
 	bRes, err := resolveDeviceToken(ctx, b89)
 	if err != nil || bRes.TokenID != b89 || callbackCalls != 1 {
 		t.Fatalf("expected B89 direct acceptance, got %+v calls=%d err=%v", bRes, callbackCalls, err)
+	}
+
+	// 6b. Large (>2048 bytes) D-prefixed smEncryptedData payload accepted and exchanged
+	largeD := "D_large_box_" + strings.Repeat("AbCdEf0123+/=", 400)
+	largeRes, err := resolveDeviceToken(ctx, largeD)
+	if err != nil || largeRes.TokenID != validToken || callbackCalls != 2 {
+		t.Fatalf("expected large D-prefixed box_data exchange, got %+v calls=%d err=%v", largeRes, callbackCalls, err)
 	}
 
 	// 7. safeUpstreamLoginMsg rules

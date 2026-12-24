@@ -205,7 +205,7 @@ func validXhhTokenID(tokenID string) bool {
 }
 
 func validSmDeviceID(deviceID string) bool {
-	if len(deviceID) < 8 || len(deviceID) > 2048 {
+	if len(deviceID) < 8 || len(deviceID) > 32768 {
 		return false
 	}
 	if deviceID[0] != 'B' && deviceID[0] != 'D' {

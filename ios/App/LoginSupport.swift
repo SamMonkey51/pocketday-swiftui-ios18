@@ -148,7 +148,9 @@ private struct TencentCaptchaWebView: UIViewRepresentable {
         window._smReadyFuncs = [];
         window.SMSdk = {};
         window._vdSmId = '';
+        window._vdSmReadyFired = false;
         window._smReadyFuncs.push(function() {
+          window._vdSmReadyFired = true;
           try {
             if (window.SMSdk && typeof window.SMSdk.getDeviceId === 'function') {
               window._vdSmId = String(window.SMSdk.getDeviceId() || '');
@@ -202,10 +204,12 @@ private struct TencentCaptchaWebView: UIViewRepresentable {
         const cancelBtn = document.getElementById('cancel');
         let finished = false;
         let pollTimer = null;
+        let fallbackTimer = null;
         let timeoutTimer = null;
 
         function clearDeviceTimers() {
           if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+          if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
           if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
         }
 
@@ -244,12 +248,13 @@ private struct TencentCaptchaWebView: UIViewRepresentable {
           retry.style.display = 'none';
           cancelBtn.style.display = 'none';
           const existing = readSmId();
-          if (existing) {
+          if (existing && (existing.charAt(0) === 'B' || window._vdSmReadyFired)) {
             submitDeviceId(existing);
             return;
           }
           msg.textContent = '正在通过官方安全组件初始化设备标识…';
           if (isRetry) {
+            window._vdSmReadyFired = false;
             let triggered = false;
             try {
               if (window.SMSdk && typeof window.SMSdk.createDeviceId === 'function') {
@@ -266,8 +271,15 @@ private struct TencentCaptchaWebView: UIViewRepresentable {
           }
           pollTimer = setInterval(function() {
             const id = readSmId();
-            if (id) submitDeviceId(id);
+            if (id && (id.charAt(0) === 'B' || window._vdSmReadyFired)) {
+              submitDeviceId(id);
+            }
           }, 250);
+          fallbackTimer = setTimeout(function() {
+            if (finished) return;
+            const id = readSmId();
+            if (id) submitDeviceId(id);
+          }, 6000);
           timeoutTimer = setTimeout(function() {
             if (finished) return;
             const id = readSmId();
