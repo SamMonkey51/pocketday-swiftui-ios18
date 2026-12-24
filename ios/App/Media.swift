@@ -3,7 +3,6 @@ import CoreMedia
 import CoreVideo
 import TXLiteAVSDK_TRTC
 import UIKit
-import VolcEngineRTC
 
 enum RTCProvider: String, Codable, Sendable {
     case volc
@@ -305,14 +304,14 @@ private final class TRTCDelegateProxy: NSObject, TRTCCloudDelegate {
 
 // All mutations and UI notifications run on the main queue. A callback queued by
 // a previous room must never attach a stream to the next room's canvas.
-final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAudioFrameDelegate, TRTCAudioFrameDelegate {
+final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, TRTCAudioFrameDelegate {
     private static let volcLifecycleQueue = DispatchQueue(label: "org.voicedesk.volc.lifecycle", qos: .userInitiated)
     private(set) var activeProvider: RTCProvider = .volc
     private var sessionToken = UUID()
 
-    // VolcEngine RTC (Heybox)
-    private var engine: ByteRTCEngineEx?
-    private var room: ByteRTCRoomEx?
+    // VolcEngine RTC (Heybox) — owned via pure C++ IRTCEngineEx/IRTCRoomEx bridge (VDVolcCppClient)
+    private var volcClient: VDVolcCppClient?
+    private var volcAudioPropsConfigured = false
     private var volcLocalUser = ""
     private var volcUserVisible = true
     private var visibilityWaiters: [(id: UUID, cont: CheckedContinuation<Void, Error>, timer: DispatchWorkItem)] = []
@@ -505,7 +504,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         case .volc:
             let scaled = Int32(min(max(voiceVolume * volume / 100.0, 0), 400))
             for (stream, pub) in voiceTracks where pub == userID {
-                _ = engine?.setRemoteAudioPlaybackVolume(stream, volume: scaled)
+                _ = volcClient?.setRemoteAudioPlaybackVolume(stream, volume: scaled)
             }
         case .agora:
             guard let agoraEngine else { return }
@@ -563,8 +562,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
     func setAnsLevel(_ level: AnsLevel) {
         ansLevel = level
         UserDefaults.standard.set(level.rawValue, forKey: "ansLevel")
-        if activeProvider == .volc, let mode = ByteRTCAnsMode(rawValue: level.rawValue) {
-            _ = engine?.setAnsMode(mode)
+        if activeProvider == .volc {
+            _ = volcClient?.setAnsMode(Int32(level.rawValue))
         }
         changed()
     }
@@ -747,7 +746,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         UserDefaults.standard.set(clamped, forKey: "micGain")
         switch activeProvider {
         case .volc:
-            _ = engine?.setCaptureVolume(Int32(clamped))
+            _ = volcClient?.setCaptureVolume(Int32(clamped))
         case .agora:
             agoraEngine?.adjustRecordingSignalVolume(Int(clamped))
         case .trtc:
@@ -822,8 +821,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         guard transmitting != enabled else { return }
         switch activeProvider {
         case .volc:
-            guard let room else { return }
-            if room.publishStreamAudio(enabled) == 0 {
+            guard let volcClient else { return }
+            if volcClient.publishMainAudio(enabled) == 0 {
                 transmitting = enabled
             }
         case .agora:
@@ -884,19 +883,19 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
 
     private func applyVolume(_ stream: String) {
         if screenAudio[stream] != nil {
-            _ = engine?.setRemoteAudioPlaybackVolume(stream, volume: Int32(shareVolume))
+            _ = volcClient?.setRemoteAudioPlaybackVolume(stream, volume: Int32(shareVolume))
             return
         }
         let pub = voiceTracks[stream]
         let userScale = pub.flatMap { userVolumes[$0] } ?? 100
         let level = min(max(voiceVolume * userScale / 100.0, 0), 400)
-        _ = engine?.setRemoteAudioPlaybackVolume(stream, volume: Int32(level))
+        _ = volcClient?.setRemoteAudioPlaybackVolume(stream, volume: Int32(level))
     }
 
     // MARK: - Connect / Disconnect
 
     func connect(_ c: Credentials, invisible: Bool) throws {
-        if engine != nil || room != nil || agoraEngine != nil || trtcCloud != nil {
+        if volcClient != nil || agoraEngine != nil || trtcCloud != nil {
             disconnect()
         }
         sessionToken = UUID()
@@ -919,44 +918,24 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
     private func connectVolc(_ c: Credentials, invisible: Bool) throws {
         // Ensure any in-flight async Volc teardown on volcLifecycleQueue finishes before constructing a new engine.
         Self.volcLifecycleQueue.sync {}
-        let config = ByteRTCEngineConfig()
-        config.appID = c.app_id
-        // Leave config.parameters nil to match desktop EngineConfig{}.parameters = nullptr.
-        // Use createRTCEngineExMulti/destroyRTCEngineExMulti to bypass a VolcEngineRTC 3.60.108
-        // iOS SDK bug where createRTCEngineEx (isMulti=NO) constructs plain IRTCEngine instead
-        // of IRTCEngineEx and causes destroyRTCEngineEx to leak the C++ engine / UAF on leave.
-        let created = ByteRTCEngineEx.createRTCEngineExMulti(config, delegate: self) as? ByteRTCEngineEx
-        engine = created
-        guard let engine = created, let target = engine.createRTCRoomEx(c.channel_id) else {
-            if let old = created { ByteRTCEngineEx.destroyMulti(old) }
-            engine = nil
-            throw VoiceError("无法创建 RTC 房间")
-        }
-        // Experimental minimal-ObjC join matching the working C++ diagnostic (v0.8.7):
-        // omit pre-join ANS / capture-volume / audio-properties calls and clear ByteRTCRoomConfig.streamId to nil
-        // so joinRoom forwards stream_id = nullptr instead of empty string "".
-        // ANS & capture volume are still applied when microphone(true) starts audio capture.
-        room = target
         volcLocalUser = c.user_id
         volcUserVisible = !invisible
-        target.delegate = self
-        let user = ByteRTCUserInfo()
-        user.userId = c.user_id
-        let settings = ByteRTCRoomConfig()
-        _ = VDVolcClearRoomStreamID(settings)
-        settings.isPublishAudio = false
-        settings.isPublishVideo = false
-        settings.isAutoSubscribeAudio = false
-        settings.isAutoSubscribeVideo = false
-        let status = target.joinRoom(c.token, userInfo: user, userVisibility: !invisible, roomConfig: settings)
-        guard status == 0 else {
-            target.delegate = nil
-            target.destroy()
-            room = nil
-            ByteRTCEngineEx.destroyMulti(engine)
-            self.engine = nil
+        volcAudioPropsConfigured = false
+        var status: Int32 = 0
+        guard let created = VDVolcCppClient.client(
+            withAppID: c.app_id,
+            roomID: c.channel_id,
+            userID: c.user_id,
+            token: c.token,
+            visible: !invisible,
+            delegate: self,
+            outStatus: &status
+        ) else {
             throw VoiceError("RTC 入房失败（\(status)）")
         }
+        screenPublishLock.lock()
+        volcClient = created
+        screenPublishLock.unlock()
     }
 
     private func connectAgora(_ c: Credentials) throws {
@@ -1041,22 +1020,22 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
 
     func becomeVisible() throws {
         if activeProvider == .volc {
-            guard room?.setUserVisibility(true) == 0 else { throw VoiceError("频道未允许切换到发言状态") }
+            guard volcClient?.setUserVisibility(true) == 0 else { throw VoiceError("频道未允许切换到发言状态") }
         }
     }
 
     @discardableResult
     func updateVolcToken(_ token: String) -> Int32 {
-        guard activeProvider == .volc, let room, !token.isEmpty else { return -201 }
-        return room.updateToken(token)
+        guard activeProvider == .volc, let volcClient, !token.isEmpty else { return -201 }
+        return volcClient.updateToken(token)
     }
 
     @MainActor
     func becomeVisibleAsync() async throws {
         guard activeProvider == .volc else { return }
-        guard let targetRoom = room else { throw VoiceError("语音已断开") }
+        guard let client = volcClient else { throw VoiceError("语音已断开") }
         if volcUserVisible { return }
-        let rc = targetRoom.setUserVisibility(true)
+        let rc = client.setUserVisibility(true)
         guard rc == 0 else { throw VoiceError("频道未允许切换到发言状态（RTC \(rc)）") }
         let waiterID = UUID()
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
@@ -1151,7 +1130,14 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         var obsCodecType: Int32 = 0
         var obsLastKeyBytes: Int32 = 0
         var headBuf = [CChar](repeating: 0, count: 17)
-        VDVolcExGetLocalEncodedStats(&obsEncFrames, &obsKeyframes, &obsCodecType, &obsLastKeyBytes, &headBuf, Int32(headBuf.count))
+        volcClient?.getLocalEncodedFrames(
+            &obsEncFrames,
+            keyframes: &obsKeyframes,
+            codecType: &obsCodecType,
+            lastKeyBytes: &obsLastKeyBytes,
+            keyHeadHex: &headBuf,
+            capacity: Int32(headBuf.count)
+        )
         let headHex = String(cString: headBuf)
         let codecName: String = {
             switch obsCodecType {
@@ -1217,29 +1203,25 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                                   initialHeight: Int? = nil,
                                   fpsOverride: Int? = nil,
                                   maxBitrateOverride: Int? = nil) throws -> (publishID: UInt64, audioEnabled: Bool) {
-        guard activeProvider == .volc, let engine, let room else {
+        guard activeProvider == .volc, let client = volcClient else {
             throw VoiceError("仅黑盒语音频道支持本地屏幕共享")
-        }
-        guard room.responds(to: NSSelectorFromString("publishStream:mediaStreamType:")) else {
-            throw VoiceError("当前 VolcEngineRTC 运行时不支持屏幕共享推流")
         }
 
         screenPublishRetryWork?.cancel()
         screenPublishRetryWork = nil
         stopTestColorBarsInternal()
-        VDVolcExResetScreenVideoState()
-        _ = VDVolcExSetLocalEncodedObserver(engine, 1)
+        client.resetScreenVideoState()
+        client.resetLocalEncodedStats()
 
-        if includeAudio && engine.responds(to: NSSelectorFromString("setScreenAudioSourceType:")) {
-            _ = engine.setScreenAudioSourceType(.external)
-        }
-
-        // Configure kStreamIndexScreen external video source via C++ IRTCEngineEx before pushing frames;
+        // Configure kStreamIndexScreen external video source via native C++ IRTCEngineEx before pushing frames;
         // without this, VolcEngineRTC keeps the screen stream on internal capture and drops pushed frames (-3).
         var audioRC: Int32 = 0
-        let srcRC = VDVolcExConfigureScreenExternal(engine, contentCategory, &audioRC)
+        let srcRC = client.configureScreenExternal(
+            withContentCategory: contentCategory,
+            includeAudio: includeAudio,
+            outAudioRC: &audioRC
+        )
         guard srcRC == 0 else {
-            _ = VDVolcExSetLocalEncodedObserver(engine, 0)
             throw VoiceError("配置黑盒外部共享视频源失败（RTC \(srcRC)）")
         }
         let effectiveIncludeAudio = includeAudio && (audioRC == 0)
@@ -1253,20 +1235,17 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         let encHeight = (initialHeight ?? quality.longEdge) & ~1
         let encFPS = fpsOverride ?? quality.fps
         let encBitrate = maxBitrateOverride ?? quality.maxBitrateKbps
-        let encRC = VDVolcExSetScreenEncoderConfig(
-            engine,
+        let encRC = client.setScreenEncoderWidth(
             Int32(encWidth),
-            Int32(encHeight),
-            Int32(encFPS),
-            Int32(encBitrate),
-            keyFrameIntervalMs
+            height: Int32(encHeight),
+            frameRate: Int32(encFPS),
+            maxBitrateKbps: Int32(encBitrate),
+            keyFrameIntervalMs: keyFrameIntervalMs
         )
         guard encRC == 0 else {
-            _ = VDVolcExSetLocalEncodedObserver(engine, 0)
             throw VoiceError("配置共享视频编码失败（RTC \(encRC)）")
         }
 
-        let mediaType: ByteRTCMediaStreamType = effectiveIncludeAudio ? .both : .video
         screenPublishLock.lock()
         nextScreenPublishID &+= 1
         if nextScreenPublishID == 0 { nextScreenPublishID = 1 }
@@ -1301,7 +1280,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         let initialTelemetry = rebuildScreenTelemetryLocked()
         screenPublishLock.unlock()
 
-        let pubRC = room.publishStream(.indexScreen, mediaStreamType: mediaType)
+        let pubRC = client.publishScreenVideo(true, audio: effectiveIncludeAudio)
         guard pubRC == 0 else {
             screenPublishLock.lock()
             if activeScreenPublishID == pubID {
@@ -1310,7 +1289,6 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                 activeScreenPublishID = 0
             }
             screenPublishLock.unlock()
-            _ = VDVolcExSetLocalEncodedObserver(engine, 0)
             throw VoiceError("发布黑盒屏幕共享流失败（RTC \(pubRC)）")
         }
 
@@ -1337,13 +1315,13 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
             guard self.localScreenPublished,
                   self.activeScreenPublishID == publishID,
                   self.activeProvider == .volc,
-                  let activeEngine = self.engine else {
+                  let activeClient = self.volcClient else {
                 self.screenPublishLock.unlock()
                 return
             }
             let idx = self.testColorBarFrameIndex
             self.testColorBarFrameIndex &+= 1
-            let rc = VDVolcExPushTestColorBarFrame(activeEngine, targetW, targetH, idx)
+            let rc = activeClient.pushScreenColorBarWidth(targetW, height: targetH, frameIndex: idx)
             self.screenLastPushRC = rc
             if rc == 0 {
                 self.screenPushFailureStreak = 0
@@ -1363,7 +1341,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
 
     @discardableResult
     func updateHeyboxScreenAudioPublish(_ includeAudio: Bool) -> Bool {
-        guard activeProvider == .volc, let room else { return false }
+        guard activeProvider == .volc, let client = volcClient else { return false }
         screenPublishLock.lock()
         let active = localScreenPublished
         let prevAudio = localScreenAudioPublished
@@ -1371,14 +1349,9 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         guard active else { return false }
         guard prevAudio != includeAudio else { return true }
 
-        if includeAudio, let engine, engine.responds(to: NSSelectorFromString("setScreenAudioSourceType:")) {
-            _ = engine.setScreenAudioSourceType(.external)
-        }
-        let sel = includeAudio ? "publishStream:mediaStreamType:" : "unpublishStream:mediaStreamType:"
-        guard room.responds(to: NSSelectorFromString(sel)) else { return false }
         let rc: Int32 = includeAudio
-            ? room.publishStream(.indexScreen, mediaStreamType: .audio)
-            : room.unpublishStream(.indexScreen, mediaStreamType: .audio)
+            ? client.publishScreenVideo(false, audio: true)
+            : client.unpublishScreenVideo(false, audio: true)
         if rc == 0 {
             screenPublishLock.lock()
             localScreenAudioPublished = includeAudio
@@ -1425,39 +1398,19 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         lastScreenEncBitrate = 0
         lastScreenEncKeyIntervalMs = 0
         lastScreenContentCategory = 1
-        let activeRoom = room
-        let activeEngine = engine
+        let activeClient = volcClient
         screenPublishLock.unlock()
-        if let activeEngine {
-            _ = VDVolcExSetLocalEncodedObserver(activeEngine, 0)
-        }
-        VDVolcExResetScreenVideoState()
+        activeClient?.resetScreenVideoState()
+        activeClient?.resetLocalEncodedStats()
         if localScreenTelemetry != nil || localScreenSendingActive {
             localScreenTelemetry = nil
             localScreenSendingActive = false
             changed()
         }
 
-        if wasPublished, activeProvider == .volc, let activeRoom,
-           activeRoom.responds(to: NSSelectorFromString("unpublishStream:mediaStreamType:")) {
+        if wasPublished, activeProvider == .volc, let activeClient {
             // Explicitly unpublish both video and audio on .indexScreen so no audio track can linger.
-            _ = activeRoom.unpublishStream(.indexScreen, mediaStreamType: .both)
-        }
-    }
-
-    private func resendLastScreenFrameAsync(expectedPublishID: UInt64) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            self.screenPublishLock.lock()
-            guard self.localScreenPublished,
-                  self.activeScreenPublishID == expectedPublishID,
-                  self.activeProvider == .volc,
-                  let activeEngine = self.engine else {
-                self.screenPublishLock.unlock()
-                return
-            }
-            _ = VDVolcExResendLastScreenVideoFrame(activeEngine)
-            self.screenPublishLock.unlock()
+            _ = activeClient.unpublishScreenVideo(true, audio: true)
         }
     }
 
@@ -1480,7 +1433,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
 
         var reportFailureRC: Int32?
         screenPublishLock.lock()
-        guard localScreenPublished, activeScreenPublishID == publishID, activeProvider == .volc, let activeEngine = engine else {
+        guard localScreenPublished, activeScreenPublishID == publishID, activeProvider == .volc, let activeClient = volcClient else {
             screenPublishLock.unlock()
             return
         }
@@ -1490,13 +1443,12 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                                   lastScreenEncBitrate != quality.maxBitrateKbps)
         if needsEncoderUpdate {
             // Only commit cached dimensions when SDK accepts reconfiguration so failures retry cleanly.
-            let encRC = VDVolcExSetScreenEncoderConfig(
-                activeEngine,
+            let encRC = activeClient.setScreenEncoderWidth(
                 Int32(target.width),
-                Int32(target.height),
-                Int32(quality.fps),
-                Int32(quality.maxBitrateKbps),
-                lastScreenEncKeyIntervalMs
+                height: Int32(target.height),
+                frameRate: Int32(quality.fps),
+                maxBitrateKbps: Int32(quality.maxBitrateKbps),
+                keyFrameIntervalMs: lastScreenEncKeyIntervalMs
             )
             if encRC == 0 {
                 lastScreenEncWidth = target.width
@@ -1512,7 +1464,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         default: rot = 0
         }
         var nonBlack: Int32 = 0
-        let pushRC = VDVolcExPushScreenVideoFrame(activeEngine, pixelBuffer, timestamp, rot, &nonBlack)
+        let pushRC = activeClient.pushScreenPixelBuffer(pixelBuffer, rotationDegrees: rot, outNonBlack: &nonBlack)
         screenLastPushRC = pushRC
         if pushRC == 0 {
             screenPushFailureStreak = 0
@@ -1541,17 +1493,12 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         var reportAudioRC: Int32?
         screenPublishLock.lock()
         guard localScreenPublished, localScreenAudioPublished, activeScreenPublishID == publishID,
-              activeProvider == .volc, let activeEngine = engine else {
+              activeProvider == .volc, let activeClient = volcClient else {
             screenPublishLock.unlock()
             return
         }
 
-        let frame = ByteRTCAudioFrame()
-        frame.buffer = pcmData
-        frame.samples = 480
-        frame.channel = .stereo
-        frame.sampleRate = ByteRTCAudioSampleRate(rawValue: 48000)!
-        let rc = activeEngine.pushScreenAudioFrame(frame)
+        let rc = activeClient.pushScreenAudioPCM(pcmData)
         if rc == 0 {
             screenAudioPushFailureStreak = 0
         } else {
@@ -1577,32 +1524,30 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
 
         switch activeProvider {
         case .volc:
-            guard let room, let engine else { throw VoiceError("语音已断开") }
+            guard let client = volcClient else { throw VoiceError("语音已断开") }
             if enabled {
-                if let mode = ByteRTCAnsMode(rawValue: ansLevel.rawValue) {
-                    _ = engine.setAnsMode(mode)
-                }
-                _ = engine.setCaptureVolume(Int32(micGain))
-                guard engine.startAudioCapture() == 0 else { throw VoiceError("无法启动麦克风") }
+                _ = client.setAnsMode(Int32(ansLevel.rawValue))
+                _ = client.setCaptureVolume(Int32(micGain))
+                guard client.startAudioCapture() == 0 else { throw VoiceError("无法启动麦克风") }
                 micActive = true
                 let publishImmediately = (voiceMode == .freeTalk && !voiceGateEnabled)
                 if publishImmediately {
-                    guard room.publishStreamAudio(true) == 0 else {
-                        _ = engine.stopAudioCapture()
+                    guard client.publishMainAudio(true) == 0 else {
+                        _ = client.stopAudioCapture()
                         micActive = false
                         throw VoiceError("频道未接受语音发布")
                     }
                     transmitting = true
                 } else {
-                    _ = room.publishStreamAudio(false)
+                    _ = client.publishMainAudio(false)
                     transmitting = false
                 }
             } else {
                 micActive = false
                 transmitting = false
                 setLocalLevel(-100, linear: 0, vad: false)
-                let published = room.publishStreamAudio(false)
-                let stopped = engine.stopAudioCapture()
+                let published = client.publishMainAudio(false)
+                let stopped = client.stopAudioCapture()
                 guard stopped == 0 || published == 0 else { throw VoiceError("关闭麦克风失败，请退出频道") }
             }
 
@@ -1663,7 +1608,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         isMutedPlayback = muted
         switch activeProvider {
         case .volc:
-            guard engine?.setPlaybackVolume(muted ? 0 : 100) == 0 else { throw VoiceError("播放音量设置失败") }
+            guard volcClient?.setPlaybackVolume(muted ? 0 : 100) == 0 else { throw VoiceError("播放音量设置失败") }
         case .agora:
             guard let agoraEngine else { throw VoiceError("语音已断开") }
             agoraEngine.muteAllRemoteAudioStreams(muted)
@@ -1710,14 +1655,11 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         guard surfaceReadyForRender else { return }
         switch activeProvider {
         case .volc:
-            guard let engine else { return }
+            guard let client = volcClient else { return }
             if !canvasBoundInWindow {
-                _ = engine.setRemoteVideoCanvas(stream, withCanvas: nil)
+                _ = client.setRemoteVideoCanvas(stream, view: nil, fillScreen: fillScreen)
             }
-            let canvas = ByteRTCVideoCanvas()
-            canvas.view = surface
-            canvas.renderMode = fillScreen ? .hidden : .fit
-            _ = engine.setRemoteVideoCanvas(stream, withCanvas: canvas)
+            _ = client.setRemoteVideoCanvas(stream, view: surface, fillScreen: fillScreen)
             canvasBoundInWindow = true
         case .agora:
             guard let agoraEngine else { return }
@@ -1801,11 +1743,11 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
     }
 
     private func selectVolc(_ stream: String?, retry: Bool, attempt: Int, gen: UInt64) {
-        guard let room, let engine else { return }
+        guard let client = volcClient else { return }
         let previous = selected
         if let old = previous {
-            _ = engine.setRemoteVideoCanvas(old, withCanvas: nil)
-            _ = room.subscribeStreamVideo(old, subscribe: false)
+            _ = client.setRemoteVideoCanvas(old, view: nil, fillScreen: fillScreen)
+            _ = client.subscribeStreamVideo(old, subscribe: false)
         }
         selected = nil
         videoStatusText = nil
@@ -1825,19 +1767,11 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         let performSubscribe: () -> Void = { [weak self] in
             guard let self, self.selectGeneration == gen,
                   self.activeProvider == .volc,
-                  let room = self.room, let engine = self.engine,
+                  let client = self.volcClient,
                   self.screens[stream] != nil else { return }
-            let canvas = ByteRTCVideoCanvas()
-            canvas.view = self.surface
-            canvas.renderMode = self.fillScreen ? .hidden : .fit
-            if self.surfaceReadyForRender {
-                _ = engine.setRemoteVideoCanvas(stream, withCanvas: canvas)
-                self.canvasBoundInWindow = true
-            } else {
-                _ = engine.setRemoteVideoCanvas(stream, withCanvas: canvas)
-                self.canvasBoundInWindow = false
-            }
-            if room.subscribeStreamVideo(stream, subscribe: true) == 0 {
+            _ = client.setRemoteVideoCanvas(stream, view: self.surface, fillScreen: self.fillScreen)
+            self.canvasBoundInWindow = self.surfaceReadyForRender
+            if client.subscribeStreamVideo(stream, subscribe: true) == 0 {
                 let waitSeconds: Double = attempt == 0 ? 6 : (attempt == 1 ? 8 : 10)
                 let timer = DispatchWorkItem { [weak self] in
                     guard let self, self.selectGeneration == gen, self.selected == stream else { return }
@@ -1852,7 +1786,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                 self.firstFrameTimer = timer
                 DispatchQueue.main.asyncAfter(deadline: .now() + waitSeconds, execute: timer)
             } else {
-                _ = engine.setRemoteVideoCanvas(stream, withCanvas: nil)
+                _ = client.setRemoteVideoCanvas(stream, view: nil, fillScreen: self.fillScreen)
                 self.selected = nil
                 self.videoStatusText = nil
                 self.warning("共享画面订阅失败，请重新选择")
@@ -2148,17 +2082,17 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
     func syncAudio() {
         switch activeProvider {
         case .volc:
-            guard let room else { return }
+            guard let client = volcClient else { return }
             var wanted = Set(voiceTracks.keys)
             if sharedSound, let selected, let publisher = screens[selected] {
                 wanted.formUnion(screenAudio.compactMap { $0.value == publisher ? $0.key : nil })
             }
             for id in subscribedAudio.subtracting(wanted) {
-                _ = room.subscribeStreamAudio(id, subscribe: false)
+                _ = client.subscribeStreamAudio(id, subscribe: false)
                 subscribedAudio.remove(id)
             }
             for id in wanted.subtracting(subscribedAudio) {
-                if room.subscribeStreamAudio(id, subscribe: true) == 0 {
+                if client.subscribeStreamAudio(id, subscribe: true) == 0 {
                     subscribedAudio.insert(id)
                     applyVolume(id)
                 }
@@ -2185,7 +2119,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         micMeterLock.unlock()
     }
 
-    private func detachAllAndExtractVolcTeardown() -> (volcRoom: ByteRTCRoomEx?, volcEngine: ByteRTCEngineEx?) {
+    private func detachAllAndExtractVolcTeardown() -> VDVolcCppClient? {
         sessionToken = UUID()
         cancelVideoTimers()
         clearGracePublisher()
@@ -2196,20 +2130,17 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         resolveVisibilityWaiters(result: .failure(VoiceError("语音连接已断开")))
         resolveVolcJoinWaiters(result: .failure(VoiceError("语音连接已断开")))
         volcUserVisible = true
+        volcAudioPropsConfigured = false
         stopHeyboxScreenPublish()
-        let oldRoom = room
-        oldRoom?.delegate = nil
-        oldRoom?.delegateEx = nil
-        if let old = selected, activeProvider == .volc {
-            _ = engine?.setRemoteVideoCanvas(old, withCanvas: nil)
-            _ = oldRoom?.subscribeStreamVideo(old, subscribe: false)
+        if let old = selected, activeProvider == .volc, let client = volcClient {
+            _ = client.setRemoteVideoCanvas(old, view: nil, fillScreen: fillScreen)
+            _ = client.subscribeStreamVideo(old, subscribe: false)
         }
-        _ = engine?.stopAudioCapture()
-        room = nil
         screenPublishLock.lock()
-        let oldEngine = engine
-        engine = nil
+        let oldClient = volcClient
+        volcClient = nil
         screenPublishLock.unlock()
+        oldClient?.detach()
 
         // Agora teardown
         stopAgoraWatchInternal()
@@ -2266,152 +2197,125 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         isMutedPlayback = false
         setLocalLevel(-100, linear: 0, vad: false)
 
-        return (oldRoom, oldEngine)
+        return oldClient
     }
 
     func disconnect() {
-        let (oldRoom, oldEngine) = detachAllAndExtractVolcTeardown()
-        guard oldRoom != nil || oldEngine != nil else { return }
+        let oldClient = detachAllAndExtractVolcTeardown()
+        guard let oldClient else { return }
         Self.volcLifecycleQueue.sync {
-            _ = oldRoom?.leave()
-            oldRoom?.destroy()
-            if let oldEngine {
-                _ = VDVolcExSetLocalEncodedObserver(oldEngine, 0)
-                ByteRTCEngineEx.destroyMulti(oldEngine)
-            }
+            oldClient.destroyBlocking()
         }
     }
 
     func disconnectAsync() async {
-        let (oldRoom, oldEngine) = detachAllAndExtractVolcTeardown()
-        guard oldRoom != nil || oldEngine != nil else { return }
+        let oldClient = detachAllAndExtractVolcTeardown()
+        guard let oldClient else { return }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             Self.volcLifecycleQueue.async {
-                _ = oldRoom?.leave()
-                oldRoom?.destroy()
-                if let oldEngine {
-                    _ = VDVolcExSetLocalEncodedObserver(oldEngine, 0)
-                    ByteRTCEngineEx.destroyMulti(oldEngine)
-                }
+                oldClient.destroyBlocking()
                 continuation.resume()
             }
         }
     }
 
-    // MARK: - VolcEngineRTC Delegates
+    // MARK: - VolcEngineRTC C++ Delegates (VDVolcCppClientDelegate)
 
-    func rtcEngine(_ engine: ByteRTCEngine, onFirstRemoteVideoFrameRendered streamId: String,
-                   info: ByteRTCStreamInfo, withFrameInfo frameInfo: ByteRTCVideoFrameInfo) {
+    private func receiveVolc(_ sender: VDVolcCppClient, _ work: @escaping (Media) -> Void) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.engine === engine, self.selected == streamId else { return }
-            self.firstFrameTimer?.cancel()
-            self.firstFrameTimer = nil
-            self.freezeTimer?.cancel()
-            self.freezeTimer = nil
-            if self.videoStatusText != nil {
-                self.videoStatusText = nil
-                self.changed()
+            guard let self, self.volcClient === sender else { return }
+            work(self)
+        }
+    }
+
+    func volcClient(_ client: VDVolcCppClient, onFirstRemoteVideoFrameRendered streamID: String) {
+        receiveVolc(client) { media in
+            guard media.selected == streamID else { return }
+            media.firstFrameTimer?.cancel()
+            media.firstFrameTimer = nil
+            media.freezeTimer?.cancel()
+            media.freezeTimer = nil
+            if media.videoStatusText != nil {
+                media.videoStatusText = nil
+                media.changed()
             }
         }
     }
 
-    func rtcEngine(_ engine: ByteRTCEngine, onVideoFrameSendStateChanged streamId: String,
-                   info: ByteRTCStreamInfo, rtcUser user: ByteRTCUser, state: ByteRTCFirstFrameSendState) {
-        guard info.isScreen || info.streamIndex == 1 else { return }
+    func volcClient(_ client: VDVolcCppClient, onVideoFrameSendStateChanged streamID: String,
+                    isScreen: Bool, state: Int) {
+        guard isScreen else { return }
         let label: String
-        switch state.rawValue {
+        switch state {
         case 0: label = "正在发首帧"
         case 1: label = "已发首帧"
         case 2: label = "首帧发送失败"
-        default: label = "发帧态(\(state.rawValue))"
+        default: label = "发帧态(\(state))"
         }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.engine === engine else { return }
-            self.screenPublishLock.lock()
-            let active = self.localScreenPublished
+        receiveVolc(client) { media in
+            media.screenPublishLock.lock()
+            let active = media.localScreenPublished
             if active {
-                self.screenSendStateLabel = label
+                media.screenSendStateLabel = label
             }
-            self.screenPublishLock.unlock()
+            media.screenPublishLock.unlock()
             if active {
-                self.refreshScreenTelemetryOnMain()
+                media.refreshScreenTelemetryOnMain()
             }
         }
     }
 
-    func rtcEngine(_ engine: ByteRTCEngine, onRemoteVideoStateChanged streamId: String,
-                   info: ByteRTCStreamInfo, withVideoState state: ByteRTCRemoteVideoState,
-                   withVideoStateReason reason: ByteRTCRemoteVideoStateChangeReason) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.engine === engine, self.selected == streamId else { return }
-            if state.rawValue == 2 { // Decoding — keep firstFrameTimer active until onFirstRemoteVideoFrameRendered confirms rendering!
-                self.freezeTimer?.cancel()
-                self.freezeTimer = nil
-                if self.firstFrameTimer == nil && self.videoStatusText != nil {
-                    self.videoStatusText = nil
-                    self.changed()
+    func volcClient(_ client: VDVolcCppClient, onRemoteVideoStateChanged streamID: String,
+                    state: Int, reason: Int) {
+        receiveVolc(client) { media in
+            guard media.selected == streamID else { return }
+            if state == 2 { // Decoding — keep firstFrameTimer active until onFirstRemoteVideoFrameRendered confirms rendering!
+                media.freezeTimer?.cancel()
+                media.freezeTimer = nil
+                if media.firstFrameTimer == nil && media.videoStatusText != nil {
+                    media.videoStatusText = nil
+                    media.changed()
                 }
-            } else if (state.rawValue == 3 || state.rawValue == 4), // Frozen or Failed
-                      self.freezeTimer == nil, self.firstFrameTimer == nil {
-                self.videoStatusText = "画面卡顿，正在自动恢复..."
-                self.changed()
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self, self.selected == streamId else { return }
-                    self.select(streamId, retry: true, attempt: 1)
+            } else if (state == 3 || state == 4), // Frozen or Failed
+                      media.freezeTimer == nil, media.firstFrameTimer == nil {
+                media.videoStatusText = "画面卡顿，正在自动恢复..."
+                media.changed()
+                let work = DispatchWorkItem { [weak media] in
+                    guard let media, media.selected == streamID else { return }
+                    media.select(streamID, retry: true, attempt: 1)
                 }
-                self.freezeTimer = work
+                media.freezeTimer = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
             }
         }
     }
 
-    func rtcEngine(_ engine: ByteRTCEngine, onLocalAudioPropertiesReport audioPropertiesInfos: [ByteRTCLocalAudioPropertiesInfo]) {
-        var maxDB = -100
-        var maxLinear = 0
-        var detectedVAD = false
-        for item in audioPropertiesInfos {
-            let props = item.audioPropertiesInfo
-            if props.nonlinearVolume > maxDB { maxDB = props.nonlinearVolume }
-            if props.linearVolume > maxLinear { maxLinear = props.linearVolume }
-            if props.vad == 1 { detectedVAD = true }
-        }
-        let clampedDB = min(max(maxDB, -100), 0)
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.engine === engine else { return }
-            self.updateLocalGate(clampedDB: clampedDB, linear: maxLinear, vad: detectedVAD)
+    func volcClient(_ client: VDVolcCppClient, onLocalAudioLevelDB clampedDB: Int,
+                    linearVolume: Int, vad: Bool) {
+        receiveVolc(client) { media in
+            media.updateLocalGate(clampedDB: clampedDB, linear: linearVolume, vad: vad)
         }
     }
 
-    func rtcEngine(_ engine: ByteRTCEngine, onRemoteAudioPropertiesReport audioPropertiesInfos: [ByteRTCRemoteAudioPropertiesInfo],
-                   totalRemoteVolume: Int) {
-        var nextSpeaking = Set<String>()
-        for item in audioPropertiesInfos {
-            let props = item.audioPropertiesInfo
-            if props.linearVolume >= 18 || props.nonlinearVolume >= -48 {
-                let uid = item.streamInfo.userId
-                if !uid.isEmpty { nextSpeaking.insert(uid) }
-            }
-        }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.engine === engine else { return }
-            if self.speakingUsers != nextSpeaking {
-                self.speakingUsers = nextSpeaking
-                self.changed()
+    func volcClient(_ client: VDVolcCppClient, onRemoteSpeakingUsers userIDs: [String]) {
+        let nextSpeaking = Set(userIDs)
+        receiveVolc(client) { media in
+            if media.speakingUsers != nextSpeaking {
+                media.speakingUsers = nextSpeaking
+                media.changed()
             }
         }
     }
 
-    private func receive(_ sender: ByteRTCRoom, _ work: @escaping (Media) -> Void) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.room === sender else { return }
-            work(self)
-        }
-    }
-
-    func rtcRoom(_ rtcRoom: ByteRTCRoom, onRoomStateChanged roomId: String, withUid uid: String,
-                 state: Int, extraInfo: String) {
-        receive(rtcRoom) { media in
+    func volcClient(_ client: VDVolcCppClient, onRoomStateChanged roomID: String, uid: String, state: Int) {
+        receiveVolc(client) { media in
             if state == 0 {
+                if !media.volcAudioPropsConfigured {
+                    media.volcAudioPropsConfigured = true
+                    _ = client.setAnsMode(Int32(media.ansLevel.rawValue))
+                    _ = client.setCaptureVolume(Int32(media.micGain))
+                    _ = client.enableAudioPropertiesReport(withIntervalMs: 100, enableVad: true, smooth: 0.35)
+                }
                 media.resolveVolcJoinWaiters(result: .success(()))
                 media.syncAudio()
                 // On silent reconnect, re-subscribe active screen video if still available.
@@ -2427,28 +2331,27 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         }
     }
 
-    func rtcRoom(_ rtcRoom: ByteRTCRoom, onUserPublishStreamVideo id: String,
-                 info: ByteRTCStreamInfo, isPublish: Bool) {
-        guard info.isScreen || info.streamIndex == 1 else { return }
-        let publisher = info.userId
-        receive(rtcRoom) { media in
-            guard media.volcLocalUser.isEmpty || publisher != media.volcLocalUser else { return }
+    func volcClient(_ client: VDVolcCppClient, onUserPublishStreamVideo streamID: String,
+                    userId: String, isScreen: Bool, isPublish: Bool) {
+        guard isScreen else { return }
+        receiveVolc(client) { media in
+            guard media.volcLocalUser.isEmpty || userId != media.volcLocalUser else { return }
             if isPublish {
-                let wasSelected = (media.selected == id)
-                media.screens[id] = publisher
+                let wasSelected = (media.selected == streamID)
+                media.screens[streamID] = userId
                 if wasSelected {
                     // Sharer restarted on the same stream ID; re-subscribe cleanly.
-                    media.select(id, retry: true)
-                } else if media.selected == nil, media.gracePublisher == publisher {
+                    media.select(streamID, retry: true)
+                } else if media.selected == nil, media.gracePublisher == userId {
                     media.clearGracePublisher()
-                    media.select(id)
+                    media.select(streamID)
                 }
             } else {
-                media.screens.removeValue(forKey: id)
-                if media.selected == id {
+                media.screens.removeValue(forKey: streamID)
+                if media.selected == streamID {
                     // Keep a 6s grace window so if the sharer switches window / restarts, viewing resumes automatically.
                     media.select(nil)
-                    media.gracePublisher = publisher
+                    media.gracePublisher = userId
                     let work = DispatchWorkItem { [weak media] in
                         media?.gracePublisher = nil
                         media?.graceTimer = nil
@@ -2462,33 +2365,30 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         }
     }
 
-    func rtcRoom(_ rtcRoom: ByteRTCRoom, onUserPublishStreamAudio id: String,
-                 info: ByteRTCStreamInfo, isPublish: Bool) {
-        let screen = info.isScreen || info.streamIndex == 1
-        let publisher = info.userId
-        receive(rtcRoom) { media in
-            if screen { media.screenAudio[id] = isPublish ? publisher : nil }
-            else if isPublish { media.voiceTracks[id] = publisher }
-            else { media.voiceTracks.removeValue(forKey: id) }
+    func volcClient(_ client: VDVolcCppClient, onUserPublishStreamAudio streamID: String,
+                    userId: String, isScreen: Bool, isPublish: Bool) {
+        receiveVolc(client) { media in
+            if isScreen { media.screenAudio[streamID] = isPublish ? userId : nil }
+            else if isPublish { media.voiceTracks[streamID] = userId }
+            else { media.voiceTracks.removeValue(forKey: streamID) }
             media.syncAudio()
         }
     }
 
-    func rtcRoom(_ rtcRoom: ByteRTCRoom, onUserVisibilityChanged currentUserVisibility: Bool,
-                 errorCode: ByteRTCUserVisibilityChangeError) {
-        receive(rtcRoom) { media in
-            media.volcUserVisible = currentUserVisibility
-            if errorCode.rawValue == 0 && currentUserVisibility {
+    func volcClient(_ client: VDVolcCppClient, onUserVisibilityChanged visible: Bool, errorCode: Int) {
+        receiveVolc(client) { media in
+            media.volcUserVisible = visible
+            if errorCode == 0 && visible {
                 media.resolveVisibilityWaiters(result: .success(()))
-            } else if errorCode.rawValue != 0 {
-                media.resolveVisibilityWaiters(result: .failure(VoiceError("切换发言可见状态失败（RTC \(errorCode.rawValue)）")))
+            } else if errorCode != 0 {
+                media.resolveVisibilityWaiters(result: .failure(VoiceError("切换发言可见状态失败（RTC \(errorCode)）")))
             }
         }
     }
 
-    func rtcRoom(_ rtcRoom: ByteRTCRoom, onStreamPublishSuccess userId: String, isScreen: Bool) {
+    func volcClient(_ client: VDVolcCppClient, onStreamPublishSuccess userId: String, isScreen: Bool) {
         guard isScreen else { return }
-        receive(rtcRoom) { media in
+        receiveVolc(client) { media in
             media.screenPublishLock.lock()
             let active = media.localScreenPublished
             let pubID = media.activeScreenPublishID
@@ -2503,19 +2403,9 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         }
     }
 
-    @objc(rtcRoom:onLocalStreamStats:info:stats:)
-    func rtcRoom(_ rtcRoom: ByteRTCRoom, onLocalStreamStats streamId: String,
-                 info: ByteRTCStreamInfo, stats: ByteRTCLocalStreamStats) {
-        guard info.isScreen || info.streamIndex == 1 || stats.videoStats.isScreen else { return }
-        let v = stats.videoStats
-        let inFPS = Int(v.inputFrameRate)
-        let encFPS = Int(v.encoderOutputFrameRate)
-        let encKbps = Int(v.encodedBitrate)
-        let sentFPS = Int(v.sentFrameRate)
-        let sentKbps = Int(v.sentKBitrate.rounded())
-        let encW = Int(v.encodedFrameWidth)
-        let encH = Int(v.encodedFrameHeight)
-        receive(rtcRoom) { media in
+    func volcClient(_ client: VDVolcCppClient, onLocalScreenStatsWidth encW: Int, height encH: Int,
+                    inFPS: Int, encFPS: Int, encKbps: Int, sentFPS: Int, sentKbps: Int) {
+        receiveVolc(client) { media in
             media.screenPublishLock.lock()
             let active = media.localScreenPublished
             if active {
@@ -2533,11 +2423,11 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         }
     }
 
-    func rtcRoom(_ rtcRoom: ByteRTCRoom, onVideoPublishStateChanged streamId: String,
-                 info: ByteRTCStreamInfo, state: ByteRTCPublishState, reason: ByteRTCPublishStateChangeReason) {
-        guard info.isScreen || info.streamIndex == 1 else { return }
-        receive(rtcRoom) { media in
-            if state.rawValue == 0 {
+    func volcClient(_ client: VDVolcCppClient, onVideoPublishStateChanged streamID: String,
+                    isScreen: Bool, state: Int, reason: Int) {
+        guard isScreen else { return }
+        receiveVolc(client) { media in
+            if state == 0 {
                 media.screenPublishLock.lock()
                 let active = media.localScreenPublished
                 let pubID = media.activeScreenPublishID
@@ -2552,116 +2442,112 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                 }
                 return
             }
-            guard state.rawValue == 1, reason.rawValue >= 2 else { return }
+            guard state == 1, reason >= 2 else { return }
             media.screenPublishLock.lock()
             let wasActive = media.localScreenPublished
             let pubID = media.activeScreenPublishID
             let includeAudio = media.localScreenAudioPublished
             let retries = media.screenPublishRetryCount
-            if wasActive && reason.rawValue == 6 && retries < 2 {
+            if wasActive && reason == 6 && retries < 2 {
                 media.screenPublishRetryCount = retries + 1
                 media.screenPublishStateLabel = "受限(6)重试中"
                 media.screenPublishLock.unlock()
                 media.refreshScreenTelemetryOnMain()
-                _ = media.room?.setUserVisibility(true)
+                _ = client.setUserVisibility(true)
                 media.screenPublishRetryWork?.cancel()
                 let work = DispatchWorkItem { [weak media] in
-                    guard let media, let room = media.room else { return }
+                    guard let media, let activeClient = media.volcClient, activeClient === client else { return }
                     media.screenPublishLock.lock()
                     let stillActive = media.localScreenPublished && media.activeScreenPublishID == pubID
                     media.screenPublishLock.unlock()
                     guard stillActive else { return }
-                    let mt: ByteRTCMediaStreamType = includeAudio ? .both : .video
-                    _ = room.publishStream(.indexScreen, mediaStreamType: mt)
+                    _ = activeClient.publishScreenVideo(true, audio: includeAudio)
                 }
                 media.screenPublishRetryWork = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
                 return
             }
             media.localScreenPublished = false
-            media.screenPublishStateLabel = "已停止(\(reason.rawValue))"
+            media.screenPublishStateLabel = "已停止(\(reason))"
             media.screenPublishLock.unlock()
             media.stopScreenTelemetryTimer()
             if wasActive {
                 media.localScreenTelemetry = nil
                 media.localScreenSendingActive = false
                 media.changed()
-                media.screenShareStopped("频道停止了屏幕共享发布（\(reason.rawValue)）")
+                media.screenShareStopped("频道停止了屏幕共享发布（\(reason)）")
             }
         }
     }
 
-    func rtcRoom(_ rtcRoom: ByteRTCRoom, onAudioPublishStateChanged streamId: String,
-                 info: ByteRTCStreamInfo, state: ByteRTCPublishState, reason: ByteRTCPublishStateChangeReason) {
-        guard state.rawValue == 1, reason.rawValue >= 2 else { return }
-        if info.isScreen || info.streamIndex == 1 {
-            receive(rtcRoom) { media in
+    func volcClient(_ client: VDVolcCppClient, onAudioPublishStateChanged streamID: String,
+                    isScreen: Bool, state: Int, reason: Int) {
+        guard state == 1, reason >= 2 else { return }
+        if isScreen {
+            receiveVolc(client) { media in
                 media.screenPublishLock.lock()
                 let wasAudio = media.localScreenAudioPublished
                 media.localScreenAudioPublished = false
                 media.screenPublishLock.unlock()
                 if wasAudio {
-                    media.screenAudioStopped("频道停止了共享音频发布（\(reason.rawValue)）")
+                    media.screenAudioStopped("频道停止了共享音频发布（\(reason)）")
                 }
             }
             return
         }
-        receive(rtcRoom) { media in
+        receiveVolc(client) { media in
             media.gateCloseTimer?.cancel()
             media.gateCloseTimer = nil
             media.micActive = false
             media.transmitting = false
             media.pttPressed = false
             media.setLocalLevel(-100, linear: 0, vad: false)
-            _ = media.engine?.stopAudioCapture()
+            _ = client.stopAudioCapture()
             media.micStopped()
-            media.warning("频道停止了麦克风发布（\(reason.rawValue)）")
+            media.warning("频道停止了麦克风发布（\(reason)）")
         }
     }
 
-    func rtcRoom(_ rtcRoom: ByteRTCRoom, onVideoSubscribeStateChanged streamId: String,
-                 info: ByteRTCStreamInfo, state: ByteRTCSubscribeState, reason: ByteRTCSubscribeStateChangeReason) {
-        receive(rtcRoom) { media in
-            guard media.selected == streamId else { return }
-            if state.rawValue == 0 { // Subscribed
+    func volcClient(_ client: VDVolcCppClient, onVideoSubscribeStateChanged streamID: String,
+                    state: Int, reason: Int) {
+        receiveVolc(client) { media in
+            guard media.selected == streamID else { return }
+            if state == 0 { // Subscribed
                 return
             }
-            // Reason 4 (StreamFailed5xx) and 5 (StreamFailed404) are transient: SDK auto-retries.
-            // Do NOT tear down `selected` immediately; let our recovery timer handle persistent stalls.
-            if reason.rawValue == 4 || reason.rawValue == 5 {
+            if reason == 4 || reason == 5 {
                 if media.videoStatusText == nil {
                     media.videoStatusText = "共享流波动，正在恢复..."
                     media.changed()
                 }
                 if media.firstFrameTimer == nil && media.freezeTimer == nil {
                     let work = DispatchWorkItem { [weak media] in
-                        guard let media, media.selected == streamId else { return }
-                        media.select(streamId, retry: true, attempt: 1)
+                        guard let media, media.selected == streamID else { return }
+                        media.select(streamID, retry: true, attempt: 1)
                     }
                     media.freezeTimer = work
                     DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
                 }
                 return
             }
-            // Permanent errors (6 = OverStreamSubscribeLimit, 7 = NoSubscribePermission)
-            if reason.rawValue >= 6 {
+            if reason >= 6 {
                 media.select(nil)
-                media.warning("共享画面订阅失败（\(reason.rawValue)）")
+                media.warning("共享画面订阅失败（\(reason)）")
             }
         }
     }
 
-    func rtcRoom(_ rtcRoom: ByteRTCRoom, onAudioSubscribeStateChanged streamId: String,
-                 info: ByteRTCStreamInfo, state: ByteRTCSubscribeState, reason: ByteRTCSubscribeStateChangeReason) {
-        guard state.rawValue == 1, reason.rawValue >= 6 else { return }
-        receive(rtcRoom) { media in
-            guard media.subscribedAudio.remove(streamId) != nil else { return }
-            media.warning("音轨订阅失败（\(reason.rawValue)）")
+    func volcClient(_ client: VDVolcCppClient, onAudioSubscribeStateChanged streamID: String,
+                    state: Int, reason: Int) {
+        guard state == 1, reason >= 6 else { return }
+        receiveVolc(client) { media in
+            guard media.subscribedAudio.remove(streamID) != nil else { return }
+            media.warning("音轨订阅失败（\(reason)）")
         }
     }
 
-    func rtcRoom(_ rtcRoom: ByteRTCRoom, onUserLeave uid: String, reason: ByteRTCUserOfflineReason) {
-        receive(rtcRoom) { media in
+    func volcClient(_ client: VDVolcCppClient, onUserLeave uid: String, reason: Int) {
+        receiveVolc(client) { media in
             media.voiceTracks = media.voiceTracks.filter { $0.value != uid }
             media.screens = media.screens.filter { $0.value != uid }
             media.screenAudio = media.screenAudio.filter { $0.value != uid }

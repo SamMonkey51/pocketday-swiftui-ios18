@@ -1,4 +1,5 @@
 #import "VoiceBridge.h"
+#import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #include <algorithm>
 #include <atomic>
@@ -6,9 +7,9 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 #if __has_include(<VolcEngineRTC/native/bytertc_engine_ex.h>)
@@ -42,55 +43,6 @@ struct CachedI420Frame {
     int64_t lastTsUs = 0;
 };
 
-CachedI420Frame &ScreenFrameCache() {
-    static CachedI420Frame *cache = new CachedI420Frame();
-    return *cache;
-}
-
-class LocalEncodedObserver final : public bytertc::ILocalEncodedVideoFrameObserver {
-public:
-    std::atomic<uint64_t> encodedFrames{0};
-    std::atomic<uint64_t> keyframes{0};
-    std::atomic<int> lastCodecType{0};
-    std::atomic<int> lastKeyBytes{0};
-    std::mutex headMu;
-    char lastKeyHeadHex[17] = {0};
-
-    void reset() {
-        encodedFrames.store(0, std::memory_order_relaxed);
-        keyframes.store(0, std::memory_order_relaxed);
-        lastCodecType.store(0, std::memory_order_relaxed);
-        lastKeyBytes.store(0, std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lk(headMu);
-        lastKeyHeadHex[0] = '\0';
-    }
-
-    void onLocalEncodedVideoFrame(bytertc::IVideoSource *, const bytertc::IEncodedVideoFrame &frame) override {
-        encodedFrames.fetch_add(1, std::memory_order_relaxed);
-        lastCodecType.store(static_cast<int>(frame.codecType()), std::memory_order_relaxed);
-        if (frame.pictureType() == bytertc::kVideoPictureTypeI) {
-            keyframes.fetch_add(1, std::memory_order_relaxed);
-            const int sz = frame.dataSize();
-            lastKeyBytes.store(sz, std::memory_order_relaxed);
-            const uint8_t *d = frame.data();
-            if (d && sz > 0) {
-                char hex[17] = {0};
-                const int n = std::min(sz, 8);
-                for (int i = 0; i < n; ++i) {
-                    std::snprintf(hex + i * 2, 3, "%02x", d[i]);
-                }
-                std::lock_guard<std::mutex> lk(headMu);
-                std::memcpy(lastKeyHeadHex, hex, sizeof(lastKeyHeadHex));
-            }
-        }
-    }
-};
-
-LocalEncodedObserver &ScreenEncodedObserver() {
-    static LocalEncodedObserver *obs = new LocalEncodedObserver();
-    return *obs;
-}
-
 inline int64_t NextMonotonicSteadyUs(int64_t &lastTsUs) {
     int64_t nowUs = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -112,6 +64,10 @@ inline bytertc::VideoRotation ToVolcRotation(int rotationDegrees) {
 
 inline uint8_t ClampByte(int v) {
     return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+inline NSString *SafeNSString(const char *s) {
+    return s ? [NSString stringWithUTF8String:s] ?: @"" : @"";
 }
 
 bool ConvertPixelBufferToI420(CVPixelBufferRef pixelBuffer,
@@ -293,527 +249,842 @@ int PushCachedI420Locked(bytertc::IRTCEngineEx *ex, CachedI420Frame &cache) {
     return ex->pushExternalVideoFrame(bytertc::kStreamIndexScreen, frame);
 }
 
-}  // namespace
+struct VolcCppCore;
 
-static inline bytertc::IRTCEngineEx * _Nullable VDGetNativeEngineEx(ByteRTCEngine * _Nullable engine) {
-    if (!engine) {
-        return nullptr;
+class VolcCppEngineHandler final
+    : public bytertc::IRTCEngineEventHandler,
+      public bytertc::ILocalEncodedVideoFrameObserver {
+public:
+    explicit VolcCppEngineHandler(std::weak_ptr<VolcCppCore> core) : core_(std::move(core)) {}
+
+    void resetStats() {
+        encodedFrames.store(0, std::memory_order_relaxed);
+        keyframes.store(0, std::memory_order_relaxed);
+        lastCodecType.store(0, std::memory_order_relaxed);
+        lastKeyBytes.store(0, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(headMu);
+        lastKeyHeadHex[0] = '\0';
     }
-    void *raw = [engine getNativeHandle];
-    return static_cast<bytertc::IRTCEngineEx *>(raw);
+
+    void onLocalEncodedVideoFrame(bytertc::IVideoSource *, const bytertc::IEncodedVideoFrame &frame) override;
+    void onFirstRemoteVideoFrameRendered(const char *stream_id, const bytertc::StreamInfo &stream_info,
+                                         const bytertc::VideoFrameInfo &info) override;
+    void onVideoFrameSendStateChanged(const char *stream_id, const bytertc::StreamInfo &stream_info,
+                                      const bytertc::RtcUser &user, bytertc::FirstFrameSendState state) override;
+    void onRemoteVideoStateChanged(const char *stream_id, const bytertc::StreamInfo &stream_info,
+                                   bytertc::RemoteVideoState state,
+                                   bytertc::RemoteVideoStateChangeReason reason) override;
+    void onLocalAudioPropertiesReport(const bytertc::LocalAudioPropertiesInfo *infos, int count) override;
+    void onRemoteAudioPropertiesReport(const bytertc::RemoteAudioPropertiesInfo *infos, int count,
+                                       int total_remote_volume) override;
+
+    std::atomic<uint64_t> encodedFrames{0};
+    std::atomic<uint64_t> keyframes{0};
+    std::atomic<int> lastCodecType{0};
+    std::atomic<int> lastKeyBytes{0};
+    std::mutex headMu;
+    char lastKeyHeadHex[17] = {0};
+
+private:
+    std::weak_ptr<VolcCppCore> core_;
+};
+
+class VolcCppRoomHandler final : public bytertc::IRTCRoomEventHandler {
+public:
+    explicit VolcCppRoomHandler(std::weak_ptr<VolcCppCore> core) : core_(std::move(core)) {}
+
+    void onRoomStateChanged(const char *room_id, const char *uid, int state, const char *extra_info) override;
+    void onUserPublishStreamVideo(const char *stream_id, const bytertc::StreamInfo &stream_info,
+                                  bool is_publish) override;
+    void onUserPublishStreamAudio(const char *stream_id, const bytertc::StreamInfo &stream_info,
+                                  bool is_publish) override;
+    void onUserVisibilityChanged(bool current_user_visibility,
+                                 bytertc::UserVisibilityChangeError error_code) override;
+    void onStreamPublishSuccess(const char *user_id, bool is_screen) override;
+    void onLocalStreamStats(const char *stream_id, const bytertc::StreamInfo &stream_info,
+                            const bytertc::LocalStreamStats &stats) override;
+    void onVideoPublishStateChanged(const char *stream_id, const bytertc::StreamInfo &stream_info,
+                                    bytertc::PublishState state,
+                                    bytertc::PublishStateChangeReason reason) override;
+    void onAudioPublishStateChanged(const char *stream_id, const bytertc::StreamInfo &stream_info,
+                                    bytertc::PublishState state,
+                                    bytertc::PublishStateChangeReason reason) override;
+    void onVideoSubscribeStateChanged(const char *stream_id, const bytertc::StreamInfo &stream_info,
+                                      bytertc::SubscribeState state,
+                                      bytertc::SubscribeStateChangeReason reason) override;
+    void onAudioSubscribeStateChanged(const char *stream_id, const bytertc::StreamInfo &stream_info,
+                                      bytertc::SubscribeState state,
+                                      bytertc::SubscribeStateChangeReason reason) override;
+    void onUserLeave(const char *uid, bytertc::UserOfflineReason reason) override;
+
+private:
+    std::weak_ptr<VolcCppCore> core_;
+};
+
+struct VolcCppCore {
+    std::atomic<bool> closed{false};
+    std::atomic<bool> screenPublished{false};
+    std::mutex delegateMu;
+    __weak VDVolcCppClient *owner = nil;
+    __weak id<VDVolcCppClientDelegate> delegate = nil;
+
+    std::mutex opMu;
+    bytertc::IRTCEngineEx *engine = nullptr;
+    bytertc::IRTCRoomEx *room = nullptr;
+    std::unique_ptr<VolcCppEngineHandler> engHandler;
+    std::unique_ptr<VolcCppRoomHandler> roomHandler;
+
+    CachedI420Frame frameCache;
+
+    bool snapshotCallbackTarget(VDVolcCppClient * __strong *outOwner,
+                                id<VDVolcCppClientDelegate> __strong *outDelegate) {
+        if (closed.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(delegateMu);
+        if (closed.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        VDVolcCppClient *strongOwner = owner;
+        id<VDVolcCppClientDelegate> strongDel = delegate;
+        if (!strongOwner || !strongDel) {
+            return false;
+        }
+        *outOwner = strongOwner;
+        *outDelegate = strongDel;
+        return true;
+    }
+};
+
+void VolcCppEngineHandler::onLocalEncodedVideoFrame(bytertc::IVideoSource *, const bytertc::IEncodedVideoFrame &frame) {
+    encodedFrames.fetch_add(1, std::memory_order_relaxed);
+    lastCodecType.store(static_cast<int>(frame.codecType()), std::memory_order_relaxed);
+    if (frame.pictureType() == bytertc::kVideoPictureTypeI) {
+        keyframes.fetch_add(1, std::memory_order_relaxed);
+        const int sz = frame.dataSize();
+        lastKeyBytes.store(sz, std::memory_order_relaxed);
+        const uint8_t *d = frame.data();
+        if (d && sz > 0) {
+            char hex[17] = {0};
+            const int n = std::min(sz, 8);
+            for (int i = 0; i < n; ++i) {
+                std::snprintf(hex + i * 2, 3, "%02x", d[i]);
+            }
+            std::lock_guard<std::mutex> lk(headMu);
+            std::memcpy(lastKeyHeadHex, hex, sizeof(lastKeyHeadHex));
+        }
+    }
 }
 
-int VDVolcExConfigureScreenExternal(ByteRTCEngine * _Nonnull engine,
-                                    int contentCategory,
-                                    int * _Nullable outAudioRC) {
-    bytertc::IRTCEngineEx *ex = VDGetNativeEngineEx(engine);
+void VolcCppEngineHandler::onFirstRemoteVideoFrameRendered(const char *stream_id,
+                                                           const bytertc::StreamInfo &,
+                                                           const bytertc::VideoFrameInfo &) {
+    auto core = core_.lock();
+    if (!core) return;
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if ([del respondsToSelector:@selector(volcClient:onFirstRemoteVideoFrameRendered:)]) {
+            [del volcClient:owner onFirstRemoteVideoFrameRendered:SafeNSString(stream_id)];
+        }
+    }
+}
+
+void VolcCppEngineHandler::onVideoFrameSendStateChanged(const char *stream_id,
+                                                        const bytertc::StreamInfo &info,
+                                                        const bytertc::RtcUser &,
+                                                        bytertc::FirstFrameSendState state) {
+    auto core = core_.lock();
+    if (!core) return;
+    const BOOL isScreen = (info.is_screen || info.stream_index == static_cast<int>(bytertc::kStreamIndexScreen)) ? YES : NO;
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if ([del respondsToSelector:@selector(volcClient:onVideoFrameSendStateChanged:isScreen:state:)]) {
+            [del volcClient:owner
+                onVideoFrameSendStateChanged:SafeNSString(stream_id)
+                                    isScreen:isScreen
+                                       state:static_cast<NSInteger>(state)];
+        }
+    }
+}
+
+void VolcCppEngineHandler::onRemoteVideoStateChanged(const char *stream_id,
+                                                     const bytertc::StreamInfo &,
+                                                     bytertc::RemoteVideoState state,
+                                                     bytertc::RemoteVideoStateChangeReason reason) {
+    auto core = core_.lock();
+    if (!core) return;
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if ([del respondsToSelector:@selector(volcClient:onRemoteVideoStateChanged:state:reason:)]) {
+            [del volcClient:owner
+                onRemoteVideoStateChanged:SafeNSString(stream_id)
+                                    state:static_cast<NSInteger>(state)
+                                   reason:static_cast<NSInteger>(reason)];
+        }
+    }
+}
+
+void VolcCppEngineHandler::onLocalAudioPropertiesReport(const bytertc::LocalAudioPropertiesInfo *infos, int count) {
+    auto core = core_.lock();
+    if (!core || !infos || count <= 0) return;
+    int maxDB = -100;
+    int maxLinear = 0;
+    BOOL detectedVAD = NO;
+    for (int i = 0; i < count; ++i) {
+        const auto &p = infos[i].audio_properties_info;
+        if (p.nonlinear_volume > maxDB) maxDB = p.nonlinear_volume;
+        if (p.linear_volume > maxLinear) maxLinear = p.linear_volume;
+        if (p.vad == 1) detectedVAD = YES;
+    }
+    const int clampedDB = std::min(std::max(maxDB, -100), 0);
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if ([del respondsToSelector:@selector(volcClient:onLocalAudioLevelDB:linearVolume:vad:)]) {
+            [del volcClient:owner onLocalAudioLevelDB:clampedDB linearVolume:maxLinear vad:detectedVAD];
+        }
+    }
+}
+
+void VolcCppEngineHandler::onRemoteAudioPropertiesReport(const bytertc::RemoteAudioPropertiesInfo *infos,
+                                                         int count, int) {
+    auto core = core_.lock();
+    if (!core) return;
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if (![del respondsToSelector:@selector(volcClient:onRemoteSpeakingUsers:)]) return;
+        NSMutableArray<NSString *> *speaking = [NSMutableArray array];
+        if (infos && count > 0) {
+            for (int i = 0; i < count; ++i) {
+                const auto &p = infos[i].audio_properties_info;
+                if (p.linear_volume >= 18 || p.nonlinear_volume >= -48) {
+                    NSString *uid = SafeNSString(infos[i].stream_info.user_id);
+                    if (uid.length > 0) {
+                        [speaking addObject:uid];
+                    }
+                }
+            }
+        }
+        [del volcClient:owner onRemoteSpeakingUsers:speaking];
+    }
+}
+
+void VolcCppRoomHandler::onRoomStateChanged(const char *room_id, const char *uid, int state, const char *) {
+    auto core = core_.lock();
+    if (!core) return;
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if ([del respondsToSelector:@selector(volcClient:onRoomStateChanged:uid:state:)]) {
+            [del volcClient:owner
+                onRoomStateChanged:SafeNSString(room_id)
+                               uid:SafeNSString(uid)
+                             state:static_cast<NSInteger>(state)];
+        }
+    }
+}
+
+void VolcCppRoomHandler::onUserPublishStreamVideo(const char *stream_id,
+                                                  const bytertc::StreamInfo &info,
+                                                  bool is_publish) {
+    auto core = core_.lock();
+    if (!core) return;
+    const BOOL isScreen = (info.is_screen || info.stream_index == static_cast<int>(bytertc::kStreamIndexScreen)) ? YES : NO;
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if ([del respondsToSelector:@selector(volcClient:onUserPublishStreamVideo:userId:isScreen:isPublish:)]) {
+            [del volcClient:owner
+                onUserPublishStreamVideo:SafeNSString(stream_id)
+                                  userId:SafeNSString(info.user_id)
+                                isScreen:isScreen
+                               isPublish:is_publish ? YES : NO];
+        }
+    }
+}
+
+void VolcCppRoomHandler::onUserPublishStreamAudio(const char *stream_id,
+                                                  const bytertc::StreamInfo &info,
+                                                  bool is_publish) {
+    auto core = core_.lock();
+    if (!core) return;
+    const BOOL isScreen = (info.is_screen || info.stream_index == static_cast<int>(bytertc::kStreamIndexScreen)) ? YES : NO;
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if ([del respondsToSelector:@selector(volcClient:onUserPublishStreamAudio:userId:isScreen:isPublish:)]) {
+            [del volcClient:owner
+                onUserPublishStreamAudio:SafeNSString(stream_id)
+                                  userId:SafeNSString(info.user_id)
+                                isScreen:isScreen
+                               isPublish:is_publish ? YES : NO];
+        }
+    }
+}
+
+void VolcCppRoomHandler::onUserVisibilityChanged(bool current_user_visibility,
+                                                 bytertc::UserVisibilityChangeError error_code) {
+    auto core = core_.lock();
+    if (!core) return;
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if ([del respondsToSelector:@selector(volcClient:onUserVisibilityChanged:errorCode:)]) {
+            [del volcClient:owner
+                onUserVisibilityChanged:current_user_visibility ? YES : NO
+                              errorCode:static_cast<NSInteger>(error_code)];
+        }
+    }
+}
+
+void VolcCppRoomHandler::onStreamPublishSuccess(const char *user_id, bool is_screen) {
+    auto core = core_.lock();
+    if (!core) return;
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if ([del respondsToSelector:@selector(volcClient:onStreamPublishSuccess:isScreen:)]) {
+            [del volcClient:owner onStreamPublishSuccess:SafeNSString(user_id) isScreen:is_screen ? YES : NO];
+        }
+    }
+}
+
+void VolcCppRoomHandler::onLocalStreamStats(const char *,
+                                            const bytertc::StreamInfo &info,
+                                            const bytertc::LocalStreamStats &stats) {
+    const bool isScreen = info.is_screen ||
+                          info.stream_index == static_cast<int>(bytertc::kStreamIndexScreen) ||
+                          stats.video_stats.is_screen;
+    if (!isScreen) return;
+    auto core = core_.lock();
+    if (!core) return;
+    const auto &v = stats.video_stats;
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if ([del respondsToSelector:@selector(volcClient:onLocalScreenStatsWidth:height:inFPS:encFPS:encKbps:sentFPS:sentKbps:)]) {
+            [del volcClient:owner
+                onLocalScreenStatsWidth:v.encoded_frame_width
+                                 height:v.encoded_frame_height
+                                  inFPS:v.input_frame_rate
+                                 encFPS:v.encoder_output_frame_rate
+                                encKbps:v.encoded_bitrate
+                                sentFPS:v.sent_frame_rate
+                               sentKbps:static_cast<NSInteger>(v.sent_kbitrate + 0.5f)];
+        }
+    }
+}
+
+void VolcCppRoomHandler::onVideoPublishStateChanged(const char *stream_id,
+                                                    const bytertc::StreamInfo &info,
+                                                    bytertc::PublishState state,
+                                                    bytertc::PublishStateChangeReason reason) {
+    auto core = core_.lock();
+    if (!core) return;
+    const BOOL isScreen = (info.is_screen || info.stream_index == static_cast<int>(bytertc::kStreamIndexScreen)) ? YES : NO;
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if ([del respondsToSelector:@selector(volcClient:onVideoPublishStateChanged:isScreen:state:reason:)]) {
+            [del volcClient:owner
+                onVideoPublishStateChanged:SafeNSString(stream_id)
+                                  isScreen:isScreen
+                                     state:static_cast<NSInteger>(state)
+                                    reason:static_cast<NSInteger>(reason)];
+        }
+    }
+}
+
+void VolcCppRoomHandler::onAudioPublishStateChanged(const char *stream_id,
+                                                    const bytertc::StreamInfo &info,
+                                                    bytertc::PublishState state,
+                                                    bytertc::PublishStateChangeReason reason) {
+    auto core = core_.lock();
+    if (!core) return;
+    const BOOL isScreen = (info.is_screen || info.stream_index == static_cast<int>(bytertc::kStreamIndexScreen)) ? YES : NO;
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if ([del respondsToSelector:@selector(volcClient:onAudioPublishStateChanged:isScreen:state:reason:)]) {
+            [del volcClient:owner
+                onAudioPublishStateChanged:SafeNSString(stream_id)
+                                  isScreen:isScreen
+                                     state:static_cast<NSInteger>(state)
+                                    reason:static_cast<NSInteger>(reason)];
+        }
+    }
+}
+
+void VolcCppRoomHandler::onVideoSubscribeStateChanged(const char *stream_id,
+                                                      const bytertc::StreamInfo &,
+                                                      bytertc::SubscribeState state,
+                                                      bytertc::SubscribeStateChangeReason reason) {
+    auto core = core_.lock();
+    if (!core) return;
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if ([del respondsToSelector:@selector(volcClient:onVideoSubscribeStateChanged:state:reason:)]) {
+            [del volcClient:owner
+                onVideoSubscribeStateChanged:SafeNSString(stream_id)
+                                       state:static_cast<NSInteger>(state)
+                                      reason:static_cast<NSInteger>(reason)];
+        }
+    }
+}
+
+void VolcCppRoomHandler::onAudioSubscribeStateChanged(const char *stream_id,
+                                                      const bytertc::StreamInfo &,
+                                                      bytertc::SubscribeState state,
+                                                      bytertc::SubscribeStateChangeReason reason) {
+    auto core = core_.lock();
+    if (!core) return;
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if ([del respondsToSelector:@selector(volcClient:onAudioSubscribeStateChanged:state:reason:)]) {
+            [del volcClient:owner
+                onAudioSubscribeStateChanged:SafeNSString(stream_id)
+                                       state:static_cast<NSInteger>(state)
+                                      reason:static_cast<NSInteger>(reason)];
+        }
+    }
+}
+
+void VolcCppRoomHandler::onUserLeave(const char *uid, bytertc::UserOfflineReason reason) {
+    auto core = core_.lock();
+    if (!core) return;
+    @autoreleasepool {
+        VDVolcCppClient *owner = nil;
+        id<VDVolcCppClientDelegate> del = nil;
+        if (!core->snapshotCallbackTarget(&owner, &del)) return;
+        if ([del respondsToSelector:@selector(volcClient:onUserLeave:reason:)]) {
+            [del volcClient:owner onUserLeave:SafeNSString(uid) reason:static_cast<NSInteger>(reason)];
+        }
+    }
+}
+
+}  // namespace
+
+@interface VDVolcCppClient () {
+    std::shared_ptr<VolcCppCore> _core;
+}
+@end
+
+@implementation VDVolcCppClient
+
++ (nullable instancetype)clientWithAppID:(NSString *)appID
+                                  roomID:(NSString *)roomID
+                                  userID:(NSString *)userID
+                                   token:(NSString *)token
+                                 visible:(BOOL)visible
+                                delegate:(id<VDVolcCppClientDelegate>)delegate
+                               outStatus:(nullable int32_t *)outStatus {
+    if (outStatus) *outStatus = -201;
+    const char *cApp = appID.UTF8String;
+    const char *cRoom = roomID.UTF8String;
+    const char *cUser = userID.UTF8String;
+    const char *cTok = token.UTF8String;
+    if (!cApp || !cRoom || !cUser || !cTok || cApp[0] == '\0' || cRoom[0] == '\0' || cUser[0] == '\0') {
+        if (outStatus) *outStatus = -2;
+        return nil;
+    }
+
+    VDVolcCppClient *client = [[VDVolcCppClient alloc] init];
+    if (!client) return nil;
+
+    auto core = std::make_shared<VolcCppCore>();
+    core->owner = client;
+    core->delegate = delegate;
+    core->engHandler = std::make_unique<VolcCppEngineHandler>(core);
+    core->roomHandler = std::make_unique<VolcCppRoomHandler>(core);
+
+    bytertc::EngineConfig cfg{};
+    cfg.app_id = cApp;
+    bytertc::IRTCEngineEx *ex = bytertc::IRTCEngineEx::createRTCEngineExMulti(cfg, core->engHandler.get());
     if (!ex) {
+        if (outStatus) *outStatus = -201;
+        return nil;
+    }
+    ex->registerLocalEncodedVideoFrameObserver(core->engHandler.get());
+
+    bytertc::IRTCRoomEx *room = ex->createRTCRoomEx(cRoom);
+    if (!room) {
+        ex->registerLocalEncodedVideoFrameObserver(nullptr);
+        bytertc::IRTCEngineEx::destroyRTCEngineExMulti(ex);
+        if (outStatus) *outStatus = -202;
+        return nil;
+    }
+    room->setRTCRoomEventHandler(core->roomHandler.get());
+
+    core->engine = ex;
+    core->room = room;
+    client->_core = core;
+
+    bytertc::UserInfo ui{};
+    ui.uid = cUser;
+    bytertc::RTCRoomConfig rc{};
+    rc.is_auto_publish_audio = false;
+    rc.is_auto_publish_video = false;
+    rc.is_auto_subscribe_audio = false;
+    rc.is_auto_subscribe_video = false;
+    const int jrc = room->joinRoom(cTok, ui, visible ? true : false, rc);
+    if (outStatus) *outStatus = jrc;
+    if (jrc != 0) {
+        [client destroyBlocking];
+        return nil;
+    }
+    return client;
+}
+
+- (void)detach {
+    auto core = _core;
+    if (!core) return;
+    std::lock_guard<std::mutex> lk(core->delegateMu);
+    core->closed.store(true, std::memory_order_release);
+    core->delegate = nil;
+    core->owner = nil;
+}
+
+- (void)destroyBlocking {
+    [self detach];
+    auto core = _core;
+    if (!core) return;
+
+    bytertc::IRTCRoomEx *localRoom = nullptr;
+    bytertc::IRTCEngineEx *localEngine = nullptr;
+    const bool wasScreenPublished = core->screenPublished.exchange(false, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lk(core->opMu);
+        localRoom = core->room;
+        core->room = nullptr;
+        localEngine = core->engine;
+        core->engine = nullptr;
+    }
+
+    // Perform blocking SDK teardown outside opMu & delegateMu so SDK internal threads can never deadlock.
+    if (localRoom) {
+        if (wasScreenPublished) {
+            localRoom->unpublishStream(bytertc::kStreamIndexScreen, bytertc::kMediaStreamTypeBoth);
+        }
+        localRoom->setRTCRoomEventHandler(nullptr);
+        localRoom->leaveRoom();
+        localRoom->destroy();
+    }
+    if (localEngine) {
+        localEngine->stopAudioCapture();
+        localEngine->registerLocalEncodedVideoFrameObserver(nullptr);
+        bytertc::IRTCEngineEx::destroyRTCEngineExMulti(localEngine);
+    }
+
+    // Destroy C++ event handlers under opMu only after SDK teardown completes.
+    {
+        std::lock_guard<std::mutex> lk(core->opMu);
+        core->roomHandler.reset();
+        core->engHandler.reset();
+    }
+
+    {
+        std::lock_guard<std::mutex> flk(core->frameCache.mu);
+        core->frameCache.data.clear();
+        core->frameCache.data.shrink_to_fit();
+        core->frameCache.width = 0;
+        core->frameCache.height = 0;
+        core->frameCache.rotation = bytertc::kVideoRotation0;
+    }
+}
+
+- (void)dealloc {
+    [self destroyBlocking];
+}
+
+- (int32_t)setUserVisibility:(BOOL)visible {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire)) return -201;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->room) return -201;
+    return core->room->setUserVisibility(visible ? true : false);
+}
+
+- (int32_t)updateToken:(NSString *)token {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire) || !token.length) return -201;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->room) return -201;
+    return core->room->updateToken(token.UTF8String);
+}
+
+- (int32_t)setAnsMode:(int32_t)ansMode {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire)) return -201;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->engine) return -201;
+    return core->engine->setAnsMode(static_cast<bytertc::AnsMode>(ansMode));
+}
+
+- (int32_t)setCaptureVolume:(int32_t)volume {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire)) return -201;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->engine) return -201;
+    return core->engine->setCaptureVolume(volume);
+}
+
+- (int32_t)setPlaybackVolume:(int32_t)volume {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire)) return -201;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->engine) return -201;
+    return core->engine->setPlaybackVolume(volume);
+}
+
+- (int32_t)setRemoteAudioPlaybackVolume:(NSString *)streamID volume:(int32_t)volume {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire) || !streamID.length) return -201;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->engine) return -201;
+    return core->engine->setRemoteAudioPlaybackVolume(streamID.UTF8String, volume);
+}
+
+- (int32_t)enableAudioPropertiesReportWithIntervalMs:(int32_t)intervalMs
+                                           enableVad:(BOOL)enableVad
+                                              smooth:(float)smooth {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire)) return -201;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->engine) return -201;
+    bytertc::AudioPropertiesConfig cfg{};
+    cfg.interval = intervalMs;
+    cfg.enable_spectrum = false;
+    cfg.enable_vad = enableVad ? true : false;
+    cfg.smooth = smooth;
+    cfg.local_main_report_mode = bytertc::kAudioReportModeNormal;
+    return core->engine->enableAudioPropertiesReport(cfg);
+}
+
+- (int32_t)startAudioCapture {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire)) return -201;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->engine) return -201;
+    return core->engine->startAudioCapture();
+}
+
+- (int32_t)stopAudioCapture {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire)) return -201;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->engine) return -201;
+    return core->engine->stopAudioCapture();
+}
+
+- (int32_t)publishMainAudio:(BOOL)publish {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire)) return -201;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->room) return -201;
+    return core->room->publishStreamAudio(publish ? true : false);
+}
+
+- (int32_t)subscribeStreamAudio:(NSString *)streamID subscribe:(BOOL)subscribe {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire) || !streamID.length) return -201;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->room) return -201;
+    return core->room->subscribeStreamAudio(streamID.UTF8String, subscribe ? true : false);
+}
+
+- (int32_t)subscribeStreamVideo:(NSString *)streamID subscribe:(BOOL)subscribe {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire) || !streamID.length) return -201;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->room) return -201;
+    return core->room->subscribeStreamVideo(streamID.UTF8String, subscribe ? true : false);
+}
+
+- (int32_t)setRemoteVideoCanvas:(NSString *)streamID
+                           view:(nullable UIView *)view
+                     fillScreen:(BOOL)fillScreen {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire) || !streamID.length) return -201;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->engine) return -201;
+    bytertc::VideoCanvas canvas{};
+    canvas.view = view ? (__bridge void *)view : nullptr;
+    canvas.render_mode = fillScreen ? bytertc::kRenderModeHidden : bytertc::kRenderModeFit;
+    canvas.background_color = 0;
+    return core->engine->setRemoteVideoCanvas(streamID.UTF8String, canvas);
+}
+
+- (int32_t)configureScreenExternalWithContentCategory:(int32_t)contentCategory
+                                         includeAudio:(BOOL)includeAudio
+                                           outAudioRC:(nullable int32_t *)outAudioRC {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire)) {
+        if (outAudioRC) *outAudioRC = -201;
+        return -201;
+    }
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->engine) {
         if (outAudioRC) *outAudioRC = -201;
         return -201;
     }
 
-    bytertc::VideoSourceConfig srcCfg;
+    if (includeAudio) {
+        core->engine->setScreenAudioSourceType(bytertc::kAudioSourceTypeExternal);
+    }
+
+    bytertc::VideoSourceConfig srcCfg{};
     srcCfg.source_type = bytertc::kVideoSourceTypeExternal;
     srcCfg.content_category = (contentCategory == 0)
         ? bytertc::kVideoContentCategoryCamera
         : bytertc::kVideoContentCategoryScreen;
-    int videoRC = ex->setVideoSource(bytertc::kStreamIndexScreen, srcCfg);
+    const int videoRC = core->engine->setVideoSource(bytertc::kStreamIndexScreen, srcCfg);
 
-    bytertc::AudioContentTypeConfig audioCfg;
+    bytertc::AudioContentTypeConfig audioCfg{};
     audioCfg.has_mic = false;
     audioCfg.has_screen_audio = true;
     audioCfg.has_media_player = false;
-    int audioRC = ex->setAudioContentType(bytertc::kStreamIndexScreen, audioCfg);
+    const int audioRC = core->engine->setAudioContentType(bytertc::kStreamIndexScreen, audioCfg);
     if (outAudioRC) {
         *outAudioRC = audioRC;
     }
-
     return videoRC;
 }
 
-int VDVolcExSetScreenEncoderConfig(ByteRTCEngine * _Nonnull engine,
-                                   int width,
-                                   int height,
-                                   int frameRate,
-                                   int maxBitrateKbps,
-                                   int keyFrameIntervalMs) {
-    bytertc::IRTCEngineEx *ex = VDGetNativeEngineEx(engine);
-    if (!ex) {
-        return -201;
-    }
+- (int32_t)setScreenEncoderWidth:(int32_t)width
+                          height:(int32_t)height
+                       frameRate:(int32_t)frameRate
+                  maxBitrateKbps:(int32_t)maxBitrateKbps
+              keyFrameIntervalMs:(int32_t)keyFrameIntervalMs {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire)) return -201;
     const int evenW = width & ~1;
     const int evenH = height & ~1;
-    if (evenW < 2 || evenH < 2 || frameRate <= 0) {
-        return -2;
-    }
+    if (evenW < 2 || evenH < 2 || frameRate <= 0) return -2;
 
-    bytertc::VideoEncoderConfig cfg;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->engine) return -201;
+    bytertc::VideoEncoderConfig cfg{};
     cfg.width = evenW;
     cfg.height = evenH;
     cfg.frame_rate = frameRate;
     cfg.max_bitrate = maxBitrateKbps;
     cfg.min_bitrate = 0;
     cfg.key_frame_interval_ms = keyFrameIntervalMs > 0 ? keyFrameIntervalMs : 0;
-    cfg.encoder_preference = bytertc::VideoEncodePreference::kVideoEncodePreferenceFramerate;
-    return ex->setVideoEncoderConfig(bytertc::kStreamIndexScreen, &cfg, 1);
+    cfg.encoder_preference = bytertc::kVideoEncodePreferenceFramerate;
+    return core->engine->setVideoEncoderConfig(bytertc::kStreamIndexScreen, &cfg, 1);
 }
 
-int VDVolcExSetLocalEncodedObserver(ByteRTCEngine * _Nonnull engine, int enable) {
-    bytertc::IRTCEngineEx *ex = VDGetNativeEngineEx(engine);
-    if (!ex) {
-        return -201;
+- (int32_t)publishScreenVideo:(BOOL)includeVideo audio:(BOOL)includeAudio {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire)) return -201;
+    if (!includeVideo && !includeAudio) return 0;
+    const bytertc::MediaStreamType mt = (includeVideo && includeAudio)
+        ? bytertc::kMediaStreamTypeBoth
+        : (includeVideo ? bytertc::kMediaStreamTypeVideo : bytertc::kMediaStreamTypeAudio);
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->room) return -201;
+    if (includeAudio && core->engine) {
+        core->engine->setScreenAudioSourceType(bytertc::kAudioSourceTypeExternal);
     }
-    LocalEncodedObserver &obs = ScreenEncodedObserver();
-    if (enable) {
-        obs.reset();
-        return ex->registerLocalEncodedVideoFrameObserver(&obs);
+    const int rc = core->room->publishStream(bytertc::kStreamIndexScreen, mt);
+    if (rc == 0) {
+        core->screenPublished.store(true, std::memory_order_release);
     }
-    int rc = ex->registerLocalEncodedVideoFrameObserver(nullptr);
-    obs.reset();
     return rc;
 }
 
-void VDVolcExGetLocalEncodedStats(uint64_t * _Nullable outEncodedFrames,
-                                  uint64_t * _Nullable outKeyframes,
-                                  int * _Nullable outCodecType,
-                                  int * _Nullable outLastKeyBytes,
-                                  char * _Nullable outKeyHeadHex,
-                                  int keyHeadHexCap) {
-    LocalEncodedObserver &obs = ScreenEncodedObserver();
-    if (outEncodedFrames) *outEncodedFrames = obs.encodedFrames.load(std::memory_order_relaxed);
-    if (outKeyframes) *outKeyframes = obs.keyframes.load(std::memory_order_relaxed);
-    if (outCodecType) *outCodecType = obs.lastCodecType.load(std::memory_order_relaxed);
-    if (outLastKeyBytes) *outLastKeyBytes = obs.lastKeyBytes.load(std::memory_order_relaxed);
-    if (outKeyHeadHex && keyHeadHexCap > 0) {
-        std::lock_guard<std::mutex> lk(obs.headMu);
-        std::snprintf(outKeyHeadHex, static_cast<size_t>(keyHeadHexCap), "%s", obs.lastKeyHeadHex);
+- (int32_t)unpublishScreenVideo:(BOOL)includeVideo audio:(BOOL)includeAudio {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire)) return -201;
+    if (!includeVideo && !includeAudio) return 0;
+    const bytertc::MediaStreamType mt = (includeVideo && includeAudio)
+        ? bytertc::kMediaStreamTypeBoth
+        : (includeVideo ? bytertc::kMediaStreamTypeVideo : bytertc::kMediaStreamTypeAudio);
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->room) return -201;
+    if (includeVideo && includeAudio) {
+        core->screenPublished.store(false, std::memory_order_release);
     }
+    return core->room->unpublishStream(bytertc::kStreamIndexScreen, mt);
 }
 
-namespace {
-
-class PureCppEngEvents final : public bytertc::IRTCEngineEventHandler, public bytertc::ILocalEncodedVideoFrameObserver {
-public:
-    std::atomic<int> sendState{-1};
-    std::atomic<int> encFrames{0};
-    std::atomic<int> keyFrames{0};
-    std::atomic<int> codecType{0};
-    std::atomic<int> lastKeyBytes{0};
-    std::mutex headMu;
-    char keyHead[17] = {0};
-
-    void onVideoFrameSendStateChanged(const char *, const bytertc::StreamInfo &info,
-                                      const bytertc::RtcUser &, bytertc::FirstFrameSendState st) override {
-        if (info.is_screen || info.stream_index == static_cast<int>(bytertc::kStreamIndexScreen)) {
-            sendState.store(static_cast<int>(st), std::memory_order_relaxed);
-        }
-    }
-
-    void onLocalEncodedVideoFrame(bytertc::IVideoSource *, const bytertc::IEncodedVideoFrame &frame) override {
-        encFrames.fetch_add(1, std::memory_order_relaxed);
-        codecType.store(static_cast<int>(frame.codecType()), std::memory_order_relaxed);
-        if (frame.pictureType() == bytertc::kVideoPictureTypeI) {
-            keyFrames.fetch_add(1, std::memory_order_relaxed);
-            lastKeyBytes.store(frame.dataSize(), std::memory_order_relaxed);
-            const uint8_t *d = frame.data();
-            const int n = std::min(frame.dataSize(), 8);
-            if (d && n > 0) {
-                char hex[17] = {0};
-                for (int i = 0; i < n; ++i) std::snprintf(hex + i * 2, 3, "%02x", d[i]);
-                std::lock_guard<std::mutex> lk(headMu);
-                std::memcpy(keyHead, hex, sizeof(keyHead));
-            }
-        }
-    }
-};
-
-class PureCppRoomEvents final : public bytertc::IRTCRoomEventHandler {
-public:
-    std::atomic<bool> joined{false};
-    std::atomic<int> roomState{-999};
-    std::atomic<int> pubOk{0};
-    std::atomic<int> encW{0}, encH{0}, encFPS{0}, sentFPS{0}, sentKbps{0};
-
-    void onRoomStateChanged(const char *, const char *, int state, const char *) override {
-        roomState.store(state, std::memory_order_relaxed);
-        if (state == 0) joined.store(true, std::memory_order_release);
-    }
-    void onStreamPublishSuccess(const char *, bool is_screen) override {
-        if (is_screen) pubOk.store(1, std::memory_order_relaxed);
-    }
-    void onLocalStreamStats(const char *, const bytertc::StreamInfo &info, const bytertc::LocalStreamStats &st) override {
-        if (!info.is_screen && info.stream_index != static_cast<int>(bytertc::kStreamIndexScreen)) return;
-        encW.store(st.video_stats.encoded_frame_width, std::memory_order_relaxed);
-        encH.store(st.video_stats.encoded_frame_height, std::memory_order_relaxed);
-        encFPS.store(st.video_stats.encoder_output_frame_rate, std::memory_order_relaxed);
-        sentFPS.store(st.video_stats.sent_frame_rate, std::memory_order_relaxed);
-        sentKbps.store(static_cast<int>(st.video_stats.sent_kbitrate), std::memory_order_relaxed);
-    }
-};
-
-}  // namespace
-
-NSString * _Nonnull VDVolcExRunPureCppMode0Test(NSString * _Nonnull appID,
-                                                NSString * _Nonnull roomID,
-                                                NSString * _Nonnull userID,
-                                                NSString * _Nonnull token,
-                                                int durationSeconds) {
-    const std::string sApp = appID.UTF8String ?: "";
-    const std::string sRoom = roomID.UTF8String ?: "";
-    const std::string sUser = userID.UTF8String ?: "";
-    const std::string sTok = token.UTF8String ?: "";
-    const int secs = std::max(5, std::min(durationSeconds, 25));
-
-    PureCppEngEvents engEv;
-    PureCppRoomEvents roomEv;
-
-    bytertc::EngineConfig cfg{};
-    cfg.app_id = sApp.c_str();
-    bytertc::IRTCEngineEx *ex = bytertc::IRTCEngineEx::createRTCEngineExMulti(cfg, &engEv);
-    if (!ex) return @"C++直推失败: createRTCEngineExMulti=null";
-
-    ex->registerLocalEncodedVideoFrameObserver(&engEv);
-    bytertc::IRTCRoomEx *room = ex->createRTCRoomEx(sRoom.c_str());
-    if (!room) {
-        ex->registerLocalEncodedVideoFrameObserver(nullptr);
-        bytertc::IRTCEngineEx::destroyRTCEngineExMulti(ex);
-        return @"C++直推失败: createRTCRoomEx=null";
-    }
-    room->setRTCRoomEventHandler(&roomEv);
-
-    bytertc::UserInfo ui{};
-    ui.uid = sUser.c_str();
-    bytertc::RTCRoomConfig rc{};
-    rc.is_auto_publish_audio = false;
-    rc.is_auto_publish_video = false;
-    rc.is_auto_subscribe_audio = false;
-    rc.is_auto_subscribe_video = false;
-    int jrc = room->joinRoom(sTok.c_str(), ui, true, rc);
-    for (int i = 0; i < 60 && !roomEv.joined.load(std::memory_order_acquire); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-
-    bytertc::VideoSourceConfig srcCfg{};
-    srcCfg.source_type = bytertc::kVideoSourceTypeExternal;
-    srcCfg.content_category = bytertc::kVideoContentCategoryScreen;
-    int srcRC = ex->setVideoSource(bytertc::kStreamIndexScreen, srcCfg);
-
-    bytertc::AudioContentTypeConfig audCfg{};
-    audCfg.has_mic = false;
-    audCfg.has_screen_audio = true;
-    audCfg.has_media_player = false;
-    int audRC = ex->setAudioContentType(bytertc::kStreamIndexScreen, audCfg);
-
-    bytertc::VideoEncoderConfig enc{};
-    enc.width = 1920;
-    enc.height = 1080;
-    enc.frame_rate = 15;
-    enc.max_bitrate = 3500;
-    enc.min_bitrate = 0;
-    enc.key_frame_interval_ms = 0;
-    enc.encoder_preference = bytertc::kVideoEncodePreferenceFramerate;
-    int encRC = ex->setVideoEncoderConfig(bytertc::kStreamIndexScreen, &enc, 1);
-
-    int pubRC = room->publishStream(bytertc::kStreamIndexScreen, bytertc::kMediaStreamTypeVideo);
-
-    const int w = 1920, h = 1080;
-    const size_t yArea = static_cast<size_t>(w) * h;
-    const size_t uvArea = static_cast<size_t>(w / 2) * (h / 2);
-    std::vector<uint8_t> buf(yArea + uvArea * 2);
-    static const uint8_t kBarY[8] = { 235, 210, 170, 145, 106,  81,  41,  64 };
-    static const uint8_t kBarU[8] = { 128,  16, 166,  54, 202,  90, 240, 128 };
-    static const uint8_t kBarV[8] = { 128, 146,  16,  34, 222, 240, 110, 128 };
-
-    int pushed = 0;
-    int64_t lastTs = 0;
-    auto endAt = std::chrono::steady_clock::now() + std::chrono::seconds(secs);
-    for (int f = 0; std::chrono::steady_clock::now() < endAt; ++f) {
-        uint8_t *yDst = buf.data();
-        uint8_t *uDst = yDst + yArea;
-        uint8_t *vDst = uDst + uvArea;
-        const int bandY = (f * 12) % h;
-        for (int r = 0; r < h; ++r) {
-            uint8_t *row = yDst + static_cast<size_t>(r) * w;
-            if (r >= bandY && r < bandY + 68) std::memset(row, 235, w);
-            else for (int c = 0; c < w; ++c) row[c] = kBarY[(c * 8) / w];
-        }
-        for (int r = 0; r < h / 2; ++r) {
-            uint8_t *uRow = uDst + static_cast<size_t>(r) * (w / 2);
-            uint8_t *vRow = vDst + static_cast<size_t>(r) * (w / 2);
-            if (r * 2 >= bandY && r * 2 < bandY + 68) {
-                std::memset(uRow, 128, w / 2);
-                std::memset(vRow, 128, w / 2);
-            } else {
-                for (int c = 0; c < w / 2; ++c) {
-                    int b = (c * 8) / (w / 2);
-                    uRow[c] = kBarU[b];
-                    vRow[c] = kBarV[b];
-                }
-            }
-        }
-        bytertc::VideoFrameData fd{};
-        fd.buffer_type = bytertc::kVideoBufferTypeRawMemory;
-        fd.pixel_format = bytertc::kVideoPixelFormatI420;
-        fd.content_type = bytertc::kVideoContentTypeNormalFrame;
-        fd.number_of_planes = 3;
-        fd.plane_data[0] = yDst;
-        fd.plane_data[1] = uDst;
-        fd.plane_data[2] = vDst;
-        fd.plane_stride[0] = w;
-        fd.plane_stride[1] = w / 2;
-        fd.plane_stride[2] = w / 2;
-        fd.width = w;
-        fd.height = h;
-        fd.rotation = bytertc::kVideoRotation0;
-        fd.timestamp_us = NextMonotonicSteadyUs(lastTs);
-        if (ex->pushExternalVideoFrame(bytertc::kStreamIndexScreen, fd) == 0) pushed++;
-        std::this_thread::sleep_for(std::chrono::milliseconds(66));
-    }
-
-    char headCopy[17] = {0};
-    {
-        std::lock_guard<std::mutex> lk(engEv.headMu);
-        std::memcpy(headCopy, engEv.keyHead, sizeof(headCopy));
-    }
-    room->unpublishStream(bytertc::kStreamIndexScreen, bytertc::kMediaStreamTypeVideo);
-    room->leaveRoom();
-    room->destroy();
-    ex->registerLocalEncodedVideoFrameObserver(nullptr);
-    bytertc::IRTCEngineEx::destroyRTCEngineExMulti(ex);
-
-    return [NSString stringWithFormat:@"C++直推完成: j=%d(st=%d) src=%d aud=%d enc=%d pub=%d(ok=%d) 推=%d 编=%dx%d@%df I:%d/%d(c=%d,%dKB,%s) 发=%df/%dk ss=%d",
-            jrc, roomEv.roomState.load(), srcRC, audRC, encRC, pubRC, roomEv.pubOk.load(),
-            pushed, roomEv.encW.load(), roomEv.encH.load(), roomEv.encFPS.load(),
-            engEv.keyFrames.load(), engEv.encFrames.load(), engEv.codecType.load(),
-            engEv.lastKeyBytes.load() / 1024, headCopy,
-            roomEv.sentFPS.load(), roomEv.sentKbps.load(), engEv.sendState.load()];
-}
-
-BOOL VDVolcClearRoomStreamID(ByteRTCRoomConfig * _Nonnull config) {
-    if (!config) return NO;
-    config.streamId = nil;
-    return config.streamId == nil;
-}
-
-@interface VDObjCBisectDelegate : NSObject <ByteRTCEngineDelegate, ByteRTCRoomDelegate> {
-@public
-    std::atomic<bool> joined;
-    std::atomic<int> roomState;
-    std::atomic<int> pubOk;
-    std::atomic<int> sentKbps;
-}
-@end
-
-@implementation VDObjCBisectDelegate
-- (instancetype)init {
-    self = [super init];
-    if (self) {
-        joined.store(false);
-        roomState.store(-999);
-        pubOk.store(0);
-        sentKbps.store(0);
-    }
-    return self;
-}
-- (void)rtcRoom:(ByteRTCRoom *)rtcRoom
-    onRoomStateChanged:(NSString *)roomId
-               withUid:(NSString *)uid
-                 state:(NSInteger)state
-             extraInfo:(NSString *)extraInfo {
-    (void)rtcRoom; (void)roomId; (void)uid; (void)extraInfo;
-    roomState.store(static_cast<int>(state), std::memory_order_relaxed);
-    if (state == 0) joined.store(true, std::memory_order_release);
-}
-- (void)rtcRoom:(ByteRTCRoom *)rtcRoom
-    onStreamPublishSuccess:(NSString *)userId
-                  isScreen:(BOOL)isScreen {
-    (void)rtcRoom; (void)userId;
-    if (isScreen) pubOk.store(1, std::memory_order_relaxed);
-}
-- (void)rtcRoom:(ByteRTCRoom *)rtcRoom
-    onLocalStreamStats:(NSString *)streamId
-                  info:(ByteRTCStreamInfo *)info
-                 stats:(ByteRTCLocalStreamStats *)stats {
-    (void)rtcRoom; (void)streamId;
-    if (!info.isScreen && info.streamIndex != 1 && !stats.videoStats.isScreen) return;
-    sentKbps.store(static_cast<int>(stats.videoStats.sentKBitrate), std::memory_order_relaxed);
-}
-@end
-
-static NSString *RunSingleObjCBisectCase(NSString *label,
-                                         NSString *appID,
-                                         NSString *roomID,
-                                         NSString *userID,
-                                         NSString *token,
-                                         int width,
-                                         int height,
-                                         BOOL clearStreamID,
-                                         BOOL enableAudioProps,
-                                         BOOL enableAnsAndGain) {
-    VDObjCBisectDelegate *del = [[VDObjCBisectDelegate alloc] init];
-    ByteRTCEngineConfig *cfg = [[ByteRTCEngineConfig alloc] init];
-    cfg.appID = appID;
-    ByteRTCEngineEx *eng = (ByteRTCEngineEx *)[ByteRTCEngineEx createRTCEngineExMulti:cfg delegate:del];
-    if (!eng) return [NSString stringWithFormat:@"%@:eng=nil", label];
-
-    (void)VDVolcExSetLocalEncodedObserver(eng, 1);
-    ByteRTCRoomEx *room = [eng createRTCRoomEx:roomID];
-    if (!room) {
-        (void)VDVolcExSetLocalEncodedObserver(eng, 0);
-        [ByteRTCEngineEx destroyRTCEngineExMulti:eng];
-        return [NSString stringWithFormat:@"%@:room=nil", label];
-    }
-
-    if (enableAnsAndGain) {
-        [eng setAnsMode:ByteRTCAnsModeMedium];
-        [eng setCaptureVolume:100];
-    }
-    if (enableAudioProps) {
-        ByteRTCAudioPropertiesConfig *pc = [[ByteRTCAudioPropertiesConfig alloc] init];
-        pc.interval = 100;
-        pc.enableVad = YES;
-        pc.enableSpectrum = NO;
-        pc.smooth = 0.35f;
-        pc.localMainReportMode = ByteRTCAudioReportModeNormal;
-        [eng enableAudioPropertiesReport:pc];
-    }
-
-    room.delegate = del;
-    ByteRTCUserInfo *ui = [[ByteRTCUserInfo alloc] init];
-    ui.userId = userID;
-    ByteRTCRoomConfig *rc = [[ByteRTCRoomConfig alloc] init];
-    BOOL clearedOK = clearStreamID ? VDVolcClearRoomStreamID(rc) : NO;
-    rc.isPublishAudio = NO;
-    rc.isPublishVideo = NO;
-    rc.isAutoSubscribeAudio = NO;
-    rc.isAutoSubscribeVideo = NO;
-    int jrc = [room joinRoom:token userInfo:ui userVisibility:YES roomConfig:rc];
-    for (int i = 0; i < 60 && !del->joined.load(std::memory_order_acquire); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-
-    int audRC = 0;
-    int srcRC = VDVolcExConfigureScreenExternal(eng, 1, &audRC);
-    int encRC = VDVolcExSetScreenEncoderConfig(eng, width, height, 15, 2500, 0);
-    int pubRC = [room publishStream:static_cast<ByteRTCStreamIndex>(1)
-                    mediaStreamType:ByteRTCMediaStreamTypeVideo];
-
-    int pushed = 0;
-    auto endAt = std::chrono::steady_clock::now() + std::chrono::seconds(7);
-    for (int f = 0; std::chrono::steady_clock::now() < endAt; ++f) {
-        if (VDVolcExPushTestColorBarFrame(eng, width, height, f) == 0) pushed++;
-        std::this_thread::sleep_for(std::chrono::milliseconds(66));
-    }
-
-    uint64_t encFrames = 0, keyFrames = 0;
-    VDVolcExGetLocalEncodedStats(&encFrames, &keyFrames, nullptr, nullptr, nullptr, 0);
-
-    [room unpublishStream:static_cast<ByteRTCStreamIndex>(1)
-          mediaStreamType:ByteRTCMediaStreamTypeVideo];
-    room.delegate = nil;
-    [room leaveRoom];
-    [room destroy];
-    VDVolcExSetLocalEncodedObserver(eng, 0);
-    VDVolcExResetScreenVideoState();
-    [ByteRTCEngineEx destroyRTCEngineExMulti:eng];
-
-    return [NSString stringWithFormat:@"%@(nil=%d,j=%d/%d,s=%d,e=%d,p=%d/%d,推=%d,I=%llu/%llu,发=%dk)",
-            label, clearedOK ? 1 : 0, jrc, del->roomState.load(), srcRC, encRC,
-            pubRC, del->pubOk.load(), pushed,
-            (unsigned long long)keyFrames, (unsigned long long)encFrames,
-            del->sentKbps.load()];
-}
-
-NSString * _Nonnull VDVolcExRunObjCBisectTest(NSString * _Nonnull appID,
-                                              NSString * _Nonnull roomID,
-                                              NSString * _Nonnull userID,
-                                              NSString * _Nonnull token) {
-    NSString *b = RunSingleObjCBisectCase(@"B1280", appID, roomID, userID, token, 1280, 720, YES, NO, NO);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-    NSString *c = RunSingleObjCBisectCase(@"C1360", appID, roomID, userID, token, 1360, 768, NO, NO, NO);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-    NSString *d = RunSingleObjCBisectCase(@"D1440", appID, roomID, userID, token, 1440, 810, YES, YES, NO);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-    NSString *e = RunSingleObjCBisectCase(@"E1600", appID, roomID, userID, token, 1600, 900, YES, NO, YES);
-    return [NSString stringWithFormat:@"ObjC二分完成: %@ | %@ | %@ | %@", b, c, d, e];
-}
-
-int VDVolcExPushScreenVideoFrame(ByteRTCEngine * _Nonnull engine,
-                                 CVPixelBufferRef _Nonnull pixelBuffer,
-                                 CMTime timestamp,
-                                 int rotationDegrees,
-                                 int * _Nullable outNonBlack) {
-    (void)timestamp;
+- (int32_t)pushScreenPixelBuffer:(CVPixelBufferRef)pixelBuffer
+                 rotationDegrees:(int32_t)rotationDegrees
+                     outNonBlack:(nullable int32_t *)outNonBlack {
     if (outNonBlack) *outNonBlack = 0;
-    if (!engine || !pixelBuffer) {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire) || !pixelBuffer) return -2;
+
+    std::lock_guard<std::mutex> flk(core->frameCache.mu);
+    int w = 0, h = 0;
+    if (!ConvertPixelBufferToI420(pixelBuffer, core->frameCache.data, w, h)) {
         return -2;
     }
-    bytertc::IRTCEngineEx *ex = VDGetNativeEngineEx(engine);
-    if (!ex) {
-        return -201;
+    core->frameCache.width = w;
+    core->frameCache.height = h;
+    core->frameCache.rotation = ToVolcRotation(rotationDegrees);
+    if (outNonBlack) {
+        *outNonBlack = SampleI420NonBlack(core->frameCache.data, w, h) ? 1 : 0;
     }
 
-    CachedI420Frame &cache = ScreenFrameCache();
-    std::lock_guard<std::mutex> lock(cache.mu);
-    int w = 0;
-    int h = 0;
-    if (!ConvertPixelBufferToI420(pixelBuffer, cache.data, w, h)) {
-        return -2;
-    }
-    cache.width = w;
-    cache.height = h;
-    cache.rotation = ToVolcRotation(rotationDegrees);
-    if (outNonBlack) {
-        *outNonBlack = SampleI420NonBlack(cache.data, w, h) ? 1 : 0;
-    }
-    return PushCachedI420Locked(ex, cache);
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->engine) return -201;
+    return PushCachedI420Locked(core->engine, core->frameCache);
 }
 
-int VDVolcExPushTestColorBarFrame(ByteRTCEngine * _Nonnull engine,
-                                  int width,
-                                  int height,
-                                  int frameIndex) {
-    if (!engine) {
-        return -2;
-    }
-    bytertc::IRTCEngineEx *ex = VDGetNativeEngineEx(engine);
-    if (!ex) {
-        return -201;
-    }
+- (int32_t)pushScreenColorBarWidth:(int32_t)width
+                            height:(int32_t)height
+                        frameIndex:(int32_t)frameIndex {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire)) return -201;
     const int evenW = width & ~1;
     const int evenH = height & ~1;
-    if (evenW < 16 || evenH < 16 || evenW > 4096 || evenH > 4096) {
-        return -2;
-    }
+    if (evenW < 16 || evenH < 16 || evenW > 4096 || evenH > 4096) return -2;
 
-    // 8 standard BT.601 color bars: white, yellow, cyan, green, magenta, red, blue, dark gray
     static const uint8_t kBarY[8] = { 235, 210, 170, 145, 106,  81,  41,  64 };
     static const uint8_t kBarU[8] = { 128,  16, 166,  54, 202,  90, 240, 128 };
     static const uint8_t kBarV[8] = { 128, 146,  16,  34, 222, 240, 110, 128 };
 
-    CachedI420Frame &cache = ScreenFrameCache();
-    std::lock_guard<std::mutex> lock(cache.mu);
+    std::lock_guard<std::mutex> flk(core->frameCache.mu);
     const size_t yArea = static_cast<size_t>(evenW) * static_cast<size_t>(evenH);
     const int halfW = evenW / 2;
     const int halfH = evenH / 2;
     const size_t uvArea = static_cast<size_t>(halfW) * static_cast<size_t>(halfH);
-    cache.data.resize(yArea + uvArea * 2);
-    uint8_t *yDst = cache.data.data();
+    core->frameCache.data.resize(yArea + uvArea * 2);
+    uint8_t *yDst = core->frameCache.data.data();
     uint8_t *uDst = yDst + yArea;
     uint8_t *vDst = uDst + uvArea;
 
     const int bandY = (frameIndex * 12) % evenH;
     const int bandH = std::max(16, evenH / 16);
-
     for (int row = 0; row < evenH; ++row) {
         uint8_t *yRow = yDst + static_cast<size_t>(row) * evenW;
-        const bool inBand = (row >= bandY && row < bandY + bandH);
-        if (inBand) {
+        if (row >= bandY && row < bandY + bandH) {
             std::memset(yRow, 235, static_cast<size_t>(evenW));
         } else {
             for (int col = 0; col < evenW; ++col) {
-                int bar = (col * 8) / evenW;
-                if (bar > 7) bar = 7;
+                int bar = std::min(7, (col * 8) / evenW);
                 yRow[col] = kBarY[bar];
             }
         }
@@ -822,49 +1093,97 @@ int VDVolcExPushTestColorBarFrame(ByteRTCEngine * _Nonnull engine,
         uint8_t *uRow = uDst + static_cast<size_t>(row) * halfW;
         uint8_t *vRow = vDst + static_cast<size_t>(row) * halfW;
         const int fullRow = row * 2;
-        const bool inBand = (fullRow >= bandY && fullRow < bandY + bandH);
-        if (inBand) {
+        if (fullRow >= bandY && fullRow < bandY + bandH) {
             std::memset(uRow, 128, static_cast<size_t>(halfW));
             std::memset(vRow, 128, static_cast<size_t>(halfW));
         } else {
             for (int col = 0; col < halfW; ++col) {
-                int bar = (col * 8) / halfW;
-                if (bar > 7) bar = 7;
+                int bar = std::min(7, (col * 8) / halfW);
                 uRow[col] = kBarU[bar];
                 vRow[col] = kBarV[bar];
             }
         }
     }
+    core->frameCache.width = evenW;
+    core->frameCache.height = evenH;
+    core->frameCache.rotation = bytertc::kVideoRotation0;
 
-    cache.width = evenW;
-    cache.height = evenH;
-    cache.rotation = bytertc::kVideoRotation0;
-    return PushCachedI420Locked(ex, cache);
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->engine) return -201;
+    return PushCachedI420Locked(core->engine, core->frameCache);
 }
 
-int VDVolcExResendLastScreenVideoFrame(ByteRTCEngine * _Nonnull engine) {
-    if (!engine) {
-        return -2;
-    }
-    bytertc::IRTCEngineEx *ex = VDGetNativeEngineEx(engine);
-    if (!ex) {
-        return -201;
-    }
+- (int32_t)pushScreenAudioPCM:(NSData *)pcmData {
+    auto core = _core;
+    if (!core || core->closed.load(std::memory_order_acquire) || !pcmData.length) return -2;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->engine) return -201;
 
-    CachedI420Frame &cache = ScreenFrameCache();
-    std::lock_guard<std::mutex> lock(cache.mu);
-    if (cache.width < 2 || cache.height < 2 || cache.data.empty()) {
-        return 0;
-    }
-    return PushCachedI420Locked(ex, cache);
+    bytertc::AudioFrameBuilder builder{};
+    builder.sample_rate = bytertc::kAudioSampleRate48000;
+    builder.channel = bytertc::kAudioChannelStereo;
+    builder.data = const_cast<uint8_t *>(static_cast<const uint8_t *>(pcmData.bytes));
+    builder.data_size = static_cast<int64_t>(pcmData.length);
+    builder.deep_copy = false;
+    bytertc::IAudioFrame *frame = bytertc::buildAudioFrame(builder);
+    if (!frame) return -1;
+    const int rc = core->engine->pushScreenAudioFrame(frame);
+    frame->release();
+    return rc;
 }
 
-void VDVolcExResetScreenVideoState(void) {
-    CachedI420Frame &cache = ScreenFrameCache();
-    std::lock_guard<std::mutex> lock(cache.mu);
-    cache.data.clear();
-    cache.data.shrink_to_fit();
-    cache.width = 0;
-    cache.height = 0;
-    cache.rotation = bytertc::kVideoRotation0;
+- (void)resetScreenVideoState {
+    auto core = _core;
+    if (!core) return;
+    std::lock_guard<std::mutex> flk(core->frameCache.mu);
+    core->frameCache.data.clear();
+    core->frameCache.data.shrink_to_fit();
+    core->frameCache.width = 0;
+    core->frameCache.height = 0;
+    core->frameCache.rotation = bytertc::kVideoRotation0;
 }
+
+- (void)resetLocalEncodedStats {
+    auto core = _core;
+    if (!core) return;
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->engHandler) return;
+    core->engHandler->resetStats();
+}
+
+- (void)getLocalEncodedFrames:(nullable uint64_t *)outFrames
+                    keyframes:(nullable uint64_t *)outKeyframes
+                    codecType:(nullable int32_t *)outCodecType
+                 lastKeyBytes:(nullable int32_t *)outLastKeyBytes
+                   keyHeadHex:(nullable char *)outKeyHeadHex
+                     capacity:(int32_t)keyHeadHexCap {
+    auto core = _core;
+    if (!core) {
+        if (outFrames) *outFrames = 0;
+        if (outKeyframes) *outKeyframes = 0;
+        if (outCodecType) *outCodecType = 0;
+        if (outLastKeyBytes) *outLastKeyBytes = 0;
+        if (outKeyHeadHex && keyHeadHexCap > 0) outKeyHeadHex[0] = '\0';
+        return;
+    }
+    std::lock_guard<std::mutex> lk(core->opMu);
+    if (!core->engHandler) {
+        if (outFrames) *outFrames = 0;
+        if (outKeyframes) *outKeyframes = 0;
+        if (outCodecType) *outCodecType = 0;
+        if (outLastKeyBytes) *outLastKeyBytes = 0;
+        if (outKeyHeadHex && keyHeadHexCap > 0) outKeyHeadHex[0] = '\0';
+        return;
+    }
+    auto &obs = *core->engHandler;
+    if (outFrames) *outFrames = obs.encodedFrames.load(std::memory_order_relaxed);
+    if (outKeyframes) *outKeyframes = obs.keyframes.load(std::memory_order_relaxed);
+    if (outCodecType) *outCodecType = obs.lastCodecType.load(std::memory_order_relaxed);
+    if (outLastKeyBytes) *outLastKeyBytes = obs.lastKeyBytes.load(std::memory_order_relaxed);
+    if (outKeyHeadHex && keyHeadHexCap > 0) {
+        std::lock_guard<std::mutex> hlk(obs.headMu);
+        std::snprintf(outKeyHeadHex, static_cast<size_t>(keyHeadHexCap), "%s", obs.lastKeyHeadHex);
+    }
+}
+
+@end

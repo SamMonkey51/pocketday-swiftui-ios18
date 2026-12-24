@@ -2592,54 +2592,6 @@ final class VoiceStore: ObservableObject {
         }
     }
 
-    func runObjCBisectDiagnostic() async {
-        guard phase == .listening, joinedPlatform == .xhh, !shareBusy, let cred = credentials else { return }
-        shareOpID &+= 1
-        let opID = shareOpID
-        shareBusy = true
-        defer { if self.shareOpID == opID { self.shareBusy = false } }
-
-        if localShareMode != .none {
-            await stopHeyboxLocalShare(stopExtension: true)
-        }
-        notice = "正在执行 ObjC 二分定位 (B/C/D/E 共约35秒)..."
-        await media.disconnectAsync()
-        let resultText: String = await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let txt = VDVolcExRunObjCBisectTest(cred.app_id, cred.channel_id, cred.user_id, cred.token)
-                cont.resume(returning: txt)
-            }
-        }
-        if phase == .listening, let curCred = credentials {
-            try? await media.reconnectVolcVisibly(curCred)
-        }
-        notice = resultText
-    }
-
-    func runPureCppMode0Diagnostic() async {
-        guard phase == .listening, joinedPlatform == .xhh, !shareBusy, let cred = credentials else { return }
-        shareOpID &+= 1
-        let opID = shareOpID
-        shareBusy = true
-        defer { if self.shareOpID == opID { self.shareBusy = false } }
-
-        if localShareMode != .none {
-            await stopHeyboxLocalShare(stopExtension: true)
-        }
-        notice = "正在断开语音并执行纯 C++ Win同参直推(12秒)..."
-        await media.disconnectAsync()
-        let resultText: String = await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let txt = VDVolcExRunPureCppMode0Test(cred.app_id, cred.channel_id, cred.user_id, cred.token, 12)
-                cont.resume(returning: txt)
-            }
-        }
-        if phase == .listening, let curCred = credentials {
-            try? await media.reconnectVolcVisibly(curCred)
-        }
-        notice = resultText
-    }
-
     func prepareHeyboxScreenBroadcast(upgradeSignaling: Bool) async {
         guard phase == .listening, joinedPlatform == .xhh, !shareBusy, let connID = connectionID else { return }
         let accountUID = currentUserID

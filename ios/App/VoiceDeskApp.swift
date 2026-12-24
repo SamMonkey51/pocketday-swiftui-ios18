@@ -4507,18 +4507,6 @@ private struct VoiceStageView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(store.shareBusy)
-                        Button {
-                            Task { await store.runObjCBisectDiagnostic() }
-                        } label: {
-                            Text("ObjC二分")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(VDTheme.amber)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(VDTheme.textPrimary.opacity(0.08), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(store.shareBusy)
                     }
 
                 case .camera:
