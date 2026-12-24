@@ -932,19 +932,10 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
             engine = nil
             throw VoiceError("无法创建 RTC 房间")
         }
-        if let mode = ByteRTCAnsMode(rawValue: ansLevel.rawValue) {
-            _ = engine.setAnsMode(mode)
-        }
-        _ = engine.setCaptureVolume(Int32(micGain))
-
-        let propConfig = ByteRTCAudioPropertiesConfig()
-        propConfig.interval = 100
-        propConfig.enableVad = true
-        propConfig.enableSpectrum = false
-        propConfig.smooth = 0.35
-        propConfig.localMainReportMode = .normal
-        _ = engine.enableAudioPropertiesReport(propConfig)
-
+        // Experimental minimal-ObjC join matching the working C++ diagnostic (v0.8.7):
+        // omit pre-join ANS / capture-volume / audio-properties calls and clear ByteRTCRoomConfig.streamId to nil
+        // so joinRoom forwards stream_id = nullptr instead of empty string "".
+        // ANS & capture volume are still applied when microphone(true) starts audio capture.
         room = target
         volcLocalUser = c.user_id
         volcUserVisible = !invisible
@@ -952,6 +943,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         let user = ByteRTCUserInfo()
         user.userId = c.user_id
         let settings = ByteRTCRoomConfig()
+        _ = VDVolcClearRoomStreamID(settings)
         settings.isPublishAudio = false
         settings.isPublishVideo = false
         settings.isAutoSubscribeAudio = false

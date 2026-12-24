@@ -4508,9 +4508,9 @@ private struct VoiceStageView: View {
                         .buttonStyle(.plain)
                         .disabled(store.shareBusy)
                         Button {
-                            Task { await store.runPureCppMode0Diagnostic() }
+                            Task { await store.runObjCBisectDiagnostic() }
                         } label: {
-                            Text("C++直推")
+                            Text("ObjC二分")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(VDTheme.amber)
                                 .padding(.horizontal, 8)

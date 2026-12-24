@@ -39,6 +39,11 @@ void VDVolcExGetLocalEncodedStats(uint64_t * _Nullable outEncodedFrames,
                                   char * _Nullable outKeyHeadHex,
                                   int keyHeadHexCap);
 
+/// Clears ByteRTCRoomConfig.streamId to nil so joinRoom forwards stream_id = nullptr
+/// (matching native C++ RTCRoomConfig{} instead of ObjC's default empty string @"").
+/// Returns YES if the getter confirms streamId is nil.
+BOOL VDVolcClearRoomStreamID(ByteRTCRoomConfig * _Nonnull config);
+
 /// Runs an isolated pure C++ IRTCEngineEx::createRTCEngineExMulti test mirroring Windows
 /// volc_tx_probe.cpp mode 0 verbatim (1920x1080@15fps 3500kbps I420 color bars on kStreamIndexScreen).
 /// Must be called on a background thread while no other engine holds the same room/uid.
@@ -47,6 +52,15 @@ NSString * _Nonnull VDVolcExRunPureCppMode0Test(NSString * _Nonnull appID,
                                                 NSString * _Nonnull userID,
                                                 NSString * _Nonnull token,
                                                 int durationSeconds);
+
+/// Runs 4 sequential 7-second ObjC ByteRTCEngineEx/ByteRTCRoomEx bisect sessions with distinct
+/// 16:9 resolutions (B:1280x720 minimal nil streamId, C:1360x768 default empty streamId,
+/// D:1440x810 + enableAudioPropertiesReport, E:1600x900 + setAnsMode/setCaptureVolume).
+/// Must be called on a background thread while no other engine holds the same room/uid.
+NSString * _Nonnull VDVolcExRunObjCBisectTest(NSString * _Nonnull appID,
+                                              NSString * _Nonnull roomID,
+                                              NSString * _Nonnull userID,
+                                              NSString * _Nonnull token);
 
 /// Converts a CVPixelBuffer (NV12 / I420 / BGRA) to planar I420 and pushes it via
 /// kVideoBufferTypeRawMemory to kStreamIndexScreen (matching the working desktop pipeline).

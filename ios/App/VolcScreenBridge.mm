@@ -589,6 +589,155 @@ NSString * _Nonnull VDVolcExRunPureCppMode0Test(NSString * _Nonnull appID,
             roomEv.sentFPS.load(), roomEv.sentKbps.load(), engEv.sendState.load()];
 }
 
+BOOL VDVolcClearRoomStreamID(ByteRTCRoomConfig * _Nonnull config) {
+    if (!config) return NO;
+    config.streamId = nil;
+    return config.streamId == nil;
+}
+
+@interface VDObjCBisectDelegate : NSObject <ByteRTCEngineDelegate, ByteRTCRoomDelegate> {
+@public
+    std::atomic<bool> joined;
+    std::atomic<int> roomState;
+    std::atomic<int> pubOk;
+    std::atomic<int> sentKbps;
+}
+@end
+
+@implementation VDObjCBisectDelegate
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        joined.store(false);
+        roomState.store(-999);
+        pubOk.store(0);
+        sentKbps.store(0);
+    }
+    return self;
+}
+- (void)rtcRoom:(ByteRTCRoom *)rtcRoom
+    onRoomStateChanged:(NSString *)roomId
+               withUid:(NSString *)uid
+                 state:(NSInteger)state
+             extraInfo:(NSString *)extraInfo {
+    (void)rtcRoom; (void)roomId; (void)uid; (void)extraInfo;
+    roomState.store(static_cast<int>(state), std::memory_order_relaxed);
+    if (state == 0) joined.store(true, std::memory_order_release);
+}
+- (void)rtcRoom:(ByteRTCRoom *)rtcRoom
+    onStreamPublishSuccess:(NSString *)userId
+                  isScreen:(BOOL)isScreen {
+    (void)rtcRoom; (void)userId;
+    if (isScreen) pubOk.store(1, std::memory_order_relaxed);
+}
+- (void)rtcRoom:(ByteRTCRoom *)rtcRoom
+    onLocalStreamStats:(NSString *)streamId
+                  info:(ByteRTCStreamInfo *)info
+                 stats:(ByteRTCLocalStreamStats *)stats {
+    (void)rtcRoom; (void)streamId;
+    if (!info.isScreen && info.streamIndex != 1 && !stats.videoStats.isScreen) return;
+    sentKbps.store(static_cast<int>(stats.videoStats.sentKBitrate), std::memory_order_relaxed);
+}
+@end
+
+static NSString *RunSingleObjCBisectCase(NSString *label,
+                                         NSString *appID,
+                                         NSString *roomID,
+                                         NSString *userID,
+                                         NSString *token,
+                                         int width,
+                                         int height,
+                                         BOOL clearStreamID,
+                                         BOOL enableAudioProps,
+                                         BOOL enableAnsAndGain) {
+    VDObjCBisectDelegate *del = [[VDObjCBisectDelegate alloc] init];
+    ByteRTCEngineConfig *cfg = [[ByteRTCEngineConfig alloc] init];
+    cfg.appID = appID;
+    ByteRTCEngineEx *eng = (ByteRTCEngineEx *)[ByteRTCEngineEx createRTCEngineExMulti:cfg delegate:del];
+    if (!eng) return [NSString stringWithFormat:@"%@:eng=nil", label];
+
+    (void)VDVolcExSetLocalEncodedObserver(eng, 1);
+    ByteRTCRoomEx *room = [eng createRTCRoomEx:roomID];
+    if (!room) {
+        (void)VDVolcExSetLocalEncodedObserver(eng, 0);
+        [ByteRTCEngineEx destroyRTCEngineExMulti:eng];
+        return [NSString stringWithFormat:@"%@:room=nil", label];
+    }
+
+    if (enableAnsAndGain) {
+        [eng setAnsMode:ByteRTCAnsModeMedium];
+        [eng setCaptureVolume:100];
+    }
+    if (enableAudioProps) {
+        ByteRTCAudioPropertiesConfig *pc = [[ByteRTCAudioPropertiesConfig alloc] init];
+        pc.interval = 100;
+        pc.enableVad = YES;
+        pc.enableSpectrum = NO;
+        pc.smooth = 0.35f;
+        pc.localMainReportMode = ByteRTCAudioReportModeNormal;
+        [eng enableAudioPropertiesReport:pc];
+    }
+
+    room.delegate = del;
+    ByteRTCUserInfo *ui = [[ByteRTCUserInfo alloc] init];
+    ui.userId = userID;
+    ByteRTCRoomConfig *rc = [[ByteRTCRoomConfig alloc] init];
+    BOOL clearedOK = clearStreamID ? VDVolcClearRoomStreamID(rc) : NO;
+    rc.isPublishAudio = NO;
+    rc.isPublishVideo = NO;
+    rc.isAutoSubscribeAudio = NO;
+    rc.isAutoSubscribeVideo = NO;
+    int jrc = [room joinRoom:token userInfo:ui userVisibility:YES roomConfig:rc];
+    for (int i = 0; i < 60 && !del->joined.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    int audRC = 0;
+    int srcRC = VDVolcExConfigureScreenExternal(eng, 1, &audRC);
+    int encRC = VDVolcExSetScreenEncoderConfig(eng, width, height, 15, 2500, 0);
+    int pubRC = [room publishStream:static_cast<ByteRTCStreamIndex>(1)
+                    mediaStreamType:ByteRTCMediaStreamTypeVideo];
+
+    int pushed = 0;
+    auto endAt = std::chrono::steady_clock::now() + std::chrono::seconds(7);
+    for (int f = 0; std::chrono::steady_clock::now() < endAt; ++f) {
+        if (VDVolcExPushTestColorBarFrame(eng, width, height, f) == 0) pushed++;
+        std::this_thread::sleep_for(std::chrono::milliseconds(66));
+    }
+
+    uint64_t encFrames = 0, keyFrames = 0;
+    VDVolcExGetLocalEncodedStats(&encFrames, &keyFrames, nullptr, nullptr, nullptr, 0);
+
+    [room unpublishStream:static_cast<ByteRTCStreamIndex>(1)
+          mediaStreamType:ByteRTCMediaStreamTypeVideo];
+    room.delegate = nil;
+    [room leaveRoom];
+    [room destroy];
+    VDVolcExSetLocalEncodedObserver(eng, 0);
+    VDVolcExResetScreenVideoState();
+    [ByteRTCEngineEx destroyRTCEngineExMulti:eng];
+
+    return [NSString stringWithFormat:@"%@(nil=%d,j=%d/%d,s=%d,e=%d,p=%d/%d,推=%d,I=%llu/%llu,发=%dk)",
+            label, clearedOK ? 1 : 0, jrc, del->roomState.load(), srcRC, encRC,
+            pubRC, del->pubOk.load(), pushed,
+            (unsigned long long)keyFrames, (unsigned long long)encFrames,
+            del->sentKbps.load()];
+}
+
+NSString * _Nonnull VDVolcExRunObjCBisectTest(NSString * _Nonnull appID,
+                                              NSString * _Nonnull roomID,
+                                              NSString * _Nonnull userID,
+                                              NSString * _Nonnull token) {
+    NSString *b = RunSingleObjCBisectCase(@"B1280", appID, roomID, userID, token, 1280, 720, YES, NO, NO);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    NSString *c = RunSingleObjCBisectCase(@"C1360", appID, roomID, userID, token, 1360, 768, NO, NO, NO);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    NSString *d = RunSingleObjCBisectCase(@"D1440", appID, roomID, userID, token, 1440, 810, YES, YES, NO);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    NSString *e = RunSingleObjCBisectCase(@"E1600", appID, roomID, userID, token, 1600, 900, YES, NO, YES);
+    return [NSString stringWithFormat:@"ObjC二分完成: %@ | %@ | %@ | %@", b, c, d, e];
+}
+
 int VDVolcExPushScreenVideoFrame(ByteRTCEngine * _Nonnull engine,
                                  CVPixelBufferRef _Nonnull pixelBuffer,
                                  CMTime timestamp,
