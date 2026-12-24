@@ -822,6 +822,23 @@ private struct LoginPanelView: View {
         }
     }
 
+    private func resolveHeyboxChallenge(mode rawMode: String?, appID: String?) async throws -> (ticket: String, randstr: String, xhhTokenID: String)? {
+        let mode: CaptchaChallengeMode = (rawMode == "device") ? .device : .captcha
+        guard let result = await store.requestCaptcha(appID: appID ?? "", mode: mode, provider: .heybox) else {
+            return nil
+        }
+        if mode == .device {
+            let exchanged = try await Signal.exchangeDeviceToken(smDeviceID: result.smDeviceID)
+            return ("", "", exchanged.x_xhh_tokenid)
+        }
+        var tokenID = ""
+        if !result.smDeviceID.isEmpty,
+           let exchanged = try? await Signal.exchangeDeviceToken(smDeviceID: result.smDeviceID) {
+            tokenID = exchanged.x_xhh_tokenid
+        }
+        return (result.ticket, result.randstr, tokenID)
+    }
+
     private func sendSMSCode() async {
         let trimmedPhone = phoneNum.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPhone.isEmpty, !sendingSMS else { return }
@@ -829,19 +846,35 @@ private struct LoginPanelView: View {
         infoMessage = nil
         sendingSMS = true
         defer { sendingSMS = false }
+        let cookieHint = store.cookie.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            var res = try await Signal.sendSMS(phoneCode: phoneCode, phoneNum: trimmedPhone)
-            if res.captcha_required == true {
-                guard let ticket = await store.requestCaptcha(appID: res.appid ?? "") else {
+            var ticket = ""
+            var randstr = ""
+            var xhhTokenID = ""
+            var res = try await Signal.sendSMS(phoneCode: phoneCode, phoneNum: trimmedPhone, cookieHint: cookieHint)
+            for _ in 0..<3 where res.captcha_required == true {
+                guard let challenge = try await resolveHeyboxChallenge(mode: res.challenge_mode, appID: res.appid) else {
                     localError = "已取消安全验证"
                     return
                 }
-                res = try await Signal.sendSMS(phoneCode: phoneCode, phoneNum: trimmedPhone,
-                                               ticket: ticket.ticket, randstr: ticket.randstr)
+                if !challenge.ticket.isEmpty && !challenge.randstr.isEmpty {
+                    ticket = challenge.ticket
+                    randstr = challenge.randstr
+                }
+                if !challenge.xhhTokenID.isEmpty {
+                    xhhTokenID = challenge.xhhTokenID
+                }
+                res = try await Signal.sendSMS(
+                    phoneCode: phoneCode, phoneNum: trimmedPhone,
+                    ticket: ticket, randstr: randstr,
+                    xhhTokenID: xhhTokenID, cookieHint: cookieHint
+                )
             }
             if res.sent == true {
                 startCooldown(res.remain_time ?? 60)
                 infoMessage = (res.msg?.isEmpty == false ? res.msg : nil) ?? "验证码已发送，请查收短信"
+            } else if res.captcha_required == true {
+                localError = "安全验证未能完成，请稍后重试"
             } else {
                 localError = (res.msg?.isEmpty == false ? res.msg : nil) ?? "发送验证码失败"
             }
@@ -858,18 +891,32 @@ private struct LoginPanelView: View {
         infoMessage = nil
         submitting = true
         defer { submitting = false }
+        let cookieHint = store.cookie.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            var res = try await Signal.loginSMS(phoneCode: phoneCode, phoneNum: trimmedPhone, code: trimmedCode)
-            if res.captcha_required == true {
-                guard let ticket = await store.requestCaptcha(appID: res.appid ?? "") else {
+            var ticket = ""
+            var randstr = ""
+            var xhhTokenID = ""
+            var res = try await Signal.loginSMS(phoneCode: phoneCode, phoneNum: trimmedPhone, code: trimmedCode, cookieHint: cookieHint)
+            for _ in 0..<3 where res.captcha_required == true {
+                guard let challenge = try await resolveHeyboxChallenge(mode: res.challenge_mode, appID: res.appid) else {
                     localError = "已取消安全验证"
                     return
                 }
-                res = try await Signal.loginSMS(phoneCode: phoneCode, phoneNum: trimmedPhone, code: trimmedCode,
-                                                ticket: ticket.ticket, randstr: ticket.randstr)
+                if !challenge.ticket.isEmpty && !challenge.randstr.isEmpty {
+                    ticket = challenge.ticket
+                    randstr = challenge.randstr
+                }
+                if !challenge.xhhTokenID.isEmpty {
+                    xhhTokenID = challenge.xhhTokenID
+                }
+                res = try await Signal.loginSMS(
+                    phoneCode: phoneCode, phoneNum: trimmedPhone, code: trimmedCode,
+                    ticket: ticket, randstr: randstr,
+                    xhhTokenID: xhhTokenID, cookieHint: cookieHint
+                )
             }
             guard res.logged_in == true, let cookie = res.cookie, !cookie.isEmpty else {
-                localError = "登录失败，请检查验证码后重试"
+                localError = res.captcha_required == true ? "安全验证未能完成，请稍后重试" : "登录失败，请检查验证码后重试"
                 return
             }
             await store.applyNativeLogin(cookie: cookie, userID: res.user_id ?? "",
@@ -888,18 +935,32 @@ private struct LoginPanelView: View {
         infoMessage = nil
         submitting = true
         defer { submitting = false }
+        let cookieHint = store.cookie.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            var res = try await Signal.loginPassword(phoneCode: phoneCode, phoneNum: trimmedPhone, password: password)
-            if res.captcha_required == true {
-                guard let ticket = await store.requestCaptcha(appID: res.appid ?? "") else {
+            var ticket = ""
+            var randstr = ""
+            var xhhTokenID = ""
+            var res = try await Signal.loginPassword(phoneCode: phoneCode, phoneNum: trimmedPhone, password: password, cookieHint: cookieHint)
+            for _ in 0..<3 where res.captcha_required == true {
+                guard let challenge = try await resolveHeyboxChallenge(mode: res.challenge_mode, appID: res.appid) else {
                     localError = "已取消安全验证"
                     return
                 }
-                res = try await Signal.loginPassword(phoneCode: phoneCode, phoneNum: trimmedPhone, password: password,
-                                                     ticket: ticket.ticket, randstr: ticket.randstr)
+                if !challenge.ticket.isEmpty && !challenge.randstr.isEmpty {
+                    ticket = challenge.ticket
+                    randstr = challenge.randstr
+                }
+                if !challenge.xhhTokenID.isEmpty {
+                    xhhTokenID = challenge.xhhTokenID
+                }
+                res = try await Signal.loginPassword(
+                    phoneCode: phoneCode, phoneNum: trimmedPhone, password: password,
+                    ticket: ticket, randstr: randstr,
+                    xhhTokenID: xhhTokenID, cookieHint: cookieHint
+                )
             }
             guard res.logged_in == true, let cookie = res.cookie, !cookie.isEmpty else {
-                localError = "登录失败，请检查账号和密码"
+                localError = res.captcha_required == true ? "安全验证未能完成，请稍后重试" : "登录失败，请检查账号和密码"
                 return
             }
             await store.applyNativeLogin(cookie: cookie, userID: res.user_id ?? "",
@@ -947,8 +1008,9 @@ private struct LoginPanelView: View {
         qrExpired = false
         qrStatusText = "正在获取登录二维码..."
         qrTask = Task {
+            let cookieHint = store.cookie.trimmingCharacters(in: .whitespacesAndNewlines)
             do {
-                let info = try await Signal.fetchLoginQR()
+                let info = try await Signal.fetchLoginQR(cookieHint: cookieHint)
                 if Task.isCancelled { return }
                 qrInfo = info
                 qrLoading = false
@@ -956,7 +1018,7 @@ private struct LoginPanelView: View {
                 while !Task.isCancelled {
                     try await Task.sleep(for: .seconds(1.5))
                     if Task.isCancelled { return }
-                    let poll = try await Signal.pollLoginQR(info.qr)
+                    let poll = try await Signal.pollLoginQR(info.qr, cookieHint: cookieHint)
                     if Task.isCancelled { return }
                     switch poll.state {
                     case "ok":
@@ -1361,7 +1423,7 @@ private struct OopzLoginPanelView: View {
         do {
             var res = try await Signal.oopzSendSMS(phoneCode: phoneCode, phoneNum: trimmedPhone, deviceID: devID)
             if res.captcha_required == true {
-                guard let ticket = await store.requestCaptcha(appID: res.appid ?? "193162446") else {
+                guard let ticket = await store.requestCaptcha(appID: res.appid ?? "193162446", mode: .captcha, provider: .oopz) else {
                     localError = "已取消安全验证"
                     return
                 }

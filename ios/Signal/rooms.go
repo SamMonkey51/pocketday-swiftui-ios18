@@ -20,13 +20,13 @@ func fetchAccountRooms(ctx context.Context, cookie string) ([]roomOption, error)
 	query := commonQuery(userID)
 	query.Set("_notip", "true")
 	signQuery(path, query)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseHTTP+path+"?"+query.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, profileChatBase+path+"?"+query.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Cookie", cookie)
-	req.Header.Set("Referer", baseHTTP+"/app/")
+	req.Header.Set("Referer", profileChatBase+"/app/")
 	req.Header.Set("User-Agent", userAgent)
 	resp, err := accountHTTP.Do(req)
 	if err != nil {

@@ -299,6 +299,7 @@ final class VoiceStore: ObservableObject {
     private var lastRefresh = Date.distantPast
     private var profileFetchingUID: String?
     private var chatGeneration: UInt64 = 0
+    private var lastCaptchaDismissedAt: Date = .distantPast
 
     private var favoritesKey: String? {
         let uid = currentUserID
@@ -369,14 +370,31 @@ final class VoiceStore: ObservableObject {
         }
     }
 
-    func requestCaptcha(appID: String) async -> CaptchaTicket? {
+    func requestCaptcha(appID: String,
+                        mode: CaptchaChallengeMode = .captcha,
+                        provider: CaptchaChallengeProvider = .heybox) async -> CaptchaTicket? {
         if let existing = activeCaptcha {
             activeCaptcha = nil
+            lastCaptchaDismissedAt = Date()
+            existing.finish(nil)
+        }
+        let elapsed = Date().timeIntervalSince(lastCaptchaDismissedAt)
+        if elapsed < 0.55 {
+            let waitMS = Int(((0.55 - elapsed) * 1000).rounded(.up))
+            if waitMS > 0 {
+                try? await Task.sleep(for: .milliseconds(waitMS))
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+        if let existing = activeCaptcha {
+            activeCaptcha = nil
+            lastCaptchaDismissedAt = Date()
             existing.finish(nil)
         }
         return await withCheckedContinuation { continuation in
-            activeCaptcha = CaptchaChallenge(appID: appID) { [weak self] ticket in
+            activeCaptcha = CaptchaChallenge(appID: appID, mode: mode, provider: provider) { [weak self] ticket in
                 self?.activeCaptcha = nil
+                self?.lastCaptchaDismissedAt = Date()
                 continuation.resume(returning: ticket)
             }
         }

@@ -149,6 +149,7 @@ struct SMSSendResult: Decodable, Sendable {
     let remain_time: Int?
     let msg: String?
     let captcha_required: Bool?
+    let challenge_mode: String?
     let appid: String?
 }
 
@@ -159,7 +160,12 @@ struct AccountLoginResult: Decodable, Sendable {
     let nickname: String?
     let avatar: String?
     let captcha_required: Bool?
+    let challenge_mode: String?
     let appid: String?
+}
+
+struct DeviceTokenResult: Decodable, Sendable {
+    let x_xhh_tokenid: String
 }
 
 struct QRLoginInfo: Decodable, Sendable {
@@ -588,6 +594,8 @@ enum Signal {
         var password: String? = nil
         var ticket: String? = nil
         var randstr: String? = nil
+        var x_xhh_tokenid: String? = nil
+        var sm_device_id: String? = nil
         var qr: String? = nil
         var uid: String? = nil
         var signature: String? = nil
@@ -681,42 +689,79 @@ enum Signal {
         try await call(Request(action: "profile", cookie: cookie, rooms: rooms), as: AccountProfile.self)
     }
 
-    static func sendSMS(phoneCode: String, phoneNum: String, ticket: String = "", randstr: String = "") async throws -> SMSSendResult {
+    static func exchangeDeviceToken(smDeviceID: String) async throws -> DeviceTokenResult {
         guard let value = try await call(
-            Request(action: "login_sms_send", phone_code: phoneCode, phone_num: phoneNum,
-                    ticket: ticket.isEmpty ? nil : ticket, randstr: randstr.isEmpty ? nil : randstr),
+            Request(action: "login_device_token", sm_device_id: smDeviceID),
+            as: DeviceTokenResult.self
+        ) else { throw VoiceError("交换设备安全标识无响应") }
+        return value
+    }
+
+    static func sendSMS(phoneCode: String, phoneNum: String, ticket: String = "", randstr: String = "",
+                        xhhTokenID: String = "", smDeviceID: String = "", cookieHint: String = "") async throws -> SMSSendResult {
+        guard let value = try await call(
+            Request(action: "login_sms_send",
+                    cookie: cookieHint.isEmpty ? nil : cookieHint,
+                    phone_code: phoneCode, phone_num: phoneNum,
+                    ticket: ticket.isEmpty ? nil : ticket,
+                    randstr: randstr.isEmpty ? nil : randstr,
+                    x_xhh_tokenid: xhhTokenID.isEmpty ? nil : xhhTokenID,
+                    sm_device_id: smDeviceID.isEmpty ? nil : smDeviceID),
             as: SMSSendResult.self
         ) else { throw VoiceError("发送验证码无响应") }
         return value
     }
 
-    static func loginSMS(phoneCode: String, phoneNum: String, code: String, ticket: String = "", randstr: String = "") async throws -> AccountLoginResult {
+    static func loginSMS(phoneCode: String, phoneNum: String, code: String, ticket: String = "", randstr: String = "",
+                         xhhTokenID: String = "", smDeviceID: String = "", cookieHint: String = "") async throws -> AccountLoginResult {
         guard let value = try await call(
-            Request(action: "login_sms", phone_code: phoneCode, phone_num: phoneNum, code: code,
-                    ticket: ticket.isEmpty ? nil : ticket, randstr: randstr.isEmpty ? nil : randstr),
+            Request(action: "login_sms",
+                    cookie: cookieHint.isEmpty ? nil : cookieHint,
+                    phone_code: phoneCode, phone_num: phoneNum, code: code,
+                    ticket: ticket.isEmpty ? nil : ticket,
+                    randstr: randstr.isEmpty ? nil : randstr,
+                    x_xhh_tokenid: xhhTokenID.isEmpty ? nil : xhhTokenID,
+                    sm_device_id: smDeviceID.isEmpty ? nil : smDeviceID),
             as: AccountLoginResult.self
         ) else { throw VoiceError("短信登录无响应") }
         return value
     }
 
-    static func loginPassword(phoneCode: String, phoneNum: String, password: String, ticket: String = "", randstr: String = "") async throws -> AccountLoginResult {
+    static func loginPassword(phoneCode: String, phoneNum: String, password: String, ticket: String = "", randstr: String = "",
+                              xhhTokenID: String = "", smDeviceID: String = "", cookieHint: String = "") async throws -> AccountLoginResult {
         guard let value = try await call(
-            Request(action: "login_password", phone_code: phoneCode, phone_num: phoneNum, password: password,
-                    ticket: ticket.isEmpty ? nil : ticket, randstr: randstr.isEmpty ? nil : randstr),
+            Request(action: "login_password",
+                    cookie: cookieHint.isEmpty ? nil : cookieHint,
+                    phone_code: phoneCode, phone_num: phoneNum, password: password,
+                    ticket: ticket.isEmpty ? nil : ticket,
+                    randstr: randstr.isEmpty ? nil : randstr,
+                    x_xhh_tokenid: xhhTokenID.isEmpty ? nil : xhhTokenID,
+                    sm_device_id: smDeviceID.isEmpty ? nil : smDeviceID),
             as: AccountLoginResult.self
         ) else { throw VoiceError("密码登录无响应") }
         return value
     }
 
-    static func fetchLoginQR() async throws -> QRLoginInfo {
-        guard let value = try await call(Request(action: "login_qr"), as: QRLoginInfo.self) else {
+    static func fetchLoginQR(xhhTokenID: String = "", cookieHint: String = "") async throws -> QRLoginInfo {
+        guard let value = try await call(
+            Request(action: "login_qr",
+                    cookie: cookieHint.isEmpty ? nil : cookieHint,
+                    x_xhh_tokenid: xhhTokenID.isEmpty ? nil : xhhTokenID),
+            as: QRLoginInfo.self
+        ) else {
             throw VoiceError("未获取到登录二维码")
         }
         return value
     }
 
-    static func pollLoginQR(_ qr: String) async throws -> QRPollResult {
-        guard let value = try await call(Request(action: "login_qr_poll", qr: qr), as: QRPollResult.self) else {
+    static func pollLoginQR(_ qr: String, xhhTokenID: String = "", cookieHint: String = "") async throws -> QRPollResult {
+        guard let value = try await call(
+            Request(action: "login_qr_poll",
+                    cookie: cookieHint.isEmpty ? nil : cookieHint,
+                    x_xhh_tokenid: xhhTokenID.isEmpty ? nil : xhhTokenID,
+                    qr: qr),
+            as: QRPollResult.self
+        ) else {
             throw VoiceError("查询扫码状态无响应")
         }
         return value

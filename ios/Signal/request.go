@@ -25,6 +25,8 @@ type mobileRequest struct {
 	Password     string `json:"password"`
 	Ticket       string   `json:"ticket"`
 	Randstr      string   `json:"randstr"`
+	XhhTokenID   string   `json:"x_xhh_tokenid"`
+	SmDeviceID   string   `json:"sm_device_id"`
 	QR           string   `json:"qr"`
 	UID          string   `json:"uid"`
 	Signature    string   `json:"signature"`
@@ -68,16 +70,18 @@ func mobileCall(req mobileRequest) (any, error) {
 			rooms = append(rooms, req.Room)
 		}
 		return fetchAccountProfile(ctx, req.Cookie, rooms)
+	case "login_device_token":
+		return resolveDeviceToken(ctx, req.SmDeviceID)
 	case "login_sms_send":
-		return sendLoginSMS(ctx, req.PhoneCode, req.PhoneNum, req.Ticket, req.Randstr)
+		return sendLoginSMS(ctx, req.PhoneCode, req.PhoneNum, req.Ticket, req.Randstr, req.XhhTokenID, req.SmDeviceID, req.Cookie)
 	case "login_sms":
-		return loginWithSMS(ctx, req.PhoneCode, req.PhoneNum, req.Code, req.Ticket, req.Randstr)
+		return loginWithSMS(ctx, req.PhoneCode, req.PhoneNum, req.Code, req.Ticket, req.Randstr, req.XhhTokenID, req.SmDeviceID, req.Cookie)
 	case "login_password":
-		return loginWithPassword(ctx, req.PhoneCode, req.PhoneNum, req.Password, req.Ticket, req.Randstr)
+		return loginWithPassword(ctx, req.PhoneCode, req.PhoneNum, req.Password, req.Ticket, req.Randstr, req.XhhTokenID, req.SmDeviceID, req.Cookie)
 	case "login_qr":
-		return fetchLoginQR(ctx)
+		return fetchLoginQR(ctx, req.XhhTokenID, req.Cookie)
 	case "login_qr_poll":
-		return pollLoginQR(ctx, req.QR)
+		return pollLoginQR(ctx, req.QR, req.XhhTokenID, req.Cookie)
 	case "acquire":
 		if req.Cookie == "" || req.Room == "" || req.Channel == "" {
 			return nil, errors.New("账号或频道信息缺失")
