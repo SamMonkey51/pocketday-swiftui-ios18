@@ -158,6 +158,9 @@ final class VoiceStore: ObservableObject {
     @Published var cameraMirrored: Bool = UserDefaults.standard.object(forKey: "heyboxCameraMirrored") as? Bool ?? false {
         didSet { UserDefaults.standard.set(cameraMirrored, forKey: "heyboxCameraMirrored") }
     }
+    @Published var cameraHardwareEncoder: Bool = UserDefaults.standard.object(forKey: "heyboxCameraHardwareEncoder") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(cameraHardwareEncoder, forKey: "heyboxCameraHardwareEncoder") }
+    }
     @Published private(set) var cameraTorchAvailable = false
     @Published private(set) var cameraTorchOn = false
     @Published var cameraOrientationMode: CameraOrientationMode = {
@@ -2388,7 +2391,12 @@ final class VoiceStore: ObservableObject {
                 expectedOpID: opID,
                 forceReconnect: forceVisibleReconnect
             )
-            let (publishID, _) = try media.startHeyboxScreenPublish(quality: shareQuality, includeAudio: false)
+            let (publishID, _) = try media.startHeyboxScreenPublish(
+                quality: shareQuality,
+                includeAudio: false,
+                keyFrameIntervalMs: 2000,
+                contentCategory: cameraHardwareEncoder ? 0 : 1
+            )
 
             shareConfigLock.lock()
             activeShareGeneration &+= 1
@@ -2503,7 +2511,12 @@ final class VoiceStore: ObservableObject {
                 expectedOpID: opID,
                 forceReconnect: forceVisibleReconnect
             )
-            let (publishID, _) = try media.startHeyboxScreenPublish(quality: shareQuality, includeAudio: false)
+            let (publishID, _) = try media.startHeyboxScreenPublish(
+                quality: shareQuality,
+                includeAudio: false,
+                keyFrameIntervalMs: 2000,
+                contentCategory: cameraHardwareEncoder ? 0 : 1
+            )
             media.startTestColorBars(quality: shareQuality, publishID: publishID)
 
             shareConfigLock.lock()

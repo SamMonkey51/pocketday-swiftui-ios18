@@ -351,6 +351,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
     private var lastScreenEncHeight = 0
     private var lastScreenEncFPS = 0
     private var lastScreenEncBitrate = 0
+    private var lastScreenEncKeyIntervalMs: Int32 = 0
+    private var lastScreenContentCategory: Int32 = 1
     private(set) var localScreenTelemetry: String?
     private(set) var localScreenSendingActive = false
     var isVolcVisible: Bool { volcUserVisible }
@@ -1157,6 +1159,25 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         let sentFPS = screenSentFPS
         let sentKbps = screenSentKbps
 
+        var obsEncFrames: UInt64 = 0
+        var obsKeyframes: UInt64 = 0
+        var obsCodecType: Int32 = 0
+        var obsLastKeyBytes: Int32 = 0
+        VDVolcExGetLocalEncodedStats(&obsEncFrames, &obsKeyframes, &obsCodecType, &obsLastKeyBytes)
+        let codecName: String = {
+            switch obsCodecType {
+            case 1: return "H264"
+            case 2: return "VC1"
+            default: return obsCodecType > 0 ? "C\(obsCodecType)" : ""
+            }
+        }()
+        let idrPart: String = {
+            if obsEncFrames == 0 && obsKeyframes == 0 { return "" }
+            let kb = obsLastKeyBytes > 0 ? " \(obsLastKeyBytes / 1024)KB" : ""
+            let cn = codecName.isEmpty ? "" : " \(codecName)"
+            return " · I:\(obsKeyframes)/\(obsEncFrames)\(cn)\(kb)"
+        }()
+
         let pushPart: String = (lastRC != 0)
             ? "推:\(pushed)(错\(lastRC))"
             : "推:\(pushed)(亮\(nonBlack))"
@@ -1164,7 +1185,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         let encPart = "编:\(encDim)\(encFPS)f \(encKbps)k"
         let sentPart = "发:\(sentFPS)f \(sentKbps)k"
         let statePart = (sendLabel != "未发首帧") ? sendLabel : pubLabel
-        let text = "\(pushPart) · \(encPart) · \(sentPart) · \(statePart)"
+        let text = "\(pushPart) · \(encPart)\(idrPart) · \(sentPart) · \(statePart)"
         let sending = (sentKbps > 0 || sentFPS > 0 || sendLabel == "已发首帧")
         return (text, sending)
     }
@@ -1198,7 +1219,10 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         screenTelemetryTimer = nil
     }
 
-    func startHeyboxScreenPublish(quality: HeyboxShareQuality, includeAudio: Bool) throws -> (publishID: UInt64, audioEnabled: Bool) {
+    func startHeyboxScreenPublish(quality: HeyboxShareQuality,
+                                  includeAudio: Bool,
+                                  keyFrameIntervalMs: Int32 = 0,
+                                  contentCategory: Int32 = 1) throws -> (publishID: UInt64, audioEnabled: Bool) {
         guard activeProvider == .volc, let engine, let room else {
             throw VoiceError("仅黑盒语音频道支持本地屏幕共享")
         }
@@ -1210,12 +1234,14 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         screenPublishRetryWork = nil
         stopTestColorBarsInternal()
         VDVolcExResetScreenVideoState()
+        _ = VDVolcExSetLocalEncodedObserver(engine, 1)
 
         // Configure kStreamIndexScreen external video source via C++ IRTCEngineEx before pushing frames;
         // without this, VolcEngineRTC keeps the screen stream on internal capture and drops pushed frames (-3).
         var audioRC: Int32 = 0
-        let srcRC = VDVolcExConfigureScreenExternal(engine, &audioRC)
+        let srcRC = VDVolcExConfigureScreenExternal(engine, contentCategory, &audioRC)
         guard srcRC == 0 else {
+            _ = VDVolcExSetLocalEncodedObserver(engine, 0)
             throw VoiceError("配置黑盒外部共享视频源失败（RTC \(srcRC)）")
         }
         let effectiveIncludeAudio = includeAudio && (audioRC == 0)
@@ -1228,9 +1254,11 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
             Int32(quality.shortEdge),
             Int32(quality.longEdge),
             Int32(quality.fps),
-            Int32(quality.maxBitrateKbps)
+            Int32(quality.maxBitrateKbps),
+            keyFrameIntervalMs
         )
         guard encRC == 0 else {
+            _ = VDVolcExSetLocalEncodedObserver(engine, 0)
             throw VoiceError("配置共享视频编码失败（RTC \(encRC)）")
         }
 
@@ -1264,6 +1292,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         lastScreenEncHeight = quality.longEdge
         lastScreenEncFPS = quality.fps
         lastScreenEncBitrate = quality.maxBitrateKbps
+        lastScreenEncKeyIntervalMs = keyFrameIntervalMs
+        lastScreenContentCategory = contentCategory
         let initialTelemetry = rebuildScreenTelemetryLocked()
         screenPublishLock.unlock()
 
@@ -1276,6 +1306,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                 activeScreenPublishID = 0
             }
             screenPublishLock.unlock()
+            _ = VDVolcExSetLocalEncodedObserver(engine, 0)
             throw VoiceError("发布黑盒屏幕共享流失败（RTC \(pubRC)）")
         }
 
@@ -1296,7 +1327,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         screenPublishLock.lock()
         if localScreenPublished && activeScreenPublishID == publishID, let activeEngine = engine {
             if lastScreenEncWidth != Int(targetW) || lastScreenEncHeight != Int(targetH) || lastScreenEncFPS != fps {
-                if VDVolcExSetScreenEncoderConfig(activeEngine, targetW, targetH, Int32(fps), Int32(quality.maxBitrateKbps)) == 0 {
+                if VDVolcExSetScreenEncoderConfig(activeEngine, targetW, targetH, Int32(fps), Int32(quality.maxBitrateKbps), lastScreenEncKeyIntervalMs) == 0 {
                     lastScreenEncWidth = Int(targetW)
                     lastScreenEncHeight = Int(targetH)
                     lastScreenEncFPS = fps
@@ -1400,8 +1431,14 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
         lastScreenEncHeight = 0
         lastScreenEncFPS = 0
         lastScreenEncBitrate = 0
+        lastScreenEncKeyIntervalMs = 0
+        lastScreenContentCategory = 1
         let activeRoom = room
+        let activeEngine = engine
         screenPublishLock.unlock()
+        if let activeEngine {
+            _ = VDVolcExSetLocalEncodedObserver(activeEngine, 0)
+        }
         VDVolcExResetScreenVideoState()
         if localScreenTelemetry != nil || localScreenSendingActive {
             localScreenTelemetry = nil
@@ -1466,7 +1503,8 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                 Int32(target.width),
                 Int32(target.height),
                 Int32(quality.fps),
-                Int32(quality.maxBitrateKbps)
+                Int32(quality.maxBitrateKbps),
+                lastScreenEncKeyIntervalMs
             )
             if encRC == 0 {
                 lastScreenEncWidth = target.width
@@ -2246,6 +2284,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
             _ = oldRoom?.leave()
             oldRoom?.destroy()
             if let oldEngine {
+                _ = VDVolcExSetLocalEncodedObserver(oldEngine, 0)
                 ByteRTCEngineEx.destroyMulti(oldEngine)
             }
         }
@@ -2259,6 +2298,7 @@ final class Media: NSObject, ByteRTCRoomDelegate, ByteRTCEngineDelegate, AgoraAu
                 _ = oldRoom?.leave()
                 oldRoom?.destroy()
                 if let oldEngine {
+                    _ = VDVolcExSetLocalEncodedObserver(oldEngine, 0)
                     ByteRTCEngineEx.destroyMulti(oldEngine)
                 }
                 continuation.resume()

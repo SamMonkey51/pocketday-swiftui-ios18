@@ -9,16 +9,31 @@ extern "C" {
 #endif
 
 /// Configures kStreamIndexScreen on a real ByteRTCEngineEx (created via createRTCEngineExMulti)
-/// to accept external I420 raw-memory screen video frames and external screen audio.
+/// to accept external I420 raw-memory video frames and external screen audio.
+/// contentCategory: 0 = kVideoContentCategoryCamera (VideoToolbox HW / full FPS), 1 = kVideoContentCategoryScreen.
 /// Returns the video-source status code and optionally writes the audio-content status code to outAudioRC.
-int VDVolcExConfigureScreenExternal(ByteRTCEngine * _Nonnull engine, int * _Nullable outAudioRC);
+int VDVolcExConfigureScreenExternal(ByteRTCEngine * _Nonnull engine,
+                                    int contentCategory,
+                                    int * _Nullable outAudioRC);
 
-/// Updates video encoder resolution, FPS, and max bitrate on kStreamIndexScreen via C++ IRTCEngineEx.
+/// Updates video encoder resolution, FPS, max bitrate, and periodic keyframe interval (ms, 0 = SDK default)
+/// on kStreamIndexScreen via C++ IRTCEngineEx.
 int VDVolcExSetScreenEncoderConfig(ByteRTCEngine * _Nonnull engine,
                                    int width,
                                    int height,
                                    int frameRate,
-                                   int maxBitrateKbps);
+                                   int maxBitrateKbps,
+                                   int keyFrameIntervalMs);
+
+/// Registers or unregisters the C++ ILocalEncodedVideoFrameObserver on IRTCEngineEx to count actual
+/// encoded frames and IDR keyframes produced by the local encoder (matching PC rtc_worker_main.cpp).
+int VDVolcExSetLocalEncodedObserver(ByteRTCEngine * _Nonnull engine, int enable);
+
+/// Reads atomic counters from the local encoded video frame observer.
+void VDVolcExGetLocalEncodedStats(uint64_t * _Nullable outEncodedFrames,
+                                  uint64_t * _Nullable outKeyframes,
+                                  int * _Nullable outCodecType,
+                                  int * _Nullable outLastKeyBytes);
 
 /// Converts a CVPixelBuffer (NV12 / I420 / BGRA) to planar I420 and pushes it via
 /// kVideoBufferTypeRawMemory to kStreamIndexScreen (matching the working desktop pipeline).

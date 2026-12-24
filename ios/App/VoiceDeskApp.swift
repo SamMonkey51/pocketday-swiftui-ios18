@@ -3352,7 +3352,7 @@ private struct SettingsTab: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(VDTheme.textPrimary)
                             Spacer()
-                            Text("v0.8.4")
+                            Text("v0.8.5")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
@@ -4483,6 +4483,18 @@ private struct VoiceStageView: View {
                             .font(.caption)
                             .foregroundStyle(VDTheme.textSecondary)
                         Spacer(minLength: 8)
+                        Button {
+                            store.cameraHardwareEncoder.toggle()
+                        } label: {
+                            Text(store.cameraHardwareEncoder ? "硬编(相机源)" : "软编(屏幕源)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(store.cameraHardwareEncoder ? VDTheme.mint : VDTheme.textSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(VDTheme.textPrimary.opacity(0.08), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.shareBusy)
                         Button {
                             Task { await store.startHeyboxTestColorBars() }
                         } label: {

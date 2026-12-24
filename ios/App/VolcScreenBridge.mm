@@ -1,6 +1,7 @@
 #import "VoiceBridge.h"
 #import <QuartzCore/QuartzCore.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <mutex>
@@ -30,6 +31,35 @@ struct CachedI420Frame {
 CachedI420Frame &ScreenFrameCache() {
     static CachedI420Frame *cache = new CachedI420Frame();
     return *cache;
+}
+
+class LocalEncodedObserver final : public bytertc::ILocalEncodedVideoFrameObserver {
+public:
+    std::atomic<uint64_t> encodedFrames{0};
+    std::atomic<uint64_t> keyframes{0};
+    std::atomic<int> lastCodecType{0};
+    std::atomic<int> lastKeyBytes{0};
+
+    void reset() {
+        encodedFrames.store(0, std::memory_order_relaxed);
+        keyframes.store(0, std::memory_order_relaxed);
+        lastCodecType.store(0, std::memory_order_relaxed);
+        lastKeyBytes.store(0, std::memory_order_relaxed);
+    }
+
+    void onLocalEncodedVideoFrame(bytertc::IVideoSource *, const bytertc::IEncodedVideoFrame &frame) override {
+        encodedFrames.fetch_add(1, std::memory_order_relaxed);
+        lastCodecType.store(static_cast<int>(frame.codecType()), std::memory_order_relaxed);
+        if (frame.pictureType() == bytertc::kVideoPictureTypeI) {
+            keyframes.fetch_add(1, std::memory_order_relaxed);
+            lastKeyBytes.store(frame.dataSize(), std::memory_order_relaxed);
+        }
+    }
+};
+
+LocalEncodedObserver &ScreenEncodedObserver() {
+    static LocalEncodedObserver *obs = new LocalEncodedObserver();
+    return *obs;
 }
 
 inline int64_t NextMonotonicSteadyUs(int64_t &lastTsUs) {
@@ -244,7 +274,9 @@ static inline bytertc::IRTCEngineEx * _Nullable VDGetNativeEngineEx(ByteRTCEngin
     return static_cast<bytertc::IRTCEngineEx *>(raw);
 }
 
-int VDVolcExConfigureScreenExternal(ByteRTCEngine * _Nonnull engine, int * _Nullable outAudioRC) {
+int VDVolcExConfigureScreenExternal(ByteRTCEngine * _Nonnull engine,
+                                    int contentCategory,
+                                    int * _Nullable outAudioRC) {
     bytertc::IRTCEngineEx *ex = VDGetNativeEngineEx(engine);
     if (!ex) {
         if (outAudioRC) *outAudioRC = -201;
@@ -253,7 +285,9 @@ int VDVolcExConfigureScreenExternal(ByteRTCEngine * _Nonnull engine, int * _Null
 
     bytertc::VideoSourceConfig srcCfg;
     srcCfg.source_type = bytertc::kVideoSourceTypeExternal;
-    srcCfg.content_category = bytertc::kVideoContentCategoryScreen;
+    srcCfg.content_category = (contentCategory == 0)
+        ? bytertc::kVideoContentCategoryCamera
+        : bytertc::kVideoContentCategoryScreen;
     int videoRC = ex->setVideoSource(bytertc::kStreamIndexScreen, srcCfg);
 
     bytertc::AudioContentTypeConfig audioCfg;
@@ -272,7 +306,8 @@ int VDVolcExSetScreenEncoderConfig(ByteRTCEngine * _Nonnull engine,
                                    int width,
                                    int height,
                                    int frameRate,
-                                   int maxBitrateKbps) {
+                                   int maxBitrateKbps,
+                                   int keyFrameIntervalMs) {
     bytertc::IRTCEngineEx *ex = VDGetNativeEngineEx(engine);
     if (!ex) {
         return -201;
@@ -289,9 +324,35 @@ int VDVolcExSetScreenEncoderConfig(ByteRTCEngine * _Nonnull engine,
     cfg.frame_rate = frameRate;
     cfg.max_bitrate = maxBitrateKbps;
     cfg.min_bitrate = 0;
-    cfg.key_frame_interval_ms = 0;
+    cfg.key_frame_interval_ms = keyFrameIntervalMs > 0 ? keyFrameIntervalMs : 0;
     cfg.encoder_preference = bytertc::VideoEncodePreference::kVideoEncodePreferenceFramerate;
     return ex->setVideoEncoderConfig(bytertc::kStreamIndexScreen, &cfg, 1);
+}
+
+int VDVolcExSetLocalEncodedObserver(ByteRTCEngine * _Nonnull engine, int enable) {
+    bytertc::IRTCEngineEx *ex = VDGetNativeEngineEx(engine);
+    if (!ex) {
+        return -201;
+    }
+    LocalEncodedObserver &obs = ScreenEncodedObserver();
+    if (enable) {
+        obs.reset();
+        return ex->registerLocalEncodedVideoFrameObserver(&obs);
+    }
+    int rc = ex->registerLocalEncodedVideoFrameObserver(nullptr);
+    obs.reset();
+    return rc;
+}
+
+void VDVolcExGetLocalEncodedStats(uint64_t * _Nullable outEncodedFrames,
+                                  uint64_t * _Nullable outKeyframes,
+                                  int * _Nullable outCodecType,
+                                  int * _Nullable outLastKeyBytes) {
+    LocalEncodedObserver &obs = ScreenEncodedObserver();
+    if (outEncodedFrames) *outEncodedFrames = obs.encodedFrames.load(std::memory_order_relaxed);
+    if (outKeyframes) *outKeyframes = obs.keyframes.load(std::memory_order_relaxed);
+    if (outCodecType) *outCodecType = obs.lastCodecType.load(std::memory_order_relaxed);
+    if (outLastKeyBytes) *outLastKeyBytes = obs.lastKeyBytes.load(std::memory_order_relaxed);
 }
 
 int VDVolcExPushScreenVideoFrame(ByteRTCEngine * _Nonnull engine,
