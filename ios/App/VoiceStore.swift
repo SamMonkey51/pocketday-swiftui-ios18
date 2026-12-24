@@ -158,9 +158,6 @@ final class VoiceStore: ObservableObject {
     @Published var cameraMirrored: Bool = UserDefaults.standard.object(forKey: "heyboxCameraMirrored") as? Bool ?? false {
         didSet { UserDefaults.standard.set(cameraMirrored, forKey: "heyboxCameraMirrored") }
     }
-    @Published var cameraHardwareEncoder: Bool = UserDefaults.standard.object(forKey: "heyboxCameraHardwareEncoder") as? Bool ?? false {
-        didSet { UserDefaults.standard.set(cameraHardwareEncoder, forKey: "heyboxCameraHardwareEncoder") }
-    }
     @Published private(set) var cameraTorchAvailable = false
     @Published private(set) var cameraTorchOn = false
     @Published var cameraOrientationMode: CameraOrientationMode = {
@@ -172,7 +169,6 @@ final class VoiceStore: ObservableObject {
     @Published private(set) var sharePausedReason: String?
     @Published private(set) var shareResolutionText: String?
     @Published private(set) var shareBusy = false
-    @Published private(set) var isTestColorBarActive = false
     @Published var showBroadcastSheet = false
     @Published var pendingStealthShareKind: LocalShareMode?
 
@@ -2303,15 +2299,14 @@ final class VoiceStore: ObservableObject {
             guard let cred = credentials else {
                 throw VoiceError("当前频道凭据缺失，无法切换为可见推流")
             }
-            let wasMuted = muted
-            let wasMic = mic
-            try await media.reconnectVolcVisibly(cred)
+            try await media.reconnectVolcVisibly(cred, shouldContinue: stillValid)
             guard stillValid() else { throw CancellationError() }
             invisible = false
-            if wasMuted {
+            // Apply current user intent (rather than pre-await snapshots) so toggling mute/mic during reconnect is respected.
+            if muted {
                 try? media.setMuted(true)
             }
-            if wasMic {
+            if mic {
                 if (try? media.microphone(true)) == nil {
                     mic = false
                 }
@@ -2469,8 +2464,6 @@ final class VoiceStore: ObservableObject {
                 let (publishID, _) = try media.startHeyboxScreenPublish(
                     quality: shareQuality,
                     includeAudio: false,
-                    keyFrameIntervalMs: cameraHardwareEncoder ? 2000 : 0,
-                    contentCategory: cameraHardwareEncoder ? 0 : 1,
                     initialWidth: finalW,
                     initialHeight: finalH
                 )
@@ -2488,7 +2481,6 @@ final class VoiceStore: ObservableObject {
 
                 cameraTorchAvailable = hasTorch
                 cameraTorchOn = false
-                isTestColorBarActive = false
                 shareLifetimeID &+= 1
                 localShareMode = .camera
                 sharePausedReason = nil
@@ -2522,69 +2514,6 @@ final class VoiceStore: ObservableObject {
                 cameraCapturer.stop()
                 error = err.localizedDescription
             }
-        } catch {
-            if !(error is CancellationError) {
-                self.error = error.localizedDescription
-            }
-        }
-    }
-
-    func startHeyboxTestColorBars() async {
-        guard phase == .listening, joinedPlatform == .xhh, !shareBusy, let connID = connectionID else { return }
-        let accountUID = currentUserID
-        shareOpID &+= 1
-        let opID = shareOpID
-        shareBusy = true
-        defer { if self.shareOpID == opID { self.shareBusy = false } }
-
-        broadcastAuthorization = nil
-        broadcastServer.stopListening()
-        if localShareMode != .none {
-            await stopHeyboxLocalShare(stopExtension: true)
-            guard phase == .listening, connectionID == connID, currentUserID == accountUID, self.shareOpID == opID else { return }
-        }
-
-        do {
-            var forceVisibleReconnect = false
-            if !signalingInChannel {
-                forceVisibleReconnect = try await ensureHeyboxSignalingForShare(
-                    expectedConnID: connID,
-                    expectedUserID: accountUID,
-                    expectedOpID: opID
-                )
-            }
-            guard phase == .listening, connectionID == connID, currentUserID == accountUID, self.shareOpID == opID else { return }
-            try await ensureHeyboxVisibleRTCForShare(
-                expectedConnID: connID,
-                expectedUserID: accountUID,
-                expectedOpID: opID,
-                forceReconnect: forceVisibleReconnect
-            )
-            let (publishID, _) = try media.startHeyboxScreenPublish(
-                quality: shareQuality,
-                includeAudio: false,
-                keyFrameIntervalMs: 0,
-                contentCategory: 1,
-                initialWidth: 1920,
-                initialHeight: 1080,
-                fpsOverride: 15,
-                maxBitrateOverride: 3500
-            )
-            media.startTestColorBars(width: 1920, height: 1080, fps: 15, publishID: publishID)
-
-            shareConfigLock.lock()
-            activeShareGeneration &+= 1
-            activeShareSource = .screen
-            activeMediaPublishID = publishID
-            shareConfigLock.unlock()
-
-            shareLifetimeID &+= 1
-            isTestColorBarActive = true
-            localShareMode = .screen
-            sharePausedReason = nil
-            shareResolutionText = "彩条 1920×1080 · 15fps"
-            notice = "已开始 Win同参 I420 彩条推流"
-            scheduleHeyboxScreenShareAnnounce(connID: connID, lifetimeID: shareLifetimeID)
         } catch {
             if !(error is CancellationError) {
                 self.error = error.localizedDescription
@@ -2643,7 +2572,6 @@ final class VoiceStore: ObservableObject {
         media.stopHeyboxScreenPublish()
 
         localShareMode = .none
-        isTestColorBarActive = false
         cameraTorchAvailable = false
         cameraTorchOn = false
         sharePausedReason = nil
@@ -2691,7 +2619,6 @@ final class VoiceStore: ObservableObject {
         media.stopHeyboxScreenPublish()
 
         localShareMode = .none
-        isTestColorBarActive = false
         cameraTorchAvailable = false
         cameraTorchOn = false
         sharePausedReason = nil

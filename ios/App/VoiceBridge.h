@@ -132,9 +132,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (int32_t)pushScreenPixelBuffer:(CVPixelBufferRef)pixelBuffer
                  rotationDegrees:(int32_t)rotationDegrees
                      outNonBlack:(nullable int32_t *)outNonBlack;
-- (int32_t)pushScreenColorBarWidth:(int32_t)width
-                            height:(int32_t)height
-                        frameIndex:(int32_t)frameIndex;
 - (int32_t)pushScreenAudioPCM:(NSData *)pcmData;
 
 - (void)resetScreenVideoState;

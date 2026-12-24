@@ -878,6 +878,7 @@ void VolcCppRoomHandler::onUserLeave(const char *uid, bytertc::UserOfflineReason
     cfg.enable_vad = enableVad ? true : false;
     cfg.smooth = smooth;
     cfg.local_main_report_mode = bytertc::kAudioReportModeNormal;
+    cfg.audio_report_mode = bytertc::kAudioPropertiesModeMicrophone;
     return core->engine->enableAudioPropertiesReport(cfg);
 }
 
@@ -1053,66 +1054,6 @@ void VolcCppRoomHandler::onUserLeave(const char *uid, bytertc::UserOfflineReason
     return PushCachedI420Locked(core->engine, core->frameCache);
 }
 
-- (int32_t)pushScreenColorBarWidth:(int32_t)width
-                            height:(int32_t)height
-                        frameIndex:(int32_t)frameIndex {
-    auto core = _core;
-    if (!core || core->closed.load(std::memory_order_acquire)) return -201;
-    const int evenW = width & ~1;
-    const int evenH = height & ~1;
-    if (evenW < 16 || evenH < 16 || evenW > 4096 || evenH > 4096) return -2;
-
-    static const uint8_t kBarY[8] = { 235, 210, 170, 145, 106,  81,  41,  64 };
-    static const uint8_t kBarU[8] = { 128,  16, 166,  54, 202,  90, 240, 128 };
-    static const uint8_t kBarV[8] = { 128, 146,  16,  34, 222, 240, 110, 128 };
-
-    std::lock_guard<std::mutex> flk(core->frameCache.mu);
-    const size_t yArea = static_cast<size_t>(evenW) * static_cast<size_t>(evenH);
-    const int halfW = evenW / 2;
-    const int halfH = evenH / 2;
-    const size_t uvArea = static_cast<size_t>(halfW) * static_cast<size_t>(halfH);
-    core->frameCache.data.resize(yArea + uvArea * 2);
-    uint8_t *yDst = core->frameCache.data.data();
-    uint8_t *uDst = yDst + yArea;
-    uint8_t *vDst = uDst + uvArea;
-
-    const int bandY = (frameIndex * 12) % evenH;
-    const int bandH = std::max(16, evenH / 16);
-    for (int row = 0; row < evenH; ++row) {
-        uint8_t *yRow = yDst + static_cast<size_t>(row) * evenW;
-        if (row >= bandY && row < bandY + bandH) {
-            std::memset(yRow, 235, static_cast<size_t>(evenW));
-        } else {
-            for (int col = 0; col < evenW; ++col) {
-                int bar = std::min(7, (col * 8) / evenW);
-                yRow[col] = kBarY[bar];
-            }
-        }
-    }
-    for (int row = 0; row < halfH; ++row) {
-        uint8_t *uRow = uDst + static_cast<size_t>(row) * halfW;
-        uint8_t *vRow = vDst + static_cast<size_t>(row) * halfW;
-        const int fullRow = row * 2;
-        if (fullRow >= bandY && fullRow < bandY + bandH) {
-            std::memset(uRow, 128, static_cast<size_t>(halfW));
-            std::memset(vRow, 128, static_cast<size_t>(halfW));
-        } else {
-            for (int col = 0; col < halfW; ++col) {
-                int bar = std::min(7, (col * 8) / halfW);
-                uRow[col] = kBarU[bar];
-                vRow[col] = kBarV[bar];
-            }
-        }
-    }
-    core->frameCache.width = evenW;
-    core->frameCache.height = evenH;
-    core->frameCache.rotation = bytertc::kVideoRotation0;
-
-    std::lock_guard<std::mutex> lk(core->opMu);
-    if (!core->engine) return -201;
-    return PushCachedI420Locked(core->engine, core->frameCache);
-}
-
 - (int32_t)pushScreenAudioPCM:(NSData *)pcmData {
     auto core = _core;
     if (!core || core->closed.load(std::memory_order_acquire) || !pcmData.length) return -2;
@@ -1124,7 +1065,7 @@ void VolcCppRoomHandler::onUserLeave(const char *uid, bytertc::UserOfflineReason
     builder.channel = bytertc::kAudioChannelStereo;
     builder.data = const_cast<uint8_t *>(static_cast<const uint8_t *>(pcmData.bytes));
     builder.data_size = static_cast<int64_t>(pcmData.length);
-    builder.deep_copy = false;
+    builder.deep_copy = true;
     bytertc::IAudioFrame *frame = bytertc::buildAudioFrame(builder);
     if (!frame) return -1;
     const int rc = core->engine->pushScreenAudioFrame(frame);

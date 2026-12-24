@@ -4478,36 +4478,9 @@ private struct VoiceStageView: View {
                         .disabled(store.shareBusy)
                     }
 
-                    HStack {
-                        Text("支持前后摄像头与系统录屏共享，横竖屏切换时自动适配输出画面方向。")
-                            .font(.caption)
-                            .foregroundStyle(VDTheme.textSecondary)
-                        Spacer(minLength: 8)
-                        Button {
-                            store.cameraHardwareEncoder.toggle()
-                        } label: {
-                            Text(store.cameraHardwareEncoder ? "硬编(相机源)" : "软编(屏幕源)")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(store.cameraHardwareEncoder ? VDTheme.mint : VDTheme.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(VDTheme.textPrimary.opacity(0.08), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(store.shareBusy)
-                        Button {
-                            Task { await store.startHeyboxTestColorBars() }
-                        } label: {
-                            Text("彩条测试")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(VDTheme.accent)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(VDTheme.accentSoft, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(store.shareBusy)
-                    }
+                    Text("支持前后摄像头与系统录屏共享，横竖屏切换时自动适配输出画面方向。")
+                        .font(.caption)
+                        .foregroundStyle(VDTheme.textSecondary)
 
                 case .camera:
                     ZStack(alignment: .bottomTrailing) {
@@ -4630,23 +4603,21 @@ private struct VoiceStageView: View {
                                 .foregroundStyle(VDTheme.mint)
                         }
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(store.isTestColorBarActive ? "正在推送 I420 彩条诊断流" : "正在共享系统屏幕")
+                            Text("正在共享系统屏幕")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(VDTheme.textPrimary)
-                            Text(store.isTestColorBarActive ? "绕过相机与录屏直接向黑盒 RTC 推送动态彩条，用于快速排查推流链路" : "切到游戏或其他应用并旋转横竖屏时会自动适配方向")
+                            Text("切到游戏或其他应用并旋转横竖屏时会自动适配方向")
                                 .font(.caption)
                                 .foregroundStyle(VDTheme.textSecondary)
                         }
                         Spacer()
                     }
 
-                    if !store.isTestColorBarActive {
-                        Toggle("共享应用声音", isOn: Binding(
-                            get: { store.shareAudioEnabled },
-                            set: { store.setShareAudioEnabled($0) }
-                        ))
-                        .font(.subheadline)
-                    }
+                    Toggle("共享应用声音", isOn: Binding(
+                        get: { store.shareAudioEnabled },
+                        set: { store.setShareAudioEnabled($0) }
+                    ))
+                    .font(.subheadline)
 
                     HStack(spacing: 10) {
                         Menu {

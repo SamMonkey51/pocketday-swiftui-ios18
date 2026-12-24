@@ -344,8 +344,6 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
     private var screenPublishRetryCount = 0
     private var screenPublishRetryWork: DispatchWorkItem?
     private var screenTelemetryTimer: DispatchSourceTimer?
-    private var testColorBarTimer: DispatchSourceTimer?
-    private var testColorBarFrameIndex: Int32 = 0
     private var lastScreenEncWidth = 0
     private var lastScreenEncHeight = 0
     private var lastScreenEncFPS = 0
@@ -894,6 +892,7 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
 
     // MARK: - Connect / Disconnect
 
+    @MainActor
     func connect(_ c: Credentials, invisible: Bool) throws {
         if volcClient != nil || agoraEngine != nil || trtcCloud != nil {
             disconnect()
@@ -1052,24 +1051,42 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
     }
 
     @MainActor
-    func reconnectVolcVisibly(_ c: Credentials) async throws {
+    func reconnectVolcVisibly(_ c: Credentials, shouldContinue: @MainActor () -> Bool = { true }) async throws {
         await disconnectAsync()
-        sessionToken = UUID()
+        guard shouldContinue() else { throw CancellationError() }
+        let reconnectSession = UUID()
+        sessionToken = reconnectSession
         isMutedPlayback = false
         surface.backgroundColor = .black
         activeProvider = .volc
         try connectVolc(c, invisible: false)
         let waiterID = UUID()
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let timer = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                if let idx = self.volcJoinWaiters.firstIndex(where: { $0.id == waiterID }) {
-                    let entry = self.volcJoinWaiters.remove(at: idx)
-                    entry.cont.resume(throwing: VoiceError("可见模式重连 RTC 超时"))
+        do {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let timer = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    if let idx = self.volcJoinWaiters.firstIndex(where: { $0.id == waiterID }) {
+                        let entry = self.volcJoinWaiters.remove(at: idx)
+                        entry.cont.resume(throwing: VoiceError("可见模式重连 RTC 超时"))
+                    }
                 }
+                self.volcJoinWaiters.append((id: waiterID, cont: cont, timer: timer))
+                DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: timer)
             }
-            self.volcJoinWaiters.append((id: waiterID, cont: cont, timer: timer))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: timer)
+        } catch {
+            if !shouldContinue() {
+                if self.sessionToken == reconnectSession {
+                    await disconnectAsync()
+                }
+                throw CancellationError()
+            }
+            throw error
+        }
+        if !shouldContinue() {
+            if self.sessionToken == reconnectSession {
+                await disconnectAsync()
+            }
+            throw CancellationError()
         }
     }
 
@@ -1114,54 +1131,23 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
 
     private func rebuildScreenTelemetryLocked() -> (text: String, sending: Bool) {
         let pushed = screenPushedFrameCount
-        let nonBlack = screenNonBlackFrameCount
         let lastRC = screenLastPushRC
         let pubLabel = screenPublishStateLabel
         let sendLabel = screenSendStateLabel
         let encW = screenEncW
         let encH = screenEncH
-        let encFPS = screenEncFPS
-        let encKbps = screenEncKbps
         let sentFPS = screenSentFPS
         let sentKbps = screenSentKbps
 
-        var obsEncFrames: UInt64 = 0
-        var obsKeyframes: UInt64 = 0
-        var obsCodecType: Int32 = 0
-        var obsLastKeyBytes: Int32 = 0
-        var headBuf = [CChar](repeating: 0, count: 17)
-        volcClient?.getLocalEncodedFrames(
-            &obsEncFrames,
-            keyframes: &obsKeyframes,
-            codecType: &obsCodecType,
-            lastKeyBytes: &obsLastKeyBytes,
-            keyHeadHex: &headBuf,
-            capacity: Int32(headBuf.count)
-        )
-        let headHex = String(cString: headBuf)
-        let codecName: String = {
-            switch obsCodecType {
-            case 1: return "H264"
-            case 2: return "VC1"
-            default: return obsCodecType > 0 ? "C\(obsCodecType)" : ""
-            }
-        }()
-        let idrPart: String = {
-            if obsEncFrames == 0 && obsKeyframes == 0 { return "" }
-            let kb = obsLastKeyBytes > 0 ? " \(obsLastKeyBytes / 1024)KB" : ""
-            let cn = codecName.isEmpty ? "" : " \(codecName)"
-            let hx = headHex.isEmpty ? "" : " \(headHex)"
-            return " · I:\(obsKeyframes)/\(obsEncFrames)\(cn)\(kb)\(hx)"
-        }()
-
-        let pushPart: String = (lastRC != 0)
-            ? "推:\(pushed)(错\(lastRC))"
-            : "推:\(pushed)(亮\(nonBlack))"
-        let encDim = (encW > 0 && encH > 0) ? "\(encW)×\(encH) " : ""
-        let encPart = "编:\(encDim)\(encFPS)f \(encKbps)k"
-        let sentPart = "发:\(sentFPS)f \(sentKbps)k"
         let statePart = (sendLabel != "未发首帧") ? sendLabel : pubLabel
-        let text = "\(pushPart) · \(encPart)\(idrPart) · \(sentPart) · \(statePart)"
+        let text: String
+        if lastRC != 0 {
+            text = "推流异常（RTC \(lastRC)） · \(statePart)"
+        } else if encW > 0 && encH > 0 {
+            text = "\(encW)×\(encH) · \(sentFPS)fps · \(sentKbps)kbps · \(statePart)"
+        } else {
+            text = "\(statePart) · 已推送 \(pushed) 帧"
+        }
         let sending = (sentKbps > 0 || sentFPS > 0 || sendLabel == "已发首帧")
         return (text, sending)
     }
@@ -1209,7 +1195,6 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
 
         screenPublishRetryWork?.cancel()
         screenPublishRetryWork = nil
-        stopTestColorBarsInternal()
         client.resetScreenVideoState()
         client.resetLocalEncodedStats()
 
@@ -1299,46 +1284,6 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
         return (pubID, effectiveIncludeAudio)
     }
 
-    func startTestColorBars(width: Int = 1920, height: Int = 1080, fps: Int = 15, publishID: UInt64) {
-        stopTestColorBarsInternal()
-        let targetW = Int32(width & ~1)
-        let targetH = Int32(height & ~1)
-        let effectiveFPS = max(10, min(fps, 30))
-        testColorBarFrameIndex = 0
-
-        let intervalMs = max(16, 1000 / effectiveFPS)
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
-        timer.schedule(deadline: .now(), repeating: .milliseconds(intervalMs))
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.screenPublishLock.lock()
-            guard self.localScreenPublished,
-                  self.activeScreenPublishID == publishID,
-                  self.activeProvider == .volc,
-                  let activeClient = self.volcClient else {
-                self.screenPublishLock.unlock()
-                return
-            }
-            let idx = self.testColorBarFrameIndex
-            self.testColorBarFrameIndex &+= 1
-            let rc = activeClient.pushScreenColorBarWidth(targetW, height: targetH, frameIndex: idx)
-            self.screenLastPushRC = rc
-            if rc == 0 {
-                self.screenPushFailureStreak = 0
-                self.screenPushedFrameCount &+= 1
-                self.screenNonBlackFrameCount &+= 1
-            }
-            self.screenPublishLock.unlock()
-        }
-        testColorBarTimer = timer
-        timer.resume()
-    }
-
-    private func stopTestColorBarsInternal() {
-        testColorBarTimer?.cancel()
-        testColorBarTimer = nil
-    }
-
     @discardableResult
     func updateHeyboxScreenAudioPublish(_ includeAudio: Bool) -> Bool {
         guard activeProvider == .volc, let client = volcClient else { return false }
@@ -1366,7 +1311,6 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
     func stopHeyboxScreenPublish() {
         screenPublishRetryWork?.cancel()
         screenPublishRetryWork = nil
-        stopTestColorBarsInternal()
         stopScreenTelemetryTimer()
         screenPublishLock.lock()
         let wasPublished = localScreenPublished || localScreenAudioPublished
@@ -2119,6 +2063,7 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
         micMeterLock.unlock()
     }
 
+    @MainActor
     private func detachAllAndExtractVolcTeardown() -> VDVolcCppClient? {
         sessionToken = UUID()
         cancelVideoTimers()
@@ -2200,6 +2145,7 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
         return oldClient
     }
 
+    @MainActor
     func disconnect() {
         let oldClient = detachAllAndExtractVolcTeardown()
         guard let oldClient else { return }
@@ -2208,6 +2154,7 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
         }
     }
 
+    @MainActor
     func disconnectAsync() async {
         let oldClient = detachAllAndExtractVolcTeardown()
         guard let oldClient else { return }
