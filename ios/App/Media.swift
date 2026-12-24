@@ -922,8 +922,8 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
         volcUserVisible = !invisible
         volcAudioPropsConfigured = false
         var status: Int32 = 0
-        guard let created = VDVolcCppClient.client(
-            withAppID: c.app_id,
+        guard let created = VDVolcCppClient(
+            appID: c.app_id,
             roomID: c.channel_id,
             userID: c.user_id,
             token: c.token,
