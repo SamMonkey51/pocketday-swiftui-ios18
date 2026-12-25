@@ -168,6 +168,19 @@ struct DeviceTokenResult: Decodable, Sendable {
     let x_xhh_tokenid: String
 }
 
+struct CookieRenewResult: Decodable, Sendable {
+    let cookie: String
+    let user_id: String
+    let nickname: String?
+    let avatar: String?
+}
+
+struct OopzSignatureRotation: Decodable, Sendable {
+    let uid: String
+    let old_signature: String
+    let new_signature: String
+}
+
 struct QRLoginInfo: Decodable, Sendable {
     let qr: String
     let url: String
@@ -197,12 +210,34 @@ struct AccountProfile: Codable, Sendable, Equatable {
 
 struct OopzAuthRecord: Codable, Sendable, Equatable {
     let uid: String
-    let signature: String
+    var signature: String
     var nickname: String
     var avatar: String?
     var common_id: String?
     var stealth: Bool
     var device_id: String
+    var signature_near_expired: Int64?
+    var saved_at: Int64?
+
+    init(uid: String,
+         signature: String,
+         nickname: String,
+         avatar: String?,
+         common_id: String?,
+         stealth: Bool,
+         device_id: String,
+         signature_near_expired: Int64? = nil,
+         saved_at: Int64? = nil) {
+        self.uid = uid
+        self.signature = signature
+        self.nickname = nickname
+        self.avatar = avatar
+        self.common_id = common_id
+        self.stealth = stealth
+        self.device_id = device_id
+        self.signature_near_expired = signature_near_expired
+        self.saved_at = saved_at
+    }
 
     var displayName: String {
         nickname.isEmpty ? "Oopz 用户" : nickname
@@ -218,6 +253,7 @@ struct OopzLoginResult: Decodable, Sendable {
     let logged_in: Bool
     let uid: String
     let signature: String
+    let signature_near_expired: Int64?
     let nickname: String?
     let avatar: String?
     let common_id: String?
@@ -238,6 +274,7 @@ struct OopzQRStatusResult: Decodable, Sendable {
     let cancelled: Bool
     let uid: String?
     let signature: String?
+    let signature_near_expired: Int64?
     let nickname: String?
     let avatar: String?
     let common_id: String?
@@ -617,9 +654,12 @@ enum Signal {
         var frame_rate: Int64? = nil
     }
 
+    @MainActor static var onOopzSignatureRotated: (@MainActor (OopzSignatureRotation) -> Void)?
+
     private struct Reply<T: Decodable>: Decodable {
         let data: T?
         let error: String?
+        let oopz_rotated_signature: OopzSignatureRotation?
     }
 
     private static func call<T: Decodable & Sendable>(_ input: Request, as type: T.Type, priority: TaskPriority = .userInitiated) async throws -> T? {
@@ -633,6 +673,11 @@ enum Signal {
             let response = Data(bytes: pointer, count: strlen(pointer))
             let reply = try JSONDecoder().decode(Reply<T>.self, from: response)
             if let error = reply.error { throw VoiceError(error) }
+            if let rotated = reply.oopz_rotated_signature {
+                Task { @MainActor in
+                    Self.onOopzSignatureRotated?(rotated)
+                }
+            }
             return reply.data
         }.value
     }
@@ -767,6 +812,17 @@ enum Signal {
         return value
     }
 
+    static func renewHeyboxCookie(cookie: String) async throws -> CookieRenewResult {
+        guard let value = try await call(
+            Request(action: "login_renew", cookie: cookie),
+            as: CookieRenewResult.self,
+            priority: .utility
+        ) else {
+            throw VoiceError("续期小黑盒凭据无响应")
+        }
+        return value
+    }
+
     static func join(room: String, channel: String, cookie: String, rtcOnly: Bool = false) async throws -> Credentials {
         guard let value = try await call(
             Request(action: "join", cookie: cookie, room: room, channel: channel, rtc_only: rtcOnly),
@@ -836,6 +892,15 @@ enum Signal {
             Request(action: "oopz_password_login", phone_code: phoneCode, phone_num: phoneNum, password: password, device_id: deviceID),
             as: OopzLoginResult.self
         ) else { throw VoiceError("Oopz 密码登录无响应") }
+        return value
+    }
+
+    static func oopzAutoLogin(auth: OopzAuthRecord) async throws -> OopzLoginResult {
+        guard let value = try await call(
+            Request(action: "oopz_auto_login", uid: auth.uid, signature: auth.signature, device_id: auth.device_id),
+            as: OopzLoginResult.self,
+            priority: .utility
+        ) else { throw VoiceError("续期 Oopz 凭据无响应") }
         return value
     }
 

@@ -216,3 +216,85 @@ func TestOopzFlowEndToEnd(t *testing.T) {
 		t.Fatalf("recall chat failed: %v", err)
 	}
 }
+
+func TestOopzAutoLoginAndPassiveSignatureRotation(t *testing.T) {
+	mode := "ok"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/client/v1/login/v1/autoLogin":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["loginType"] != "SIGNATURE" || body["auto"] != true {
+				t.Errorf("unexpected autoLogin body: %+v", body)
+			}
+			// Simulate server also sending oopz-signature header; autoLogin must suppress double-rotation.
+			w.Header().Set("oopz-signature", "sig-header-ignored")
+			switch mode {
+			case "ok":
+				_, _ = w.Write([]byte(`{"code":"0","data":{"uid":"oopz-u1","signature":"sig-renewed-2027","signatureNearExpired":1800000000000,"nickname":"RenewedOopz"}}`))
+			case "uid_mismatch":
+				_, _ = w.Write([]byte(`{"code":"0","data":{"uid":"oopz-other","signature":"sig-bad"}}`))
+			}
+		case "/trs/subscribe/v1/list":
+			w.Header().Set("oopz-signature", "sig-rotated-passive-99")
+			_, _ = w.Write([]byte(`{"code":"0","data":{"areas":[{"areaId":"area-1","name":"开黑域"}]}}`))
+		case "/client/v1/person/v1/personInfos":
+			_, _ = w.Write([]byte(`{"code":"0","data":{"persons":[{"uid":"oopz-u1","userCommonId":"90001","name":"RenewedOopz","avatar":"https://cdn.oopz.cn/u1.png"}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	prevBase := oopzGatewayBase
+	oopzGatewayBase = srv.URL
+	oopzSignMethod.Store(0)
+	defer func() {
+		oopzGatewayBase = prevBase
+		oopzSignMethod.Store(0)
+	}()
+
+	// 1. autoLogin renews signature, converts ms->s signatureNearExpired, keeps Stealth nil when omitted, suppresses rotation sink
+	data, rot, err := mobileCallWithMeta(mobileRequest{
+		Action:    "oopz_auto_login",
+		UID:       "oopz-u1",
+		Signature: "sig-old-1",
+		DeviceID:  "dev-1",
+	})
+	if err != nil {
+		t.Fatalf("oopz_auto_login failed: %v", err)
+	}
+	if rot != nil {
+		t.Fatalf("expected autoLogin to suppress passive rotation sink, got %+v", rot)
+	}
+	res, ok := data.(oopzLoginResult)
+	if !ok || res.UID != "oopz-u1" || res.Signature != "sig-renewed-2027" || res.SignatureNearExpired != 1800000000 || res.Stealth != nil {
+		t.Fatalf("unexpected autoLogin result: %+v", res)
+	}
+
+	// 2. Rejects mismatched UID on autoLogin
+	mode = "uid_mismatch"
+	if _, _, err := mobileCallWithMeta(mobileRequest{
+		Action:    "oopz_auto_login",
+		UID:       "oopz-u1",
+		Signature: "sig-old-1",
+		DeviceID:  "dev-1",
+	}); err == nil {
+		t.Fatalf("expected autoLogin UID mismatch error")
+	}
+
+	// 3. Normal Oopz request captures passive oopz-signature header rotation
+	_, rot2, err := mobileCallWithMeta(mobileRequest{
+		Action:    "oopz_areas",
+		UID:       "oopz-u1",
+		Signature: "sig-renewed-2027",
+		DeviceID:  "dev-1",
+	})
+	if err != nil {
+		t.Fatalf("oopz_areas failed: %v", err)
+	}
+	if rot2 == nil || rot2.UID != "oopz-u1" || rot2.OldSignature != "sig-renewed-2027" || rot2.NewSignature != "sig-rotated-passive-99" {
+		t.Fatalf("expected passive rotation captured, got %+v", rot2)
+	}
+}

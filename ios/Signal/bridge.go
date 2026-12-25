@@ -18,10 +18,13 @@ func VDVoiceCall(request *C.char) *C.char {
 	reply := map[string]any{}
 	if err := json.Unmarshal([]byte(C.GoString(request)), &req); err != nil {
 		reply["error"] = "请求格式错误"
-	} else if data, err := mobileCall(req); err != nil {
+	} else if data, rotated, err := mobileCallWithMeta(req); err != nil {
 		reply["error"] = safeSessionError(err)
 	} else {
 		reply["data"] = data
+		if rotated != nil {
+			reply["oopz_rotated_signature"] = rotated
+		}
 	}
 	encoded, err := json.Marshal(reply)
 	if err != nil {

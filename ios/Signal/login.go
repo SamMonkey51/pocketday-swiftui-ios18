@@ -72,6 +72,13 @@ type deviceTokenResult struct {
 	TokenID string `json:"x_xhh_tokenid"`
 }
 
+type cookieRenewResult struct {
+	Cookie   string `json:"cookie"`
+	UserID   string `json:"user_id"`
+	Nickname string `json:"nickname,omitempty"`
+	Avatar   string `json:"avatar,omitempty"`
+}
+
 type loginQRResult struct {
 	QR     string `json:"qr"`
 	URL    string `json:"url"`
@@ -947,6 +954,249 @@ func pollLoginQR(ctx context.Context, qr, xhhTokenID, cookieHint string) (loginQ
 		}
 	}
 	return out, nil
+}
+
+func hasSetCookieMaxAgeZero(hdr string) bool {
+	semi := strings.IndexByte(hdr, ';')
+	for semi >= 0 {
+		rest := hdr[semi+1:]
+		next := strings.IndexByte(rest, ';')
+		attr := rest
+		if next >= 0 {
+			attr = rest[:next]
+			semi += 1 + next
+		} else {
+			semi = -1
+		}
+		eq := strings.IndexByte(attr, '=')
+		if eq < 0 {
+			continue
+		}
+		k := strings.TrimSpace(attr[:eq])
+		if !strings.EqualFold(k, "max-age") {
+			continue
+		}
+		v := strings.TrimSpace(attr[eq+1:])
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n <= 0 {
+			return true
+		}
+		if strings.HasPrefix(v, "-") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSafeCookieTokenChars(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c >= 0x7F || c == ';' || c == ',' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseCookieHeaderMap(cookie string) map[string]string {
+	out := make(map[string]string)
+	for _, part := range strings.Split(cookie, ";") {
+		eq := strings.IndexByte(part, '=')
+		if eq <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(part[:eq])
+		val := strings.TrimSpace(part[eq+1:])
+		if name != "" && val != "" {
+			out[name] = val
+		}
+	}
+	return out
+}
+
+func renewHeyboxCookie(ctx context.Context, cookie string) (cookieRenewResult, error) {
+	trimmedCookie := strings.TrimSpace(cookie)
+	if trimmedCookie == "" || len(trimmedCookie) > maxLoginCookieLen {
+		return cookieRenewResult{}, errors.New("小黑盒 Cookie 无效或过长")
+	}
+	expectedUID := strings.TrimSpace(cookieValue(trimmedCookie, "user_heybox_id"))
+	if expectedUID == "" {
+		return cookieRenewResult{}, errors.New("Cookie 缺少 user_heybox_id")
+	}
+
+	// Step 1: Exchange current authenticated cookie for a short-lived web login token.
+	const genPath = "/account/gen_token_for_web_login/"
+	q1 := commonQuery(expectedUID)
+	q1.Set("_notip", "1")
+	signQuery(genPath, q1)
+	req1, err := http.NewRequestWithContext(ctx, http.MethodGet, loginXHHBase+genPath+"?"+q1.Encode(), nil)
+	if err != nil {
+		return cookieRenewResult{}, err
+	}
+	req1.Header.Set("Accept", "application/json, text/plain, */*")
+	req1.Header.Set("Cookie", trimmedCookie)
+	req1.Header.Set("Origin", baseHTTP)
+	req1.Header.Set("Referer", baseHTTP+"/")
+	req1.Header.Set("User-Agent", userAgent)
+	resp1, err := accountHTTP.Do(req1)
+	if err != nil {
+		return cookieRenewResult{}, errors.New("连接小黑盒续期服务失败")
+	}
+	var env1 map[string]any
+	dec1 := json.NewDecoder(io.LimitReader(resp1.Body, 1<<20))
+	dec1.UseNumber()
+	decodeErr1 := dec1.Decode(&env1)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		return cookieRenewResult{}, fmt.Errorf("生成续期令牌失败 HTTP %d", resp1.StatusCode)
+	}
+	if decodeErr1 != nil {
+		return cookieRenewResult{}, errors.New("生成续期令牌响应格式无效")
+	}
+	if stringValue(env1, "status") != "ok" {
+		return cookieRenewResult{}, errors.New(safeUpstreamLoginMsg(stringValue(env1, "msg"), "当前小黑盒凭据已失效，请重新登录"))
+	}
+	webToken := strings.TrimSpace(stringValue(mapValue(env1, "result"), "token"))
+	if webToken == "" || len(webToken) > 512 || !hasSafeCookieTokenChars(webToken) {
+		return cookieRenewResult{}, errors.New("小黑盒续期令牌无效")
+	}
+
+	// Step 2: Redeem token without auth cookie to obtain fresh 30-day Set-Cookie credentials.
+	const redeemPath = "/account/web_login_with_token/"
+	q2 := commonQuery("")
+	q2.Set("token", webToken)
+	q2.Set("_notip", "1")
+	signQuery(redeemPath, q2)
+	req2, err := http.NewRequestWithContext(ctx, http.MethodGet, loginXHHBase+redeemPath+"?"+q2.Encode(), nil)
+	if err != nil {
+		return cookieRenewResult{}, err
+	}
+	req2.Header.Set("Accept", "application/json, text/plain, */*")
+	req2.Header.Set("Origin", baseHTTP)
+	req2.Header.Set("Referer", baseHTTP+"/")
+	req2.Header.Set("User-Agent", userAgent)
+	if tokID := strings.TrimSpace(cookieValue(trimmedCookie, "x_xhh_tokenid")); validXhhTokenID(tokID) {
+		req2.Header.Set("Cookie", "x_xhh_tokenid="+tokID)
+	}
+	resp2, err := accountHTTP.Do(req2)
+	if err != nil {
+		return cookieRenewResult{}, errors.New("兑换小黑盒续期凭据失败")
+	}
+	var env2 map[string]any
+	dec2 := json.NewDecoder(io.LimitReader(resp2.Body, 1<<20))
+	dec2.UseNumber()
+	decodeErr2 := dec2.Decode(&env2)
+	setCookies := resp2.Header.Values("Set-Cookie")
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		return cookieRenewResult{}, fmt.Errorf("兑换小黑盒续期凭据 HTTP %d", resp2.StatusCode)
+	}
+	if decodeErr2 != nil {
+		return cookieRenewResult{}, errors.New("小黑盒续期响应格式无效")
+	}
+	if stringValue(env2, "status") != "ok" {
+		return cookieRenewResult{}, errors.New(safeUpstreamLoginMsg(stringValue(env2, "msg"), "兑换小黑盒续期凭据失败"))
+	}
+
+	// Process Set-Cookie directives in order so deletions remove revoked cookies cleanly.
+	freshCookies := make(map[string]string)
+	deletedCookies := make(map[string]bool)
+	for _, hdr := range setCookies {
+		pair := hdr
+		if idx := strings.IndexByte(pair, ';'); idx >= 0 {
+			pair = pair[:idx]
+		}
+		eq := strings.IndexByte(pair, '=')
+		if eq <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(pair[:eq])
+		val := strings.TrimSpace(pair[eq+1:])
+		if name == "" || !hasSafeCookieTokenChars(name) {
+			continue
+		}
+		if hasSetCookieMaxAgeZero(hdr) || val == "" || strings.EqualFold(val, "deleted") {
+			delete(freshCookies, name)
+			deletedCookies[name] = true
+			continue
+		}
+		if !hasSafeCookieTokenChars(val) {
+			continue
+		}
+		delete(deletedCookies, name)
+		freshCookies[name] = val
+	}
+
+	if freshCookies["user_pkey"] == "" && freshCookies["pkey"] == "" {
+		return cookieRenewResult{}, errors.New("小黑盒续期响应未下发新的登录凭据")
+	}
+	if deletedCookies["user_heybox_id"] {
+		return cookieRenewResult{}, errors.New("小黑盒续期响应清除了账号身份")
+	}
+	if v := freshCookies["user_heybox_id"]; v != "" && v != expectedUID {
+		return cookieRenewResult{}, errors.New("小黑盒续期返回的账号 ID 不匹配")
+	}
+	if v := freshCookies["heybox_id"]; v != "" && v != expectedUID {
+		return cookieRenewResult{}, errors.New("小黑盒续期返回的账号 ID 不匹配")
+	}
+
+	res2 := mapValue(env2, "result")
+	detail2 := mapValue(res2, "account_detail")
+	bodyUID := idStringValue(detail2, "userid")
+	if bodyUID == "" {
+		bodyUID = idStringValue(detail2, "user_id")
+	}
+	if bodyUID == "" {
+		bodyUID = idStringValue(res2, "userid")
+	}
+	if bodyUID == "" {
+		bodyUID = idStringValue(res2, "user_id")
+	}
+	if bodyUID == "" {
+		bodyUID = idStringValue(res2, "heybox_id")
+	}
+	if bodyUID == "" {
+		bodyUID = idStringValue(res2, "heyboxid")
+	}
+	if bodyUID != "" && bodyUID != expectedUID {
+		return cookieRenewResult{}, errors.New("小黑盒续期返回的账号身份不匹配")
+	}
+
+	// Merge fresh Set-Cookie keys over existing cookie while preserving non-rotated keys (e.g. x_xhh_tokenid).
+	merged := parseCookieHeaderMap(trimmedCookie)
+	for delKey := range deletedCookies {
+		delete(merged, delKey)
+	}
+	for k, v := range freshCookies {
+		merged[k] = v
+	}
+	merged["user_heybox_id"] = expectedUID
+	if !deletedCookies["heybox_id"] {
+		merged["heybox_id"] = expectedUID
+	}
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+merged[k])
+	}
+	mergedCookie := strings.Join(parts, "; ")
+	if len(mergedCookie) > maxLoginCookieLen {
+		return cookieRenewResult{}, errors.New("续期后的小黑盒 Cookie 长度超出限制")
+	}
+
+	nickname, avatar := extractProfileFields(detail2, res2)
+	return cookieRenewResult{
+		Cookie:   mergedCookie,
+		UserID:   expectedUID,
+		Nickname: nickname,
+		Avatar:   avatar,
+	}, nil
 }
 
 // fetchDirectProfile queries Heybox's direct user profile API using the signed-in Cookie.

@@ -385,6 +385,102 @@ func TestHeyboxDeviceTokenFlowAndSanitization(t *testing.T) {
 	}
 }
 
+func TestRenewHeyboxCookie(t *testing.T) {
+	mode := "ok"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/account/gen_token_for_web_login/":
+			if !strings.Contains(r.Header.Get("Cookie"), "user_pkey=old_pkey") {
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "failed", "msg": "未登录"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "ok",
+				"result": map[string]any{"token": "web_login_tok_abc123"},
+			})
+		case "/account/web_login_with_token/":
+			if r.URL.Query().Get("token") != "web_login_tok_abc123" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "failed", "msg": "bad token"})
+				return
+			}
+			// Must NOT forward old auth pkey cookie during redemption, only optional x_xhh_tokenid.
+			if strings.Contains(r.Header.Get("Cookie"), "user_pkey=old_pkey") {
+				t.Errorf("redeem request unexpectedly leaked old user_pkey cookie")
+			}
+			switch mode {
+			case "ok":
+				w.Header().Add("Set-Cookie", "user_pkey=fresh_pkey_30d; Max-Age=2592000; Path=/")
+				w.Header().Add("Set-Cookie", "user_heybox_id=77701; Max-Age=2592000; Path=/")
+				w.Header().Add("Set-Cookie", "stale_key=gone; Max-Age=0; Path=/")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": "ok",
+					"result": map[string]any{
+						"account_detail": map[string]any{
+							"userid":   "77701",
+							"username": "RenewedUser",
+							"avartar":  "//cdn.max-c.com/renewed.png",
+						},
+					},
+				})
+			case "no_auth_cookie":
+				w.Header().Add("Set-Cookie", "user_heybox_id=77701; Path=/")
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "result": map[string]any{}})
+			case "uid_mismatch":
+				w.Header().Add("Set-Cookie", "user_pkey=fresh_pkey; Path=/")
+				w.Header().Add("Set-Cookie", "user_heybox_id=99999; Path=/")
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "result": map[string]any{}})
+			case "delete_uid":
+				w.Header().Add("Set-Cookie", "user_pkey=fresh_pkey; Path=/")
+				w.Header().Add("Set-Cookie", "user_heybox_id=deleted; Max-Age=0; Path=/")
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "result": map[string]any{}})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	prev := loginXHHBase
+	loginXHHBase = srv.URL
+	defer func() { loginXHHBase = prev }()
+
+	ctx := context.Background()
+	origCookie := "user_heybox_id=77701; user_pkey=old_pkey; stale_key=keep_until_deleted; x_xhh_tokenid=B_device_tok_keep_123456"
+
+	// 1. Happy path: refreshes user_pkey, deletes Max-Age=0 key, preserves x_xhh_tokenid
+	res, err := renewHeyboxCookie(ctx, origCookie)
+	if err != nil {
+		t.Fatalf("renewHeyboxCookie failed: %v", err)
+	}
+	if res.UserID != "77701" || res.Nickname != "RenewedUser" || res.Avatar != "https://cdn.max-c.com/renewed.png" {
+		t.Fatalf("unexpected renew profile: %+v", res)
+	}
+	if !strings.Contains(res.Cookie, "user_pkey=fresh_pkey_30d") ||
+		!strings.Contains(res.Cookie, "x_xhh_tokenid=B_device_tok_keep_123456") ||
+		strings.Contains(res.Cookie, "stale_key=") {
+		t.Fatalf("unexpected merged cookie: %s", res.Cookie)
+	}
+
+	// 2. Rejects missing fresh auth cookie
+	mode = "no_auth_cookie"
+	if _, err := renewHeyboxCookie(ctx, origCookie); err == nil {
+		t.Fatalf("expected error when no fresh auth cookie issued")
+	}
+
+	// 3. Rejects mismatched UID
+	mode = "uid_mismatch"
+	if _, err := renewHeyboxCookie(ctx, origCookie); err == nil {
+		t.Fatalf("expected error on UID mismatch")
+	}
+
+	// 4. Rejects explicit user_heybox_id deletion
+	mode = "delete_uid"
+	if _, err := renewHeyboxCookie(ctx, origCookie); err == nil {
+		t.Fatalf("expected error on user_heybox_id deletion")
+	}
+}
+
 func TestFetchAccountProfile(t *testing.T) {
 	directOK := true
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

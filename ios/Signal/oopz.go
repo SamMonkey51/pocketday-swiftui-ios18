@@ -106,18 +106,98 @@ type oopzQrCreateResult struct {
 	ExpireAt  int64  `json:"expire_at"`
 }
 
+type oopzSignatureRotation struct {
+	UID          string `json:"uid"`
+	OldSignature string `json:"old_signature"`
+	NewSignature string `json:"new_signature"`
+}
+
+type oopzRotationSink struct {
+	mu       sync.Mutex
+	disabled bool
+	rotated  *oopzSignatureRotation
+}
+
+type oopzRotationCtxKey struct{}
+
+func withOopzRotationSink(ctx context.Context, sink *oopzRotationSink) context.Context {
+	return context.WithValue(ctx, oopzRotationCtxKey{}, sink)
+}
+
+func withOopzRotationDisabled(ctx context.Context) context.Context {
+	return context.WithValue(ctx, oopzRotationCtxKey{}, &oopzRotationSink{disabled: true})
+}
+
+func recordOopzSignatureRotation(ctx context.Context, uid, oldSig, newSig string) {
+	sink, _ := ctx.Value(oopzRotationCtxKey{}).(*oopzRotationSink)
+	if sink == nil || sink.disabled {
+		return
+	}
+	sink.mu.Lock()
+	sink.rotated = &oopzSignatureRotation{
+		UID:          uid,
+		OldSignature: oldSig,
+		NewSignature: newSig,
+	}
+	sink.mu.Unlock()
+}
+
+func hasSafeOopzSignatureChars(s string) bool {
+	if s == "" || len(s) > 1024 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] >= 0x7F {
+			return false
+		}
+	}
+	return true
+}
+
+func oopzFirstOptionalBool(m map[string]any, keys ...string) *bool {
+	for _, k := range keys {
+		if v, ok := oopzFindCI(m, k); ok && v != nil {
+			switch x := v.(type) {
+			case bool:
+				b := x
+				return &b
+			case json.Number:
+				if n, err := x.Int64(); err == nil {
+					b := n != 0
+					return &b
+				}
+			case float64:
+				b := x != 0
+				return &b
+			case string:
+				low := strings.ToLower(strings.TrimSpace(x))
+				if low == "true" || low == "1" || low == "yes" {
+					b := true
+					return &b
+				}
+				if low == "false" || low == "0" || low == "no" {
+					b := false
+					return &b
+				}
+			}
+		}
+	}
+	return nil
+}
+
 type oopzQrStatusResult struct {
-	Status    string `json:"status"`
-	Confirmed bool   `json:"confirmed"`
-	Expired   bool   `json:"expired"`
-	Cancelled bool   `json:"cancelled"`
-	UID       string `json:"uid,omitempty"`
-	Signature string `json:"signature,omitempty"`
-	Nickname  string `json:"nickname,omitempty"`
-	Avatar    string `json:"avatar,omitempty"`
-	CommonID  string `json:"common_id,omitempty"`
-	Stealth   bool   `json:"stealth"`
-	Message   string `json:"message,omitempty"`
+	Status               string `json:"status"`
+	Confirmed            bool   `json:"confirmed"`
+	Expired              bool   `json:"expired"`
+	Cancelled            bool   `json:"cancelled"`
+	UID                  string `json:"uid,omitempty"`
+	Signature            string `json:"signature,omitempty"`
+	SignatureNearExpired int64  `json:"signature_near_expired,omitempty"`
+	Nickname             string `json:"nickname,omitempty"`
+	Avatar               string `json:"avatar,omitempty"`
+	CommonID             string `json:"common_id,omitempty"`
+	Stealth              bool   `json:"stealth"`
+	Message              string `json:"message,omitempty"`
 }
 
 type oopzSmsSendResult struct {
@@ -129,14 +209,15 @@ type oopzSmsSendResult struct {
 }
 
 type oopzLoginResult struct {
-	LoggedIn  bool   `json:"logged_in"`
-	UID       string `json:"uid"`
-	Signature string `json:"signature"`
-	Nickname  string `json:"nickname,omitempty"`
-	Avatar    string `json:"avatar,omitempty"`
-	CommonID  string `json:"common_id,omitempty"`
-	Stealth   bool   `json:"stealth"`
-	DeviceID  string `json:"device_id,omitempty"`
+	LoggedIn             bool   `json:"logged_in"`
+	UID                  string `json:"uid"`
+	Signature            string `json:"signature"`
+	SignatureNearExpired int64  `json:"signature_near_expired,omitempty"`
+	Nickname             string `json:"nickname,omitempty"`
+	Avatar               string `json:"avatar,omitempty"`
+	CommonID             string `json:"common_id,omitempty"`
+	Stealth              *bool  `json:"stealth,omitempty"`
+	DeviceID             string `json:"device_id,omitempty"`
 }
 
 type oopzPersonProfile struct {
@@ -810,6 +891,14 @@ func requestOopzAPI(ctx context.Context, method, pathAndQuery, body string, auth
 			return nil, lastStatus, code, errors.New("Oopz API error")
 		}
 
+		// Passive server-side oopz-signature header rotation (matching desktop oopz_api.cpp).
+		if auth != nil && uid != "" && sig != "" {
+			rotatedSig := strings.TrimSpace(resp.Header.Get("oopz-signature"))
+			if rotatedSig != "" && rotatedSig != sig && hasSafeOopzSignatureChars(rotatedSig) {
+				recordOopzSignatureRotation(ctx, uid, sig, rotatedSig)
+			}
+		}
+
 		if data, exists := obj["data"]; exists {
 			return data, lastStatus, code, nil
 		}
@@ -989,20 +1078,28 @@ func parseOopzLoginResult(ctx context.Context, data any, devID string) (oopzLogi
 	if commonID == "" && nested != nil {
 		commonID = oopzFirstString(nested, "userCommonId", "common_id", "commonId", "agoraUid")
 	}
-	stealth := oopzFirstBool(obj, false, "stealth", "isStealth", "invisible")
-	if !stealth && nested != nil {
-		stealth = oopzFirstBool(nested, false, "stealth", "isStealth", "invisible")
+	stealth := oopzFirstOptionalBool(obj, "stealth", "isStealth", "invisible")
+	if stealth == nil && nested != nil {
+		stealth = oopzFirstOptionalBool(nested, "stealth", "isStealth", "invisible")
+	}
+	nearExp := oopzFirstInt64(obj, 0, "signatureNearExpired", "signature_near_expired")
+	if nearExp <= 0 && nested != nil {
+		nearExp = oopzFirstInt64(nested, 0, "signatureNearExpired", "signature_near_expired")
+	}
+	if nearExp > 1000000000000 {
+		nearExp /= 1000
 	}
 
 	res := oopzLoginResult{
-		LoggedIn:  true,
-		UID:       uid,
-		Signature: sig,
-		Nickname:  nick,
-		Avatar:    avatar,
-		CommonID:  commonID,
-		Stealth:   stealth,
-		DeviceID:  devID,
+		LoggedIn:             true,
+		UID:                  uid,
+		Signature:            sig,
+		SignatureNearExpired: nearExp,
+		Nickname:             nick,
+		Avatar:               avatar,
+		CommonID:             commonID,
+		Stealth:              stealth,
+		DeviceID:             devID,
 	}
 	if res.Nickname == "" || res.Avatar == "" || res.CommonID == "" {
 		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1065,6 +1162,49 @@ func loginOopzPassword(ctx context.Context, countryCode, phone, password, device
 		return oopzLoginResult{}, errors.New(mapOopzLoginError(errCode, err.Error(), "Oopz 密码登录失败"))
 	}
 	return parseOopzLoginResult(ctx, data, devID)
+}
+
+func autoLoginOopz(ctx context.Context, auth oopzAuth) (oopzLoginResult, error) {
+	uid := strings.TrimSpace(auth.UID)
+	sig := strings.TrimSpace(auth.Signature)
+	if uid == "" || sig == "" {
+		return oopzLoginResult{}, errors.New("Oopz 凭证缺少 uid 或 signature")
+	}
+	devID := strings.TrimSpace(auth.DeviceID)
+	if devID == "" {
+		devID = oopzGenerateUUIDv4()
+	}
+	payload := map[string]any{
+		"auto":            true,
+		"loginType":       "SIGNATURE",
+		"deviceId":        devID,
+		"deviceRam":       "TBD",
+		"deviceProcessor": strconv.Itoa(max(runtime.NumCPU(), 4)),
+		"loggedIn":        devID,
+		"osEdition":       "Windows 10",
+		"osVersion":       "Windows 10",
+		"resolution":      "TBD",
+		"graphics":        "TBD",
+		"clientVersion":   defaultOopzClientVersion,
+	}
+	// Suppress passive header rotation during autoLogin so the caller commits atomically.
+	noRotCtx := withOopzRotationDisabled(ctx)
+	cleanAuth := oopzAuth{UID: uid, Signature: sig, DeviceID: devID}
+	data, _, errCode, err := requestOopzAPI(noRotCtx, http.MethodPost, "/client/v1/login/v1/autoLogin", oopzMarshalCompact(payload), &cleanAuth, devID)
+	if err != nil {
+		return oopzLoginResult{}, errors.New(mapOopzLoginError(errCode, err.Error(), "Oopz 凭据续期失败"))
+	}
+	parsed, err := parseOopzLoginResult(noRotCtx, data, devID)
+	if err != nil {
+		return oopzLoginResult{}, err
+	}
+	if parsed.UID != uid {
+		return oopzLoginResult{}, errors.New("Oopz 续期返回的账号 uid 不匹配")
+	}
+	if !hasSafeOopzSignatureChars(parsed.Signature) {
+		return oopzLoginResult{}, errors.New("Oopz 续期返回的 signature 格式无效")
+	}
+	return parsed, nil
 }
 
 func createOopzQR(ctx context.Context, deviceID string) (oopzQrCreateResult, error) {
@@ -1153,6 +1293,16 @@ func pollOopzQR(ctx context.Context, code, deviceID string) (oopzQrStatusResult,
 	out.Stealth = oopzFirstBool(obj, false, "stealth", "isStealth", "invisible")
 	if !out.Stealth && nested != nil {
 		out.Stealth = oopzFirstBool(nested, false, "stealth", "isStealth", "invisible")
+	}
+	nearExp := oopzFirstInt64(obj, 0, "signatureNearExpired", "signature_near_expired")
+	if nearExp <= 0 && nested != nil {
+		nearExp = oopzFirstInt64(nested, 0, "signatureNearExpired", "signature_near_expired")
+	}
+	if nearExp > 1000000000000 {
+		nearExp /= 1000
+	}
+	if nearExp > 0 {
+		out.SignatureNearExpired = nearExp
 	}
 
 	if rawStatus == "CONFIRMED" || rawStatus == "SUCCESS" || rawStatus == "DONE" || rawStatus == "LOGIN" || (out.UID != "" && out.Signature != "") {

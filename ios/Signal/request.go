@@ -49,8 +49,23 @@ type mobileRequest struct {
 }
 
 func mobileCall(req mobileRequest) (any, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	data, _, err := mobileCallWithMeta(req)
+	return data, err
+}
+
+func mobileCallWithMeta(req mobileRequest) (any, *oopzSignatureRotation, error) {
+	baseCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
+	sink := &oopzRotationSink{}
+	ctx := withOopzRotationSink(baseCtx, sink)
+	data, err := mobileCallCtx(ctx, req)
+	sink.mu.Lock()
+	rotated := sink.rotated
+	sink.mu.Unlock()
+	return data, rotated, err
+}
+
+func mobileCallCtx(ctx context.Context, req mobileRequest) (any, error) {
 	switch req.Action {
 	case "rooms":
 		return fetchAccountRooms(ctx, req.Cookie)
@@ -82,6 +97,8 @@ func mobileCall(req mobileRequest) (any, error) {
 		return fetchLoginQR(ctx, req.XhhTokenID, req.Cookie)
 	case "login_qr_poll":
 		return pollLoginQR(ctx, req.QR, req.XhhTokenID, req.Cookie)
+	case "login_renew":
+		return renewHeyboxCookie(ctx, req.Cookie)
 	case "acquire":
 		if req.Cookie == "" || req.Room == "" || req.Channel == "" {
 			return nil, errors.New("账号或频道信息缺失")
@@ -126,6 +143,8 @@ func mobileCall(req mobileRequest) (any, error) {
 		return loginOopzSMS(ctx, req.PhoneCode, req.PhoneNum, req.Code, req.DeviceID)
 	case "oopz_password_login":
 		return loginOopzPassword(ctx, req.PhoneCode, req.PhoneNum, req.Password, req.DeviceID)
+	case "oopz_auto_login":
+		return autoLoginOopz(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID})
 	case "oopz_qr_create":
 		return createOopzQR(ctx, req.DeviceID)
 	case "oopz_qr_poll":

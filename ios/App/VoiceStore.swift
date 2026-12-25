@@ -43,6 +43,13 @@ final class VoiceStore: ObservableObject {
     // while sending the user's real selected resolution & FPS to VolcEngineRTC.
     private static let heyboxReportedShareResolution = 480
     private static let heyboxReportedShareFPS = 15
+    // Desktop-parity periodic account credential renewal policy:
+    // - Heybox: 30-day Max-Age cookies renewed every 7 days
+    // - Oopz: renew 3 days ahead of signatureNearExpired (or every 3 days if unknown)
+    private static let heyboxAutoRenewIntervalSec: Int64 = 7 * 86400
+    private static let oopzRenewLeadSec: Int64 = 3 * 86400
+    private static let oopzFallbackIntervalSec: Int64 = 3 * 86400
+    private static let renewFailureCooldownSec: Int64 = 6 * 3600
 
     @Published var remember = false {
         didSet {
@@ -53,6 +60,9 @@ final class VoiceStore: ObservableObject {
     @Published var cookie = "" {
         didSet {
             guard cookie != oldValue else { return }
+            if suppressCookieReset { return }
+            heyboxAuthGeneration &+= 1
+            heyboxRenewFailedUntil = 0
             resetRemoteStatus()
             pendingStealthJoin = nil
             if remember && !TicketStore.remove("cookie") { error = "无法清除旧登录信息" }
@@ -62,10 +72,14 @@ final class VoiceStore: ObservableObject {
             favorites = []
             didLoadRooms = false
             loadSavedProfile()
+            loadHeyboxSavedAt()
             refreshLocalTickets()
         }
     }
     @Published private(set) var accountProfile: AccountProfile?
+    @Published private(set) var heyboxCookieSavedAt: Int64 = 0
+    @Published private(set) var heyboxRenewBusy = false
+    @Published private(set) var oopzRenewBusy = false
     @Published var activeCaptcha: CaptchaChallenge?
     @Published var showLoginSheet = false
     @Published var showOopzLoginSheet = false
@@ -300,6 +314,60 @@ final class VoiceStore: ObservableObject {
     private var profileFetchingUID: String?
     private var chatGeneration: UInt64 = 0
     private var lastCaptchaDismissedAt: Date = .distantPast
+    private var suppressCookieReset = false
+    private var heyboxAuthGeneration: UInt64 = 0
+    private var oopzAuthGeneration: UInt64 = 0
+    private var heyboxRenewFailedUntil: Int64 = 0
+    private var oopzRenewFailedUntil: Int64 = 0
+
+    private static let credentialDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
+
+    var heyboxCredentialStatusText: String {
+        if !remember { return "仅本次有效（开启钥匙串记住后将自动续期）" }
+        if heyboxCookieSavedAt > 0 {
+            let formatted = Self.credentialDateFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(heyboxCookieSavedAt)))
+            return "长期有效 · 上次续期 \(formatted) · 每 7 天自动续期"
+        }
+        return "自动续期已开启 · 即将刷新长期凭据"
+    }
+
+    var oopzCredentialStatusText: String {
+        if let exp = oopzAuth?.signature_near_expired, exp > 0 {
+            let renewAt = max(exp - Self.oopzRenewLeadSec, 0)
+            let formatted = Self.credentialDateFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(renewAt)))
+            return "长期有效 · 自动续期窗口 \(formatted)"
+        }
+        if let saved = oopzAuth?.saved_at, saved > 0 {
+            let formatted = Self.credentialDateFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(saved)))
+            return "长期有效 · 上次续期 \(formatted) · 自动续期已开启"
+        }
+        return "自动续期已开启 · 即将刷新长期凭据"
+    }
+
+    private func heyboxSavedAtKey(for uid: String) -> String {
+        "heybox.cookieSavedAt." + uid
+    }
+
+    private func loadHeyboxSavedAt() {
+        let uid = currentUserID
+        guard !uid.isEmpty else {
+            heyboxCookieSavedAt = 0
+            return
+        }
+        heyboxCookieSavedAt = (UserDefaults.standard.object(forKey: heyboxSavedAtKey(for: uid)) as? NSNumber)?.int64Value ?? 0
+    }
+
+    private func recordHeyboxSavedAt(uid: String, timestamp: Int64 = Int64(Date().timeIntervalSince1970)) {
+        guard !uid.isEmpty else { return }
+        UserDefaults.standard.set(timestamp, forKey: heyboxSavedAtKey(for: uid))
+        if currentUserID == uid {
+            heyboxCookieSavedAt = timestamp
+        }
+    }
 
     private var favoritesKey: String? {
         let uid = currentUserID
@@ -407,6 +475,7 @@ final class VoiceStore: ObservableObject {
             .map { String($0.dropFirst("user_heybox_id=".count)).trimmingCharacters(in: .whitespacesAndNewlines) } ?? "") : userID
         if !uid.isEmpty {
             saveProfile(AccountProfile(user_id: uid, nickname: nickname, avatar: avatar))
+            recordHeyboxSavedAt(uid: uid)
         }
         cookie = newCookie
         remember = rememberLogin
@@ -421,6 +490,8 @@ final class VoiceStore: ObservableObject {
 
     func logoutAccount() {
         guard phase == .idle, !loading else { return }
+        heyboxAuthGeneration &+= 1
+        heyboxRenewFailedUntil = 0
         joinRequestID &+= 1
         resolvingChannelID = nil
         pendingStealthJoin = nil
@@ -432,6 +503,7 @@ final class VoiceStore: ObservableObject {
         _ = TicketStore.remove("cookie")
         remember = false
         cookie = ""
+        heyboxCookieSavedAt = 0
         accountProfile = nil
         rooms = []
         channels = []
@@ -516,8 +588,11 @@ final class VoiceStore: ObservableObject {
     }
 
     func applyOopzLogin(_ record: OopzAuthRecord) async {
+        oopzAuthGeneration &+= 1
+        oopzRenewFailedUntil = 0
         var merged = record
         if merged.device_id.isEmpty { merged.device_id = oopzDeviceID }
+        merged.saved_at = Int64(Date().timeIntervalSince1970)
         if let prev = oopzAuth, prev.uid == merged.uid {
             if merged.nickname.isEmpty { merged.nickname = prev.nickname }
             if (merged.avatar ?? "").isEmpty { merged.avatar = prev.avatar }
@@ -530,6 +605,136 @@ final class VoiceStore: ObservableObject {
         await discoverOopzAreas()
         await refreshOopzProfileIfNeeded()
         notice = merged.nickname.isEmpty ? "Oopz 登录成功" : "Oopz 登录成功：\(merged.nickname)"
+    }
+
+    func applyPassiveOopzSignatureRotation(_ rot: OopzSignatureRotation) {
+        guard var cur = oopzAuth,
+              cur.uid == rot.uid,
+              cur.signature == rot.old_signature,
+              !rot.new_signature.isEmpty,
+              rot.new_signature != cur.signature else { return }
+        cur.signature = rot.new_signature
+        cur.saved_at = Int64(Date().timeIntervalSince1970)
+        cur.signature_near_expired = nil
+        oopzAuth = cur
+        oopzRenewFailedUntil = 0
+        _ = TicketStore.saveOopzAuth(cur)
+    }
+
+    private func shouldAutoRenewHeybox(now: Int64) -> Bool {
+        guard remember, !currentUserID.isEmpty,
+              !cookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if heyboxCookieSavedAt <= 0 { return true }
+        return (now - heyboxCookieSavedAt) >= Self.heyboxAutoRenewIntervalSec
+    }
+
+    private func shouldAutoRenewOopz(now: Int64) -> Bool {
+        guard let auth = oopzAuth, !auth.uid.isEmpty, !auth.signature.isEmpty else { return false }
+        let nearExp = auth.signature_near_expired ?? 0
+        if nearExp > 0 {
+            return now >= (nearExp - Self.oopzRenewLeadSec)
+        }
+        let savedAt = auth.saved_at ?? 0
+        if savedAt <= 0 { return true }
+        return (now - savedAt) >= Self.oopzFallbackIntervalSec
+    }
+
+    func renewHeyboxAccount(manual: Bool = false) async {
+        guard !heyboxRenewBusy else { return }
+        let snapshotCookie = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapshotUID = currentUserID
+        guard !snapshotCookie.isEmpty, !snapshotUID.isEmpty else {
+            if manual { error = "请先登录小黑盒账号" }
+            return
+        }
+        let startGen = heyboxAuthGeneration
+        heyboxRenewBusy = true
+        defer { heyboxRenewBusy = false }
+        do {
+            let res = try await Signal.renewHeyboxCookie(cookie: snapshotCookie)
+            guard heyboxAuthGeneration == startGen,
+                  cookie.trimmingCharacters(in: .whitespacesAndNewlines) == snapshotCookie,
+                  currentUserID == snapshotUID else { return }
+            suppressCookieReset = true
+            cookie = res.cookie
+            suppressCookieReset = false
+            if remember {
+                _ = TicketStore.save(Data(res.cookie.utf8), id: "cookie")
+            }
+            recordHeyboxSavedAt(uid: snapshotUID)
+            heyboxRenewFailedUntil = 0
+            let cleanName = res.nickname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let cleanAvatar = res.avatar?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanName.isEmpty || !(cleanAvatar ?? "").isEmpty {
+                saveProfile(AccountProfile(user_id: snapshotUID, nickname: cleanName, avatar: cleanAvatar))
+            }
+            if hasRemoteConfigured {
+                let addr = remoteURL
+                let key = apiKey
+                let syncedCookie = res.cookie
+                Task {
+                    _ = try? await TicketResolver.syncCookie(address: addr, key: key, user: snapshotUID, cookie: syncedCookie)
+                }
+            }
+            if manual {
+                notice = "已续期小黑盒账号凭据（有效期已刷新）"
+            }
+        } catch {
+            heyboxRenewFailedUntil = Int64(Date().timeIntervalSince1970) + Self.renewFailureCooldownSec
+            if manual {
+                self.error = "续期小黑盒凭据失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func renewOopzAccount(manual: Bool = false) async {
+        guard !oopzRenewBusy else { return }
+        guard let snapshot = oopzAuth, !snapshot.uid.isEmpty, !snapshot.signature.isEmpty else {
+            if manual { error = "请先登录 Oopz 账号" }
+            return
+        }
+        let startGen = oopzAuthGeneration
+        oopzRenewBusy = true
+        defer { oopzRenewBusy = false }
+        do {
+            let res = try await Signal.oopzAutoLogin(auth: snapshot)
+            guard oopzAuthGeneration == startGen,
+                  var cur = oopzAuth,
+                  cur.uid == snapshot.uid,
+                  cur.signature == snapshot.signature else { return }
+            cur.signature = res.signature
+            cur.saved_at = Int64(Date().timeIntervalSince1970)
+            if let exp = res.signature_near_expired, exp > 0 {
+                cur.signature_near_expired = exp
+            } else {
+                cur.signature_near_expired = nil
+            }
+            if let n = res.nickname, !n.isEmpty { cur.nickname = n }
+            if let a = res.avatar, !a.isEmpty { cur.avatar = a }
+            if let c = res.common_id, !c.isEmpty { cur.common_id = c }
+            if let s = res.stealth { cur.stealth = s }
+            oopzAuth = cur
+            oopzRenewFailedUntil = 0
+            _ = TicketStore.saveOopzAuth(cur)
+            if manual {
+                notice = "已续期 Oopz 账号凭据"
+            }
+        } catch {
+            oopzRenewFailedUntil = Int64(Date().timeIntervalSince1970) + Self.renewFailureCooldownSec
+            if manual {
+                self.error = "续期 Oopz 凭据失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func autoRenewCredentialsIfNeeded() async {
+        let now = Int64(Date().timeIntervalSince1970)
+        if shouldAutoRenewHeybox(now: now) && now >= heyboxRenewFailedUntil {
+            await renewHeyboxAccount(manual: false)
+        }
+        if shouldAutoRenewOopz(now: now) && now >= oopzRenewFailedUntil {
+            await renewOopzAccount(manual: false)
+        }
     }
 
     func refreshOopzProfileIfNeeded() async {
@@ -553,6 +758,8 @@ final class VoiceStore: ObservableObject {
             error = "退出 Oopz 账号前请先离开当前 Oopz 语音频道"
             return
         }
+        oopzAuthGeneration &+= 1
+        oopzRenewFailedUntil = 0
         joinRequestID &+= 1
         pendingPasswordJoin = nil
         if let existing = activeCaptcha {
@@ -1083,10 +1290,12 @@ final class VoiceStore: ObservableObject {
 
     func restoreLogin() async {
         await restoreOopzLogin()
-        guard cookie.isEmpty, let data = TicketStore.read("cookie"), let saved = String(data: data, encoding: .utf8) else { return }
-        cookie = saved
-        remember = true
-        await discover()
+        if cookie.isEmpty, let data = TicketStore.read("cookie"), let saved = String(data: data, encoding: .utf8) {
+            cookie = saved
+            remember = true
+            await discover()
+        }
+        Task { await self.autoRenewCredentialsIfNeeded() }
     }
 
     func refreshRoster(includeRooms: Bool, notification: Bool = false) async {
@@ -1172,6 +1381,9 @@ final class VoiceStore: ObservableObject {
     }
 
     init() {
+        Signal.onOopzSignatureRotated = { [weak self] rot in
+            self?.applyPassiveOopzSignatureRotation(rot)
+        }
         picture.failure = { [weak self] in self?.error = $0 }
         media.micStopped = { [weak self] in self?.mic = false }
         media.screenShareStopped = { [weak self] reason in
@@ -1947,6 +2159,7 @@ final class VoiceStore: ObservableObject {
         if localShareMode == .camera {
             cameraCapturer.resumeIfNeeded()
         }
+        Task { await self.autoRenewCredentialsIfNeeded() }
     }
 
     private func setupHeyboxLocalShareCallbacks() {

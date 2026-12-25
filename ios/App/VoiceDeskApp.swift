@@ -66,6 +66,9 @@ struct VoiceDeskApp: App {
                     var tick = 0
                     while !Task.isCancelled {
                         await store.refreshRoster(includeRooms: tick % 3 == 0)
+                        if tick > 0 && tick % 60 == 0 {
+                            await store.autoRenewCredentialsIfNeeded()
+                        }
                         tick += 1
                         let interval = (store.showVoiceStage && store.media.selected != nil) ? 20 : 12
                         do { try await Task.sleep(for: .seconds(interval)) } catch { return }
@@ -1459,7 +1462,8 @@ private struct OopzLoginPanelView: View {
                 avatar: res.avatar,
                 common_id: res.common_id,
                 stealth: res.stealth ?? false,
-                device_id: res.device_id ?? devID
+                device_id: res.device_id ?? devID,
+                signature_near_expired: res.signature_near_expired
             )
             await store.applyOopzLogin(record)
             onLoggedIn?()
@@ -1485,7 +1489,8 @@ private struct OopzLoginPanelView: View {
                 avatar: res.avatar,
                 common_id: res.common_id,
                 stealth: res.stealth ?? false,
-                device_id: res.device_id ?? devID
+                device_id: res.device_id ?? devID,
+                signature_near_expired: res.signature_near_expired
             )
             await store.applyOopzLogin(record)
             onLoggedIn?()
@@ -1534,7 +1539,8 @@ private struct OopzLoginPanelView: View {
                             avatar: poll.avatar,
                             common_id: poll.common_id,
                             stealth: poll.stealth ?? false,
-                            device_id: devID
+                            device_id: devID,
+                            signature_near_expired: poll.signature_near_expired
                         )
                         await store.applyOopzLogin(record)
                         submitting = false
@@ -3173,6 +3179,10 @@ private struct SettingsTab: View {
                                             }
                                             .buttonStyle(.plain)
                                         }
+                                        Text(store.heyboxCredentialStatusText)
+                                            .font(.caption2)
+                                            .foregroundStyle(VDTheme.mint)
+                                            .lineLimit(2)
                                     }
                                     Spacer(minLength: 0)
                                 }
@@ -3184,31 +3194,48 @@ private struct SettingsTab: View {
                                     .font(.subheadline)
                                     .disabled(store.loading || store.phase != .idle)
 
-                                HStack(spacing: 8) {
-                                    ActionChip(
-                                        title: store.loading ? "加载中" : "刷新房间",
-                                        icon: "arrow.clockwise",
-                                        tint: VDTheme.mint
-                                    ) {
-                                        Task { await store.discover() }
+                                VStack(spacing: 8) {
+                                    HStack(spacing: 8) {
+                                        ActionChip(
+                                            title: store.loading ? "加载中" : "刷新房间",
+                                            icon: "arrow.clockwise",
+                                            tint: VDTheme.mint
+                                        ) {
+                                            Task { await store.discover() }
+                                        }
+                                        .disabled(accountLocked)
+                                        .opacity(accountLocked ? 0.5 : 1)
+
+                                        ActionChip(
+                                            title: store.heyboxRenewBusy ? "续期中..." : "续期凭据",
+                                            icon: "key.radiowaves.forward.fill",
+                                            tint: VDTheme.mint
+                                        ) {
+                                            Task { await store.renewHeyboxAccount(manual: true) }
+                                        }
+                                        .disabled(store.heyboxRenewBusy || store.loading)
+                                        .opacity((store.heyboxRenewBusy || store.loading) ? 0.5 : 1)
                                     }
-                                    ActionChip(
-                                        title: "切换账号",
-                                        icon: "person.2.fill",
-                                        tint: VDTheme.accent
-                                    ) {
-                                        store.showLoginSheet = true
+
+                                    HStack(spacing: 8) {
+                                        ActionChip(
+                                            title: "切换账号",
+                                            icon: "person.2.fill",
+                                            tint: VDTheme.accent
+                                        ) {
+                                            store.showLoginSheet = true
+                                        }
+                                        ActionChip(
+                                            title: "退出登录",
+                                            icon: "rectangle.portrait.and.arrow.right",
+                                            tint: VDTheme.danger
+                                        ) {
+                                            store.logoutAccount()
+                                        }
                                     }
-                                    ActionChip(
-                                        title: "退出登录",
-                                        icon: "rectangle.portrait.and.arrow.right",
-                                        tint: VDTheme.danger
-                                    ) {
-                                        store.logoutAccount()
-                                    }
+                                    .disabled(accountLocked)
+                                    .opacity(accountLocked ? 0.5 : 1)
                                 }
-                                .disabled(accountLocked)
-                                .opacity(accountLocked ? 0.5 : 1)
 
                                 DisclosureGroup("手动 Cookie（高级）", isExpanded: $showAdvancedCookie) {
                                     VStack(alignment: .leading, spacing: 10) {
@@ -3272,6 +3299,10 @@ private struct SettingsTab: View {
                                             }
                                             .buttonStyle(.plain)
                                         }
+                                        Text(store.oopzCredentialStatusText)
+                                            .font(.caption2)
+                                            .foregroundStyle(VDTheme.accent)
+                                            .lineLimit(2)
                                     }
                                     Spacer(minLength: 0)
                                 }
@@ -3293,31 +3324,48 @@ private struct SettingsTab: View {
                                 }
                                 .disabled(store.oopzStealthBusy)
 
-                                HStack(spacing: 8) {
-                                    ActionChip(
-                                        title: store.oopzLoading ? "加载中" : "刷新域",
-                                        icon: "arrow.clockwise",
-                                        tint: VDTheme.mint
-                                    ) {
-                                        Task { await store.discoverOopzAreas() }
+                                VStack(spacing: 8) {
+                                    HStack(spacing: 8) {
+                                        ActionChip(
+                                            title: store.oopzLoading ? "加载中" : "刷新域",
+                                            icon: "arrow.clockwise",
+                                            tint: VDTheme.mint
+                                        ) {
+                                            Task { await store.discoverOopzAreas() }
+                                        }
+                                        .disabled(accountLocked || store.oopzLoading)
+                                        .opacity((accountLocked || store.oopzLoading) ? 0.5 : 1)
+
+                                        ActionChip(
+                                            title: store.oopzRenewBusy ? "续期中..." : "续期凭据",
+                                            icon: "key.radiowaves.forward.fill",
+                                            tint: VDTheme.accent
+                                        ) {
+                                            Task { await store.renewOopzAccount(manual: true) }
+                                        }
+                                        .disabled(store.oopzRenewBusy || store.oopzLoading)
+                                        .opacity((store.oopzRenewBusy || store.oopzLoading) ? 0.5 : 1)
                                     }
-                                    ActionChip(
-                                        title: "切换账号",
-                                        icon: "person.2.fill",
-                                        tint: VDTheme.accent
-                                    ) {
-                                        store.showOopzLoginSheet = true
+
+                                    HStack(spacing: 8) {
+                                        ActionChip(
+                                            title: "切换账号",
+                                            icon: "person.2.fill",
+                                            tint: VDTheme.accent
+                                        ) {
+                                            store.showOopzLoginSheet = true
+                                        }
+                                        ActionChip(
+                                            title: "退出登录",
+                                            icon: "rectangle.portrait.and.arrow.right",
+                                            tint: VDTheme.danger
+                                        ) {
+                                            store.logoutOopz()
+                                        }
                                     }
-                                    ActionChip(
-                                        title: "退出登录",
-                                        icon: "rectangle.portrait.and.arrow.right",
-                                        tint: VDTheme.danger
-                                    ) {
-                                        store.logoutOopz()
-                                    }
+                                    .disabled(accountLocked || store.oopzLoading)
+                                    .opacity((accountLocked || store.oopzLoading) ? 0.5 : 1)
                                 }
-                                .disabled(accountLocked || store.oopzLoading)
-                                .opacity((accountLocked || store.oopzLoading) ? 0.5 : 1)
                             } else {
                                 Text("登录 Oopz 账号后可与小黑盒共存，支持 Agora/TRTC 语音频道、46 小时隐身凭据缓存与屏幕共享观看。")
                                     .font(.caption)
