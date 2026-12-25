@@ -346,9 +346,11 @@ type oopzEnterVoiceResult struct {
 }
 
 type oopzScreenShareSignResult struct {
-	Sign    string `json:"sign"`
-	SignPID string `json:"sign_pid"`
-	RoomID  string `json:"room_id"`
+	Sign            string `json:"sign"`
+	SignPID         string `json:"sign_pid"`
+	SignBoundUID    string `json:"sign_bound_uid,omitempty"`
+	SignPIDBoundUID string `json:"sign_pid_bound_uid,omitempty"`
+	RoomID          string `json:"room_id"`
 }
 
 func oopzGenerateUUIDv4() string {
@@ -2905,9 +2907,11 @@ func fetchOopzScreenShareSign(ctx context.Context, auth oopzAuth, optType, chann
 	if strings.TrimSpace(optType) == "" {
 		optType = "RECEIVE"
 	}
+	// Oopz /screenSharing/v2/sign validates windowMode against enum {MAIN, PIP};
+	// sending "SCREEN" causes the server to reject with "服务异常".
 	dims := formatOopzScreenDimensions("1920*1080")
 	path := "/screenSharing/v2/sign?optType=" + url.QueryEscape(optType) +
-		"&windowMode=SCREEN" +
+		"&windowMode=MAIN" +
 		"&channel=" + url.QueryEscape(channelID) +
 		"&dimensions=" + url.QueryEscape(dims) +
 		"&framerate=60" +
@@ -2928,5 +2932,7 @@ func fetchOopzScreenShareSign(ctx context.Context, auth oopzAuth, optType, chann
 	if out.RoomID == "" {
 		out.RoomID = channelID
 	}
+	out.SignBoundUID = extractAgoraAccessToken2UID(out.Sign)
+	out.SignPIDBoundUID = extractAgoraAccessToken2UID(out.SignPID)
 	return out, nil
 }

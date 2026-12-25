@@ -1644,12 +1644,17 @@ final class VoiceStore: ObservableObject {
             let signRes = try await Signal.oopzScreenSign(auth: auth, optType: "RECEIVE", channelID: ch.id, anchor: member.user_id)
             guard phase == .listening, connectionID == connID else { return }
             let selfUID = media.resolveAgoraUID(for: credentials?.join_user_id ?? credentials?.pid ?? credentials?.user_id ?? auth.uid)
+            let mainRtcRoom = (credentials?.channel_id.isEmpty == false) ? credentials!.channel_id : ch.id
+            let sameAsMain = (signRes.room_id == mainRtcRoom)
             let (token, localUID) = OopzWatchHelper.resolveAgoraExCredentials(
                 sign: signRes.sign,
                 signPid: signRes.sign_pid,
                 fallbackPid: credentials?.pid ?? auth.uid,
-                avoidUid1: selfUID,
-                avoidUid2: anchorUID
+                avoidUid1: sameAsMain ? selfUID : 0,
+                avoidUid2: anchorUID,
+                signBoundUID: signRes.sign_bound_uid ?? "",
+                signPidBoundUID: signRes.sign_pid_bound_uid ?? "",
+                sameChannelAsMain: sameAsMain
             )
             if !token.isEmpty && !signRes.room_id.isEmpty && localUID > 0 {
                 media.selectOopzAgoraWatchEx(

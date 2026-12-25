@@ -562,6 +562,8 @@ struct OopzEnterVoiceResult: Decodable, Sendable {
 struct OopzScreenShareSignResult: Decodable, Sendable {
     let sign: String
     let sign_pid: String
+    let sign_bound_uid: String?
+    let sign_pid_bound_uid: String?
     let room_id: String
 }
 
@@ -573,47 +575,83 @@ enum OopzWatchHelper {
         return !s.allSatisfy(\.isNumber)
     }
 
+    private static func parseCanonicalUint32(_ raw: String) -> UInt? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.first != "0", trimmed.allSatisfy(\.isNumber),
+              let u32 = UInt32(trimmed), u32 > 0 else { return nil }
+        return UInt(u32)
+    }
+
     static func resolveAgoraExCredentials(sign: String, signPid: String, fallbackPid: String,
-                                          avoidUid1: UInt = 0, avoidUid2: UInt = 0) -> (token: String, localUid: UInt) {
+                                          avoidUid1: UInt = 0, avoidUid2: UInt = 0,
+                                          signBoundUID: String = "", signPidBoundUID: String = "",
+                                          sameChannelAsMain: Bool = true) -> (token: String, localUid: UInt) {
         let trimmedSign = sign.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedSignPid = signPid.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedFallback = fallbackPid.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fallbackNumeric = UInt(trimmedFallback) ?? 0
+        let fallbackNumeric = UInt32(trimmedFallback).map(UInt.init) ?? 0
 
         func collides(_ candidate: UInt) -> Bool {
             candidate == 0 ||
                 (avoidUid1 != 0 && candidate == avoidUid1) ||
                 (avoidUid2 != 0 && candidate == avoidUid2) ||
-                (fallbackNumeric != 0 && candidate == fallbackNumeric)
+                (sameChannelAsMain && fallbackNumeric != 0 && candidate == fallbackNumeric)
         }
 
-        if isLikelyAgoraToken(trimmedSignPid) {
+        func pickNonCollidingUID() -> UInt {
             for _ in 0..<32 {
                 let candidate = UInt.random(in: 100_000_000...UInt(Int32.max))
                 if !collides(candidate) {
-                    return (trimmedSignPid, candidate)
+                    return candidate
                 }
             }
             var fallback: UInt = 100_000_001
             while collides(fallback) { fallback += 1 }
-            return (trimmedSignPid, fallback)
+            return fallback
         }
 
-        if let parsed = UInt(trimmedSignPid), parsed > 0 {
-            return (trimmedSign, parsed)
+        let signPidIsToken = isLikelyAgoraToken(trimmedSignPid)
+        if signPidIsToken {
+            // Honor bound numeric UID in sign_pid 007 AccessToken2 verbatim (matching desktop OopzModels.cs);
+            // only allocate a random UID for wildcard/unbound tokens.
+            let bound = signPidBoundUID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !bound.isEmpty {
+                if let boundNum = parseCanonicalUint32(bound), !collides(boundNum) {
+                    return (trimmedSignPid, boundNum)
+                }
+            } else {
+                return (trimmedSignPid, pickNonCollidingUID())
+            }
         }
-        if fallbackNumeric > 0 {
-            return (trimmedSign, fallbackNumeric)
+
+        guard !trimmedSign.isEmpty else { return ("", 0) }
+
+        let boundSign = signBoundUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !boundSign.isEmpty {
+            if let boundNum = parseCanonicalUint32(boundSign), !collides(boundNum) {
+                return (trimmedSign, boundNum)
+            }
+            return ("", 0)
         }
-        // FNV-1a deterministic non-zero numeric UID
-        let seed = trimmedSignPid.isEmpty ? trimmedFallback : trimmedSignPid
-        var hash: UInt32 = 2166136261
-        for b in seed.utf8 {
-            hash ^= UInt32(b)
-            hash = hash &* 16777619
+
+        let legacySignPid = signPidIsToken ? "" : trimmedSignPid
+        let localUID: UInt = {
+            if let parsed = UInt32(legacySignPid), parsed > 0 { return UInt(parsed) }
+            if fallbackNumeric > 0 { return fallbackNumeric }
+            // FNV-1a deterministic non-zero numeric UID
+            let seed = legacySignPid.isEmpty ? trimmedFallback : legacySignPid
+            var hash: UInt32 = 2166136261
+            for b in seed.utf8 {
+                hash ^= UInt32(b)
+                hash = hash &* 16777619
+            }
+            let clamped = UInt(hash & 0x7FFF_FFFF)
+            return clamped == 0 ? 1 : clamped
+        }()
+        if collides(localUID) {
+            return (trimmedSign, pickNonCollidingUID())
         }
-        let clamped = UInt(hash & 0x7FFF_FFFF)
-        return (trimmedSign, clamped == 0 ? 1 : clamped)
+        return (trimmedSign, localUID)
     }
 }
 

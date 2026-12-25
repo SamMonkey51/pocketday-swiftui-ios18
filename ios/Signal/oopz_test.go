@@ -105,6 +105,11 @@ func TestOopzFlowEndToEnd(t *testing.T) {
 			quitCalled = true
 			_, _ = w.Write([]byte(`{"code":"0","data":{}}`))
 		case "/screenSharing/v2/sign":
+			wm := r.URL.Query().Get("windowMode")
+			if wm != "MAIN" && wm != "PIP" {
+				_, _ = w.Write([]byte(`{"code":"500","message":"服务异常"}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"code":"0","data":{"sign":"007tok_watch_acct","signPid":"007tok_watch_wildcard","roomId":"rtc-screen-1"}}`))
 		case "/area/v3/members":
 			_, _ = w.Write([]byte(`{"code":"0","data":{"totalCount":2,"members":[{"uid":"oopz-u9","online":true,"playingState":{"name":"Valorant"}},{"uid":"oopz-u2","online":false,"musicState":{"songName":"晴天","artist":"周杰伦"}}]}}`))
