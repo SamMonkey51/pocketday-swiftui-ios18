@@ -30,6 +30,7 @@ type mobileRequest struct {
 	QR           string   `json:"qr"`
 	UID          string   `json:"uid"`
 	Signature    string   `json:"signature"`
+	Token        string   `json:"token"`
 	DeviceID     string   `json:"device_id"`
 	Stealth      bool     `json:"stealth"`
 	IsInvite     bool     `json:"is_invite"`
@@ -177,6 +178,8 @@ func mobileCallCtx(ctx context.Context, req mobileRequest) (any, error) {
 		return true, quitOopzVoiceChannel(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.Room, req.Channel)
 	case "oopz_screen_sign":
 		return fetchOopzScreenShareSign(ctx, oopzAuth{UID: req.UID, Signature: req.Signature, DeviceID: req.DeviceID}, req.OptType, req.Channel, req.Anchor)
+	case "oopz_token_uid":
+		return map[string]string{"uid": extractAgoraAccessToken2UID(req.Token)}, nil
 	default:
 		return nil, errors.New("未知操作")
 	}

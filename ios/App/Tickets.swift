@@ -210,6 +210,7 @@ struct Ticket: Codable, Sendable, Identifiable {
     let expire_at: String
     var rtc_room_id: String? = nil
     var rtc_user_id: String? = nil
+    var rtc_join_user_id: String? = nil
     var pid: String? = nil
 
     var isOopz: Bool {
@@ -271,12 +272,12 @@ struct Ticket: Codable, Sendable, Identifiable {
 
     static func makeOopz(user: String, area: String, channel: String, provider: String,
                          app: String, token: String, rtcRoomID: String, rtcUserID: String,
-                         pid: String, expireAt: Date) -> Ticket {
+                         pid: String, expireAt: Date, rtcJoinUserID: String? = nil) -> Ticket {
         let format = ISO8601DateFormatter()
         format.formatOptions = [.withInternetDateTime]
         return Ticket(user_id: user, room_id: area, channel_id: channel, provider: provider,
                       app_id: app, token: token, expire_at: format.string(from: expireAt),
-                      rtc_room_id: rtcRoomID, rtc_user_id: rtcUserID, pid: pid)
+                      rtc_room_id: rtcRoomID, rtc_user_id: rtcUserID, rtc_join_user_id: rtcJoinUserID, pid: pid)
     }
 }
 

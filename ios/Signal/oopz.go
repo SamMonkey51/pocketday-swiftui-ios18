@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"crypto"
 	"crypto/aes"
@@ -12,6 +13,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -336,6 +338,7 @@ type oopzEnterVoiceResult struct {
 	AppID         string `json:"app_id"`
 	Token         string `json:"token"`
 	UserID        string `json:"user_id"`
+	JoinUserID    string `json:"join_user_id,omitempty"`
 	PID           string `json:"pid"`
 	ExpireSeconds int64  `json:"expire_seconds"`
 	ExpireAt      int64  `json:"expire_at"`
@@ -2596,6 +2599,138 @@ func recallOopzChatMessage(ctx context.Context, auth oopzAuth, areaID, channelID
 	return err
 }
 
+// extractAgoraAccessToken2UID extracts the exact RTC uid embedded inside an
+// Agora AccessToken2 ("007" + base64(zlib(...))), mirroring desktop OopzJsonParser.
+// Returns "" for non-007 tokens, wildcard tokens (uid == ""), or malformed payloads.
+func extractAgoraAccessToken2UID(token string) string {
+	trimmed := strings.TrimSpace(token)
+	if len(trimmed) < 16 || len(trimmed) > 12288 || !strings.HasPrefix(trimmed, "007") {
+		return ""
+	}
+	compressed, err := base64.StdEncoding.DecodeString(trimmed[3:])
+	if err != nil || len(compressed) == 0 || len(compressed) > 8192 {
+		return ""
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return ""
+	}
+	defer zr.Close()
+
+	const maxDecompressed = 4096
+	raw, err := io.ReadAll(io.LimitReader(zr, maxDecompressed+1))
+	if err != nil || len(raw) == 0 || len(raw) > maxDecompressed {
+		return ""
+	}
+
+	off := 0
+	readU16 := func() (uint16, bool) {
+		if off+2 > len(raw) {
+			return 0, false
+		}
+		v := binary.LittleEndian.Uint16(raw[off : off+2])
+		off += 2
+		return v, true
+	}
+	skip := func(n int) bool {
+		if n < 0 || off+n > len(raw) {
+			return false
+		}
+		off += n
+		return true
+	}
+	readPackString := func() (string, bool) {
+		slen, ok := readU16()
+		if !ok || off+int(slen) > len(raw) {
+			return "", false
+		}
+		s := string(raw[off : off+int(slen)])
+		off += int(slen)
+		return s, true
+	}
+
+	// AccessToken2 layout: pack_string(signature) + pack_string(appId) + issueTs(u32) + expire(u32) + salt(u32) + serviceCount(u16)
+	sigLen, ok := readU16()
+	if !ok || !skip(int(sigLen)) {
+		return ""
+	}
+	appLen, ok := readU16()
+	if !ok || !skip(int(appLen)) {
+		return ""
+	}
+	if !skip(12) {
+		return ""
+	}
+	serviceCount, ok := readU16()
+	if !ok || serviceCount == 0 || serviceCount > 16 {
+		return ""
+	}
+
+	for i := 0; i < int(serviceCount); i++ {
+		serviceType, ok := readU16()
+		if !ok {
+			return ""
+		}
+		privCount, ok := readU16()
+		if !ok || privCount > 32 || !skip(int(privCount)*6) {
+			return ""
+		}
+		switch serviceType {
+		case 1: // kServiceTypeRtc
+			if _, ok := readPackString(); !ok { // channelName
+				return ""
+			}
+			uid, ok := readPackString()
+			if !ok {
+				return ""
+			}
+			uid = strings.TrimSpace(uid)
+			if len(uid) == 0 || len(uid) > 255 {
+				return ""
+			}
+			for j := 0; j < len(uid); j++ {
+				if uid[j] < 0x20 || uid[j] == 0x7F {
+					return ""
+				}
+			}
+			return uid
+		case 2: // kServiceTypeRtm
+			if _, ok := readPackString(); !ok {
+				return ""
+			}
+		case 4: // kServiceTypeFpa
+			continue
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+// resolveOopzRtcJoinIdentity mirrors desktop OopzJsonParser.ResolveOopzRtcJoinIdentity:
+// Oopz AGORA_0 channels issue AccessToken2 tokens bound to numeric userCommonId (e.g. "80644274")
+// instead of hex auth.uid. Join with the exact token UID while keeping canonical auth.uid for UI.
+func resolveOopzRtcJoinIdentity(provider, token, fallbackUserID, fallbackPID string) (joinUserID, canonicalLocalUserID, resolvedPID string) {
+	canonical := strings.TrimSpace(fallbackUserID)
+	pid := strings.TrimSpace(fallbackPID)
+	if strings.EqualFold(strings.TrimSpace(provider), "agora") {
+		if tokenUID := extractAgoraAccessToken2UID(token); tokenUID != "" {
+			if canonical == "" {
+				canonical = tokenUID
+			}
+			return tokenUID, canonical, tokenUID
+		}
+	}
+	joinID := canonical
+	if joinID == "" {
+		joinID = pid
+	}
+	if pid == "" {
+		pid = joinID
+	}
+	return joinID, joinID, pid
+}
+
 func enterOopzVoiceChannel(ctx context.Context, auth oopzAuth, areaID, channelID, password string, rtcOnly bool) (oopzEnterVoiceResult, error) {
 	areaID = strings.TrimSpace(areaID)
 	channelID = strings.TrimSpace(channelID)
@@ -2705,6 +2840,7 @@ func enterOopzVoiceChannel(ctx context.Context, auth oopzAuth, areaID, channelID
 	if out.AppID == "" || out.AppID == "0" || out.Token == "" {
 		return oopzEnterVoiceResult{}, errors.New("Oopz 进入语音频道响应缺少 app_id 或 token")
 	}
+	out.JoinUserID, out.UserID, out.PID = resolveOopzRtcJoinIdentity(out.Provider, out.Token, out.UserID, out.PID)
 
 	if rtcOnly {
 		quitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

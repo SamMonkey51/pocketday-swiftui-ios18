@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -296,5 +299,84 @@ func TestOopzAutoLoginAndPassiveSignatureRotation(t *testing.T) {
 	}
 	if rot2 == nil || rot2.UID != "oopz-u1" || rot2.OldSignature != "sig-renewed-2027" || rot2.NewSignature != "sig-rotated-passive-99" {
 		t.Fatalf("expected passive rotation captured, got %+v", rot2)
+	}
+}
+
+func buildTestAgora007Token(t *testing.T, channel, uid string, prependRTM bool) string {
+	t.Helper()
+	var buf bytes.Buffer
+	writeU16 := func(v uint16) {
+		var b [2]byte
+		binary.LittleEndian.PutUint16(b[:], v)
+		buf.Write(b[:])
+	}
+	writePackStr := func(s string) {
+		writeU16(uint16(len(s)))
+		buf.WriteString(s)
+	}
+	writePackStr("sig_placeholder_32bytes_12345678")
+	writePackStr("app_id_test_1234567890abcdef1234")
+	buf.Write(make([]byte, 12)) // issueTs + expire + salt
+	if prependRTM {
+		writeU16(2) // RTM + RTC
+		writeU16(2) // serviceType RTM
+		writeU16(1) // 1 priv
+		buf.Write(make([]byte, 6))
+		writePackStr("rtm_user")
+	} else {
+		writeU16(1) // RTC only
+	}
+	writeU16(1) // serviceType RTC
+	writeU16(2) // 2 privs
+	buf.Write(make([]byte, 12))
+	writePackStr(channel)
+	writePackStr(uid)
+
+	var zbuf bytes.Buffer
+	zw := zlib.NewWriter(&zbuf)
+	_, _ = zw.Write(buf.Bytes())
+	_ = zw.Close()
+	return "007" + base64.StdEncoding.EncodeToString(zbuf.Bytes())
+}
+
+func TestOopzAgoraAccessToken2UIDAndJoinIdentity(t *testing.T) {
+	hexUID := "719c4b759f8611efa4131e7fe7f1226f"
+	numTok := buildTestAgora007Token(t, "01K8X9YMG03CT8H61JYM0XE61D_a", "80644274", false)
+	if got := extractAgoraAccessToken2UID(numTok); got != "80644274" {
+		t.Fatalf("expected 80644274, got %q", got)
+	}
+
+	j1, c1, p1 := resolveOopzRtcJoinIdentity("agora", numTok, hexUID, hexUID)
+	if j1 != "80644274" || c1 != hexUID || p1 != "80644274" {
+		t.Fatalf("unexpected AGORA_0 identity: join=%q canonical=%q pid=%q", j1, c1, p1)
+	}
+
+	hexTok := buildTestAgora007Token(t, "ch_hex", hexUID, true)
+	j2, c2, _ := resolveOopzRtcJoinIdentity("agora", hexTok, hexUID, hexUID)
+	if j2 != hexUID || c2 != hexUID {
+		t.Fatalf("unexpected RTM+RTC hex identity: join=%q canonical=%q", j2, c2)
+	}
+
+	lzTok := buildTestAgora007Token(t, "ch_lz", "080644274", false)
+	if got := extractAgoraAccessToken2UID(lzTok); got != "080644274" {
+		t.Fatalf("expected leading-zero uid preserved, got %q", got)
+	}
+
+	wildTok := buildTestAgora007Token(t, "ch_wild", "", false)
+	j3, _, p3 := resolveOopzRtcJoinIdentity("agora", wildTok, hexUID, "80644274")
+	if j3 != hexUID || p3 != "80644274" {
+		t.Fatalf("unexpected wildcard fallback: join=%q pid=%q", j3, p3)
+	}
+
+	j4, _, p4 := resolveOopzRtcJoinIdentity("trtc", numTok, hexUID, "80644274")
+	if j4 != hexUID || p4 != "80644274" {
+		t.Fatalf("expected TRTC not to override with Agora 007 UID: join=%q pid=%q", j4, p4)
+	}
+
+	if got := extractAgoraAccessToken2UID("007not_valid_base64!!!"); got != "" {
+		t.Fatalf("expected malformed token to return empty, got %q", got)
+	}
+	if got := extractAgoraAccessToken2UID("007" + strings.Repeat("A", 13000)); got != "" {
+		t.Fatalf("expected oversized token to return empty, got %q", got)
 	}
 }

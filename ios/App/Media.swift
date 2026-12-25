@@ -971,11 +971,27 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
         opts.publishMicrophoneTrack = false
         opts.publishCameraTrack = false
 
+        let joinID = ((c.join_user_id?.isEmpty == false) ? c.join_user_id! : c.user_id)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Match desktop agora_iris_loader.h: only use numeric joinChannel for canonical
+        // positive uint32 strings (no leading zeros); leading-zero or >UInt32 strings
+        // are string userAccounts when explicitly signed as such.
+        let canonicalNumericUID: UInt? = {
+            guard !joinID.isEmpty, joinID.first != "0", joinID.allSatisfy(\.isNumber),
+                  let u32 = UInt32(joinID), u32 > 0 else { return nil }
+            return UInt(u32)
+        }()
+
         let rc: Int32
-        if let numericUID = UInt(c.user_id), numericUID > 0 {
+        if let numericUID = canonicalNumericUID {
+            if !c.user_id.isEmpty {
+                agoraUIDToAccount[numericUID] = c.user_id
+                agoraAccountToUID[c.user_id] = numericUID
+            }
             rc = kit.joinChannel(byToken: c.token, channelId: c.channel_id, uid: numericUID, mediaOptions: opts, joinSuccess: nil)
         } else {
-            rc = kit.joinChannel(byToken: c.token, channelId: c.channel_id, userAccount: c.user_id, mediaOptions: opts, joinSuccess: nil)
+            rc = kit.joinChannel(byToken: c.token, channelId: c.channel_id, userAccount: joinID, mediaOptions: opts, joinSuccess: nil)
         }
         guard rc == 0 else {
             kit.delegate = nil

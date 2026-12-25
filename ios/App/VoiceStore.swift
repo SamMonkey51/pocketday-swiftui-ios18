@@ -1197,7 +1197,8 @@ final class VoiceStore: ObservableObject {
                 let expDate = Date(timeIntervalSince1970: TimeInterval(res.expire_at))
                 let ticket = Ticket.makeOopz(user: auth.uid, area: room.room_id, channel: target.id,
                                              provider: res.provider, app: res.app_id, token: res.token,
-                                             rtcRoomID: res.room_id, rtcUserID: res.user_id, pid: res.pid, expireAt: expDate)
+                                             rtcRoomID: res.room_id, rtcUserID: res.user_id, pid: res.pid,
+                                             expireAt: expDate, rtcJoinUserID: res.join_user_id)
                 TicketStore.saveOopzTicket(ticket)
                 refreshLocalTickets()
                 notice = "Oopz「\(target.name)」凭据已缓存（46h 零痕迹）"
@@ -1235,7 +1236,8 @@ final class VoiceStore: ObservableObject {
                     let expDate = Date(timeIntervalSince1970: TimeInterval(res.expire_at))
                     let ticket = Ticket.makeOopz(user: auth.uid, area: room.room_id, channel: target.id,
                                                  provider: res.provider, app: res.app_id, token: res.token,
-                                                 rtcRoomID: res.room_id, rtcUserID: res.user_id, pid: res.pid, expireAt: expDate)
+                                                 rtcRoomID: res.room_id, rtcUserID: res.user_id, pid: res.pid,
+                                                 expireAt: expDate, rtcJoinUserID: res.join_user_id)
                     TicketStore.saveOopzTicket(ticket)
                     succeeded += 1
                     refreshLocalTickets()
@@ -1641,7 +1643,7 @@ final class VoiceStore: ObservableObject {
         do {
             let signRes = try await Signal.oopzScreenSign(auth: auth, optType: "RECEIVE", channelID: ch.id, anchor: member.user_id)
             guard phase == .listening, connectionID == connID else { return }
-            let selfUID = media.resolveAgoraUID(for: credentials?.user_id ?? auth.uid)
+            let selfUID = media.resolveAgoraUID(for: credentials?.join_user_id ?? credentials?.pid ?? credentials?.user_id ?? auth.uid)
             let (token, localUID) = OopzWatchHelper.resolveAgoraExCredentials(
                 sign: signRes.sign,
                 signPid: signRes.sign_pid,
@@ -1818,6 +1820,15 @@ final class VoiceStore: ObservableObject {
         var cachedCredential: Credentials?
         if stealth && password.isEmpty && !forceRefresh {
             if let local = TicketStore.readOopzTicket(user: auth.uid, area: room.room_id, channel: target.id) {
+                var joinID = local.rtc_join_user_id ?? ""
+                var resolvedPID = local.pid ?? auth.uid
+                if joinID.isEmpty, (local.provider ?? "").lowercased() == "agora", local.token.hasPrefix("007") {
+                    let extracted = await Signal.oopzTokenUID(token: local.token)
+                    if !extracted.isEmpty {
+                        joinID = extracted
+                        resolvedPID = extracted
+                    }
+                }
                 cachedCredential = Credentials(
                     session_id: "",
                     channel_id: local.rtc_room_id ?? target.id,
@@ -1825,7 +1836,8 @@ final class VoiceStore: ObservableObject {
                     app_id: local.app_id,
                     token: local.token,
                     provider: local.provider,
-                    pid: local.pid ?? auth.uid,
+                    pid: resolvedPID,
+                    join_user_id: joinID.isEmpty ? nil : joinID,
                     platform: .oopz,
                     channelExited: true,
                     source: "本机 Oopz 46h 缓存 · 零信令",
@@ -1869,7 +1881,8 @@ final class VoiceStore: ObservableObject {
                 let ticket = Ticket.makeOopz(
                     user: auth.uid, area: room.room_id, channel: target.id,
                     provider: res.provider, app: res.app_id, token: res.token,
-                    rtcRoomID: res.room_id, rtcUserID: res.user_id, pid: res.pid, expireAt: expDate
+                    rtcRoomID: res.room_id, rtcUserID: res.user_id, pid: res.pid,
+                    expireAt: expDate, rtcJoinUserID: res.join_user_id
                 )
                 TicketStore.saveOopzTicket(ticket)
                 refreshLocalTickets()
@@ -1883,6 +1896,7 @@ final class VoiceStore: ObservableObject {
                     token: res.token,
                     provider: res.provider,
                     pid: res.pid,
+                    join_user_id: res.join_user_id,
                     platform: .oopz,
                     channelExited: res.channel_exited,
                     source: stealth ? "Oopz 短暂取票 · 已退信令（46h）" : "Oopz 实时 · 信令在线",
@@ -1898,7 +1912,10 @@ final class VoiceStore: ObservableObject {
             }
             registerOopzMemberAliases(from: [target])
             if let pid = resolved.pid, !pid.isEmpty {
-                media.registerAlias(commonID: pid, userID: resolved.user_id)
+                let isLeadingZeroString = pid.count > 1 && pid.first == "0" && pid.allSatisfy(\.isNumber)
+                if !isLeadingZeroString {
+                    media.registerAlias(commonID: pid, userID: resolved.user_id)
+                }
             }
             try media.connect(resolved, invisible: invisible)
             timeout = Task {

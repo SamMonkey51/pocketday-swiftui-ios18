@@ -114,6 +114,7 @@ struct Credentials: Decodable, Sendable {
     let token: String
     var provider: String? = nil
     var pid: String? = nil
+    var join_user_id: String? = nil
     var platform: VoicePlatform = .xhh
     var channelExited: Bool = false
     var source: String? = nil
@@ -128,7 +129,7 @@ struct Credentials: Decodable, Sendable {
     }
 
     init(session_id: String, channel_id: String, user_id: String, app_id: String, token: String,
-         provider: String? = nil, pid: String? = nil, platform: VoicePlatform = .xhh,
+         provider: String? = nil, pid: String? = nil, join_user_id: String? = nil, platform: VoicePlatform = .xhh,
          channelExited: Bool = false, source: String? = nil, expireAt: Date? = nil) {
         self.session_id = session_id
         self.channel_id = channel_id
@@ -137,6 +138,7 @@ struct Credentials: Decodable, Sendable {
         self.token = token
         self.provider = provider
         self.pid = pid
+        self.join_user_id = join_user_id
         self.platform = platform
         self.channelExited = channelExited
         self.source = source
@@ -550,6 +552,7 @@ struct OopzEnterVoiceResult: Decodable, Sendable {
     let app_id: String
     let token: String
     let user_id: String
+    let join_user_id: String?
     let pid: String
     let expire_seconds: Int64
     let expire_at: Int64
@@ -636,6 +639,7 @@ enum Signal {
         var qr: String? = nil
         var uid: String? = nil
         var signature: String? = nil
+        var token: String? = nil
         var device_id: String? = nil
         var stealth: Bool? = nil
         var is_invite: Bool? = nil
@@ -1034,5 +1038,11 @@ enum Signal {
             as: OopzScreenShareSignResult.self
         ) else { throw VoiceError("获取 Oopz 屏幕共享凭据无响应") }
         return value
+    }
+
+    static func oopzTokenUID(token: String) async -> String {
+        guard token.hasPrefix("007") else { return "" }
+        let dict = try? await call(Request(action: "oopz_token_uid", token: token), as: [String: String].self)
+        return dict?["uid"] ?? ""
     }
 }
