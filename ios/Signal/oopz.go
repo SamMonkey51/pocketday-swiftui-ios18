@@ -41,6 +41,8 @@ const (
 	defaultOopzWeb            = "false"
 	defaultOopzCaptchaAppID   = "193162446"
 	defaultOopzExpireSeconds  = int64(165600) // 46 hours
+	maxOopzAreaMemberOffset   = int64(1000000)
+	maxOopzAreaMemberPageSpan = int64(99)
 	maxOopzPasswordBytes      = 190
 	maxOopzCaptchaTicketBytes = 3072
 	maxOopzCaptchaRandBytes   = 256
@@ -598,7 +600,7 @@ func oopzFirstString(obj map[string]any, keys ...string) string {
 	return ""
 }
 
-func oopzFirstInt64(obj map[string]any, fallback int64, keys ...string) int64 {
+func oopzTryFirstInt64(obj map[string]any, keys ...string) (int64, bool) {
 	for _, k := range keys {
 		v, ok := oopzFindCI(obj, k)
 		if !ok || v == nil {
@@ -607,22 +609,29 @@ func oopzFirstInt64(obj map[string]any, fallback int64, keys ...string) int64 {
 		switch x := v.(type) {
 		case json.Number:
 			if n, err := x.Int64(); err == nil {
-				return n
+				return n, true
 			}
 			if f, err := x.Float64(); err == nil {
-				return int64(f)
+				return int64(f), true
 			}
 		case float64:
-			return int64(x)
+			return int64(x), true
 		case int64:
-			return x
+			return x, true
 		case int:
-			return int64(x)
+			return int64(x), true
 		case string:
 			if n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil {
-				return n
+				return n, true
 			}
 		}
+	}
+	return 0, false
+}
+
+func oopzFirstInt64(obj map[string]any, fallback int64, keys ...string) int64 {
+	if v, ok := oopzTryFirstInt64(obj, keys...); ok {
+		return v
 	}
 	return fallback
 }
@@ -1919,11 +1928,17 @@ func fetchOopzAreaMembers(ctx context.Context, auth oopzAuth, areaID string, off
 	if offsetStart < 0 {
 		offsetStart = 0
 	}
-	if offsetEnd < offsetStart {
-		offsetEnd = offsetStart + 99
+	if offsetStart > maxOopzAreaMemberOffset {
+		offsetStart = maxOopzAreaMemberOffset
 	}
-	if offsetEnd-offsetStart > 200 {
-		offsetEnd = offsetStart + 200
+	if offsetEnd < offsetStart {
+		offsetEnd = offsetStart + maxOopzAreaMemberPageSpan
+	}
+	if offsetEnd-offsetStart > maxOopzAreaMemberPageSpan {
+		offsetEnd = offsetStart + maxOopzAreaMemberPageSpan
+	}
+	if offsetEnd > maxOopzAreaMemberOffset+maxOopzAreaMemberPageSpan {
+		offsetEnd = maxOopzAreaMemberOffset + maxOopzAreaMemberPageSpan
 	}
 
 	path := "/area/v3/members?area=" + url.QueryEscape(areaID) +
@@ -2541,6 +2556,16 @@ func fetchOopzChatMessages(ctx context.Context, auth oopzAuth, areaID, channelID
 	return out, nil
 }
 
+func oopzGenerateClientMessageID(nowMS int64) string {
+	if nowMS < 0 {
+		nowMS = 0
+	}
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	suffix := binary.LittleEndian.Uint32(b[:]) % 100000
+	return fmt.Sprintf("%d%05d", nowMS, suffix)
+}
+
 func sendOopzChatMessage(ctx context.Context, auth oopzAuth, areaID, channelID, content, replyID string) (oopzSendChatResult, error) {
 	areaID = strings.TrimSpace(areaID)
 	channelID = strings.TrimSpace(channelID)
@@ -2556,18 +2581,23 @@ func sendOopzChatMessage(ctx context.Context, auth oopzAuth, areaID, channelID, 
 		return oopzSendChatResult{}, errors.New("消息内容过长")
 	}
 	nowMS := time.Now().UnixMilli()
-	payload := map[string]any{
+	// Upstream POST /im/session/v2/sendGimMessage expects {"message": {...}} where
+	// timestamp is a JSON string int64 and clientMessageId is a compact numeric string (<= 18 digits).
+	msg := map[string]any{
 		"area":            areaID,
 		"channel":         channelID,
-		"clientMessageId": oopzGenerateUUIDv4(),
-		"timestamp":       nowMS,
+		"type":            "TEXT",
+		"clientMessageId": oopzGenerateClientMessageID(nowMS),
+		"timestamp":       strconv.FormatInt(nowMS, 10),
 		"content":         content,
 	}
 	if replyID != "" {
-		payload["referenceMessageId"] = replyID
+		msg["referenceMessageId"] = replyID
 	}
-	path := "/im/session/v2/sendGimMessage?a=" + url.QueryEscape(areaID) + "&c=" + url.QueryEscape(channelID)
-	data, _, _, err := requestOopzAPI(ctx, http.MethodPost, path, oopzMarshalCompact(payload), &auth, auth.DeviceID)
+	payload := map[string]any{
+		"message": msg,
+	}
+	data, _, _, err := requestOopzAPI(ctx, http.MethodPost, "/im/session/v2/sendGimMessage", oopzMarshalCompact(payload), &auth, auth.DeviceID)
 	if err != nil {
 		return oopzSendChatResult{}, err
 	}
@@ -2812,26 +2842,52 @@ func enterOopzVoiceChannel(ctx context.Context, auth oopzAuth, areaID, channelID
 		out.PID = out.UserID
 	}
 
-	expSec := oopzFirstInt64(obj, 0, "expireSeconds", "expire_seconds", "expire", "ttl")
-	expAt := oopzFirstInt64(obj, 0, "expireAt", "expire_at", "expireTime")
-	if expAt > 1000000000000 {
+	expSec, hasExpSec := oopzTryFirstInt64(obj, "expireSeconds", "expire_seconds", "expire", "ttl")
+	expAt, hasExpAt := oopzTryFirstInt64(obj, "expireAt", "expire_at", "expireTime")
+	if hasExpAt && expAt > 1000000000000 {
 		expAt /= 1000
 	}
-	if expSec > 1000000000 {
-		if expSec > 1000000000000 {
-			expAt = expSec / 1000
-		} else {
-			expAt = expSec
+	if hasExpSec && expSec > 1000000000 {
+		convertedAt := expSec
+		if convertedAt > 1000000000000 {
+			convertedAt /= 1000
 		}
+		if !hasExpAt || convertedAt < expAt {
+			expAt = convertedAt
+			hasExpAt = true
+		}
+		hasExpSec = false
 		expSec = 0
 	}
-	if expSec > 0 {
-		out.ExpireSeconds = expSec
-		out.ExpireAt = nowSec + expSec
-	} else if expAt > nowSec {
+	switch {
+	case hasExpAt && expAt <= nowSec:
+		// Explicit absolute expiration (including explicit 0) is already expired:
+		// keep expired and do NOT let TTL or the 46h fallback override it.
+		out.ExpireAt = expAt
+		out.ExpireSeconds = 0
+	case hasExpSec && expSec <= 0:
+		// Explicit non-positive relative TTL (including explicit 0): treat as expired.
+		out.ExpireSeconds = 0
+		if expSec < 0 {
+			out.ExpireAt = nowSec + expSec
+		} else {
+			out.ExpireAt = nowSec
+		}
+	case hasExpAt && hasExpSec:
+		ttlExpireAt := nowSec + expSec
+		if ttlExpireAt < expAt {
+			out.ExpireAt = ttlExpireAt
+		} else {
+			out.ExpireAt = expAt
+		}
+		out.ExpireSeconds = out.ExpireAt - nowSec
+	case hasExpAt:
 		out.ExpireAt = expAt
 		out.ExpireSeconds = expAt - nowSec
-	} else {
+	case hasExpSec:
+		out.ExpireSeconds = expSec
+		out.ExpireAt = nowSec + expSec
+	default:
 		out.ExpireSeconds = defaultOopzExpireSeconds
 		out.ExpireAt = nowSec + defaultOopzExpireSeconds
 	}
@@ -2841,6 +2897,9 @@ func enterOopzVoiceChannel(ctx context.Context, auth oopzAuth, areaID, channelID
 	}
 	if out.AppID == "" || out.AppID == "0" || out.Token == "" {
 		return oopzEnterVoiceResult{}, errors.New("Oopz 进入语音频道响应缺少 app_id 或 token")
+	}
+	if out.ExpireAt <= nowSec || out.ExpireSeconds <= 0 {
+		return oopzEnterVoiceResult{}, errors.New("Oopz 进入语音频道返回的 RTC 凭据已过期")
 	}
 	out.JoinUserID, out.UserID, out.PID = resolveOopzRtcJoinIdentity(out.Provider, out.Token, out.UserID, out.PID)
 

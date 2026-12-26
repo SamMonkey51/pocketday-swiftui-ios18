@@ -218,7 +218,7 @@ private final class AgoraMainProxy: NSObject, AgoraRtcEngineDelegate {
                    state: AgoraVideoRemoteState, reason: AgoraVideoRemoteReason, elapsed: Int) {
         let tok = token
         DispatchQueue.main.async { [weak owner] in
-            owner?.handleAgoraRemoteVideoState(engine: engine, token: tok, uid: uid, state: state)
+            owner?.handleAgoraRemoteVideoState(engine: engine, token: tok, uid: uid, state: state, reason: reason)
         }
     }
 
@@ -359,12 +359,18 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
     private var agoraMainProxy: AgoraMainProxy?
     private var agoraMainChannel = ""
     private var agoraLocalAccount = ""
+    private var agoraMainLocalUID: UInt = 0
     private var agoraUIDToAccount: [UInt: String] = [:]
     private var agoraAccountToUID: [String: UInt] = [:]
     private var agoraWatchConn: AgoraRtcConnection?
     private var agoraWatchProxy: AgoraWatchProxy?
+    private var agoraWatchLocalUID: UInt = 0
     private var agoraWatchAnchorUID: UInt = 0
+    private var agoraWatchExpectedPublisher = ""
+    private var agoraWatchVideoCandidates: Set<UInt> = []
     private var agoraWatchRemoteUID: UInt = 0
+    private var agoraWatchRemoteVerified = false
+    private var agoraWatchHadStream = false
     private var agoraWatchVideoReceived = false
     private var agoraWatchExJoined = false
     private var agoraMainWatchUID: UInt = 0
@@ -953,7 +959,10 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
         kit.enableAudio()
         kit.setRecordingAudioFrameParametersWithSampleRate(48000, channel: 1, mode: .readOnly, samplesPerCall: 960)
         kit.setChannelProfile(.liveBroadcasting)
-        kit.setClientRole(.broadcaster)
+        // Join as Audience with Ultra-Low Latency so stealth listening receives all remote
+        // audio/video without emitting onUserJoined to peers (mirrors desktop agora_iris_loader.h).
+        // microphone(true) promotes to Broadcaster; microphone(false) demotes back to Audience.
+        kit.setClientRole(.audience)
         kit.setAudioScenario(.gameStreaming)
         applyOopzAudioQuality()
         applyAgoraOopzAudioProcessing()
@@ -965,7 +974,8 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
 
         let opts = AgoraRtcChannelMediaOptions()
         opts.channelProfile = .liveBroadcasting
-        opts.clientRoleType = .broadcaster
+        opts.clientRoleType = .audience
+        opts.audienceLatencyLevel = .ultraLowLatency
         opts.autoSubscribeAudio = true
         opts.autoSubscribeVideo = true
         opts.publishMicrophoneTrack = false
@@ -985,12 +995,14 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
 
         let rc: Int32
         if let numericUID = canonicalNumericUID {
+            agoraMainLocalUID = numericUID
             if !c.user_id.isEmpty {
                 agoraUIDToAccount[numericUID] = c.user_id
                 agoraAccountToUID[c.user_id] = numericUID
             }
             rc = kit.joinChannel(byToken: c.token, channelId: c.channel_id, uid: numericUID, mediaOptions: opts, joinSuccess: nil)
         } else {
+            agoraMainLocalUID = 0
             rc = kit.joinChannel(byToken: c.token, channelId: c.channel_id, userAccount: joinID, mediaOptions: opts, joinSuccess: nil)
         }
         guard rc == 0 else {
@@ -1518,10 +1530,12 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
                 applyAgoraOopzAudioProcessing()
                 agoraEngine.adjustRecordingSignalVolume(Int(micGain))
                 agoraEngine.setAudioFrameDelegate(self)
+                agoraEngine.setClientRole(.broadcaster)
                 agoraEngine.enableLocalAudio(true)
                 micActive = true
                 let publishImmediately = (voiceMode == .freeTalk && !voiceGateEnabled)
                 let opts = AgoraRtcChannelMediaOptions()
+                opts.clientRoleType = .broadcaster
                 opts.publishMicrophoneTrack = true
                 agoraEngine.muteLocalAudioStream(!publishImmediately)
                 _ = agoraEngine.updateChannel(with: opts)
@@ -1532,10 +1546,13 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
                 setLocalLevel(-100, linear: 0, vad: false)
                 resetRawMicAccumulators()
                 agoraEngine.setAudioFrameDelegate(nil)
-                let opts = AgoraRtcChannelMediaOptions()
-                opts.publishMicrophoneTrack = false
                 agoraEngine.muteLocalAudioStream(true)
+                let opts = AgoraRtcChannelMediaOptions()
+                opts.clientRoleType = .audience
+                opts.audienceLatencyLevel = .ultraLowLatency
+                opts.publishMicrophoneTrack = false
                 _ = agoraEngine.updateChannel(with: opts)
+                agoraEngine.setClientRole(.audience)
                 agoraEngine.enableLocalAudio(false)
             }
 
@@ -1784,15 +1801,99 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
         }
         agoraWatchConn = nil
         agoraWatchProxy = nil
+        agoraWatchLocalUID = 0
         agoraWatchAnchorUID = 0
+        agoraWatchExpectedPublisher = ""
+        agoraWatchVideoCandidates.removeAll()
         agoraWatchRemoteUID = 0
+        agoraWatchRemoteVerified = false
+        agoraWatchHadStream = false
         agoraWatchVideoReceived = false
         agoraWatchExJoined = false
         agoraMainWatchUID = 0
         canvasBoundInWindow = false
     }
 
-    private func selectAgoraMain(_ stream: String?, gen: UInt64) {
+    private func isLocalAgoraUID(_ uid: UInt) -> Bool {
+        guard uid != 0 else { return true }
+        if agoraMainLocalUID != 0 && uid == agoraMainLocalUID { return true }
+        if agoraWatchLocalUID != 0 && uid == agoraWatchLocalUID { return true }
+        return false
+    }
+
+    private func resolveAgoraWatchUID(conn: AgoraRtcConnection) {
+        guard agoraWatchExJoined, !agoraWatchVideoCandidates.isEmpty else { return }
+        let expectedAcct = agoraWatchExpectedPublisher
+        var bestUID: UInt = 0
+        var bestVerified = false
+
+        // 1. Exact match with voice CommonId hint (if that UID is actually publishing video).
+        if agoraWatchAnchorUID != 0 &&
+            !isLocalAgoraUID(agoraWatchAnchorUID) &&
+            agoraWatchVideoCandidates.contains(agoraWatchAnchorUID) {
+            bestUID = agoraWatchAnchorUID
+            bestVerified = true
+        }
+
+        // 2. Account-map verified match (handles late didUpdatedUserInfo arrivals).
+        if !bestVerified && !expectedAcct.isEmpty {
+            for cand in agoraWatchVideoCandidates where !isLocalAgoraUID(cand) {
+                if agoraUIDToAccount[cand] == expectedAcct {
+                    bestUID = cand
+                    bestVerified = true
+                    break
+                }
+            }
+        }
+
+        // 3. Fallback to a UNIQUE unmapped screen-publishing UID (Oopz sharers publish screen video
+        //    via joinChannelEx using a separate numeric screen UID on the SAME channelId as the voice room).
+        //    Only adopt when there is a UNIQUE eligible candidate and this watch session has not already
+        //    locked onto a stream, so multi-publisher rooms never display the wrong presenter and stopping
+        //    one stream never silently switches to another presenter.
+        let dedicatedChannel = conn.channelId != agoraMainChannel
+        let isEligibleFallback: (UInt) -> Bool = { cand in
+            guard !self.isLocalAgoraUID(cand) else { return false }
+            if dedicatedChannel { return true }
+            if let mapped = self.agoraUIDToAccount[cand], !expectedAcct.isEmpty, mapped != expectedAcct {
+                return false
+            }
+            return true
+        }
+
+        if bestUID == 0 {
+            if agoraWatchRemoteUID != 0 &&
+                agoraWatchVideoCandidates.contains(agoraWatchRemoteUID) &&
+                isEligibleFallback(agoraWatchRemoteUID) {
+                bestUID = agoraWatchRemoteUID
+                bestVerified = agoraWatchRemoteVerified
+            } else if !agoraWatchHadStream && !agoraWatchVideoReceived && !agoraWatchRemoteVerified {
+                var uniqueCand: UInt = 0
+                var eligibleCount = 0
+                for cand in agoraWatchVideoCandidates where isEligibleFallback(cand) {
+                    uniqueCand = cand
+                    eligibleCount += 1
+                    if eligibleCount > 1 { break }
+                }
+                if eligibleCount == 1 {
+                    bestUID = uniqueCand
+                    bestVerified = false
+                }
+            }
+        }
+
+        if bestUID != 0 && (bestUID != agoraWatchRemoteUID || (bestVerified && !agoraWatchRemoteVerified)) {
+            let uidChanged = bestUID != agoraWatchRemoteUID
+            agoraWatchRemoteVerified = bestVerified
+            if bestVerified { agoraWatchHadStream = true }
+            if uidChanged {
+                agoraWatchVideoReceived = false
+                bindAgoraExRemoteVideo(uid: bestUID, conn: conn)
+            }
+        }
+    }
+
+    private func selectAgoraMain(_ stream: String?, gen: UInt64, statusText: String? = nil) {
         stopAgoraWatchInternal()
         selected = nil
         videoStatusText = nil
@@ -1812,7 +1913,7 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
         agoraEngine.muteRemoteVideoStream(targetUID, mute: false)
         agoraMainWatchUID = targetUID
         selected = stream
-        videoStatusText = "正在接收 Oopz 共享画面..."
+        videoStatusText = statusText ?? "正在接收 Oopz 共享画面..."
         let canvas = AgoraRtcVideoCanvas()
         canvas.uid = targetUID
         canvas.view = surface
@@ -1840,7 +1941,12 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
 
         screens[streamID] = publisher
         selected = streamID
+        agoraWatchLocalUID = localUID
         agoraWatchAnchorUID = anchorUID
+        agoraWatchExpectedPublisher = publisher
+        agoraWatchVideoCandidates = []
+        agoraWatchRemoteVerified = false
+        agoraWatchHadStream = false
         agoraWatchVideoReceived = false
         videoStatusText = "正在连接 Oopz 共享通道..."
         enableAgoraVideoForWatch(agoraEngine)
@@ -1849,26 +1955,19 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
         conn.channelId = roomID
         conn.localUid = localUID
 
-        let adoptVideoUID: (UInt, Bool) -> Void = { [weak self] uid, markDecoded in
+        let handleVideoCandidate: (UInt, Bool) -> Void = { [weak self] uid, markDecoded in
             guard let self, self.selectGeneration == gen, self.agoraWatchExJoined else { return }
-            guard uid != 0, uid != localUID else { return }
-            // Oopz screen-share Ex senders join with a random numeric UID (often distinct from their voice commonID)
-            // and may share the same channelId as the main voice room. Always adopt the real video sender UID
-            // before any video has decoded, or whenever it matches the active remote UID / dedicated screen room.
-            let shouldAdopt = !self.agoraWatchVideoReceived ||
-                self.agoraWatchRemoteUID == 0 ||
-                self.agoraWatchRemoteUID == uid ||
-                roomID != self.agoraMainChannel
-            if shouldAdopt {
-                self.bindAgoraExRemoteVideo(uid: uid, conn: conn)
-                if markDecoded {
-                    self.agoraWatchVideoReceived = true
-                    self.firstFrameTimer?.cancel()
-                    self.firstFrameTimer = nil
-                    if self.videoStatusText != nil {
-                        self.videoStatusText = nil
-                        self.changed()
-                    }
+            guard !self.isLocalAgoraUID(uid) else { return }
+            self.agoraWatchVideoCandidates.insert(uid)
+            self.resolveAgoraWatchUID(conn: conn)
+            if markDecoded && self.agoraWatchRemoteUID == uid {
+                self.agoraWatchVideoReceived = true
+                self.agoraWatchHadStream = true
+                self.firstFrameTimer?.cancel()
+                self.firstFrameTimer = nil
+                if self.videoStatusText != nil {
+                    self.videoStatusText = nil
+                    self.changed()
                 }
             }
         }
@@ -1884,46 +1983,73 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
                 }
             }
         }
-        proxy.onUserJoined = { [weak self] uid in
-            DispatchQueue.main.async {
-                guard let self, self.selectGeneration == gen, self.agoraWatchExJoined else { return }
-                if self.agoraWatchRemoteUID == 0 && uid != localUID && roomID != self.agoraMainChannel {
-                    self.bindAgoraExRemoteVideo(uid: uid, conn: conn)
-                }
-            }
-        }
+        // Presenter selection is driven strictly by resolveAgoraWatchUID on video publication
+        // (onRemoteVideoState / onFirstRemoteVideoDecoded), never by arbitrary onUserJoined arrival order.
+        proxy.onUserJoined = nil
         proxy.onUserOffline = { [weak self] uid in
             DispatchQueue.main.async {
                 guard let self, self.selectGeneration == gen, self.agoraWatchExJoined else { return }
+                self.agoraWatchVideoCandidates.remove(uid)
                 if self.agoraWatchRemoteUID == uid {
+                    if let engine = self.agoraEngine {
+                        let clear = AgoraRtcVideoCanvas()
+                        clear.uid = uid
+                        clear.view = nil
+                        engine.setupRemoteVideoEx(clear, connection: conn)
+                    }
                     self.agoraWatchRemoteUID = 0
+                    self.agoraWatchRemoteVerified = false
                     self.agoraWatchVideoReceived = false
-                    self.videoStatusText = "等待对方恢复共享画面..."
-                    self.changed()
+                    self.resolveAgoraWatchUID(conn: conn)
+                    if self.agoraWatchRemoteUID == 0 {
+                        self.videoStatusText = "等待对方恢复共享画面..."
+                        self.changed()
+                    }
                 }
             }
         }
-        proxy.onRemoteVideoState = { [weak self] uid, state, _ in
+        proxy.onRemoteVideoState = { [weak self] uid, state, reason in
             DispatchQueue.main.async {
                 guard let self, self.selectGeneration == gen, self.agoraWatchExJoined else { return }
-                guard uid != localUID else { return }
+                guard !self.isLocalAgoraUID(uid) else { return }
                 if state == .starting || state == .decoding {
-                    adoptVideoUID(uid, state == .decoding)
+                    handleVideoCandidate(uid, state == .decoding)
                 } else if state == .failed && (self.agoraWatchRemoteUID == 0 || self.agoraWatchRemoteUID == uid) {
                     self.videoStatusText = "Oopz 共享画面接收异常，可点击重连"
                     self.changed()
-                } else if state == .stopped && self.agoraWatchRemoteUID == uid {
-                    self.agoraWatchVideoReceived = false
-                    self.videoStatusText = "对方已暂停共享画面"
-                    self.changed()
+                } else if state == .stopped {
+                    // Agora v4 REMOTE_VIDEO_STATE_REASON_LOCAL_MUTED == 3 (5 is REMOTE_MUTED).
+                    if reason.rawValue == 3 {
+                        if self.agoraWatchRemoteUID == uid {
+                            self.agoraWatchVideoReceived = false
+                        }
+                    } else {
+                        self.agoraWatchVideoCandidates.remove(uid)
+                        if self.agoraWatchRemoteUID == uid {
+                            if let engine = self.agoraEngine {
+                                let clear = AgoraRtcVideoCanvas()
+                                clear.uid = uid
+                                clear.view = nil
+                                engine.setupRemoteVideoEx(clear, connection: conn)
+                            }
+                            self.agoraWatchRemoteUID = 0
+                            self.agoraWatchRemoteVerified = false
+                            self.agoraWatchVideoReceived = false
+                            self.resolveAgoraWatchUID(conn: conn)
+                            if self.agoraWatchRemoteUID == 0 {
+                                self.videoStatusText = "对方已暂停共享画面"
+                                self.changed()
+                            }
+                        }
+                    }
                 }
             }
         }
         proxy.onFirstRemoteVideoDecoded = { uid in
-            DispatchQueue.main.async { adoptVideoUID(uid, true) }
+            DispatchQueue.main.async { handleVideoCandidate(uid, true) }
         }
         proxy.onFirstRemoteVideoFrame = { uid in
-            DispatchQueue.main.async { adoptVideoUID(uid, true) }
+            DispatchQueue.main.async { handleVideoCandidate(uid, true) }
         }
         proxy.onConnectionChanged = { [weak self] state, _ in
             DispatchQueue.main.async {
@@ -1948,6 +2074,7 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
         let opts = AgoraRtcChannelMediaOptions()
         opts.channelProfile = .liveBroadcasting
         opts.clientRoleType = .audience
+        opts.audienceLatencyLevel = .ultraLowLatency
         opts.autoSubscribeVideo = true
         opts.autoSubscribeAudio = sharedSound && (roomID != agoraMainChannel)
         opts.publishMicrophoneTrack = false
@@ -1959,11 +2086,22 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
             agoraWatchProxy = proxy
             agoraWatchExJoined = true
             agoraEngine.muteAllRemoteVideoStreamsEx(false, connection: conn)
-            if anchorUID > 0 {
-                bindAgoraExRemoteVideo(uid: anchorUID, conn: conn)
-            }
             let timer = DispatchWorkItem { [weak self] in
                 guard let self, self.selectGeneration == gen, self.selected == streamID else { return }
+                if !self.agoraWatchVideoReceived && roomID == self.agoraMainChannel {
+                    let directKey = self.screens.first(where: {
+                        !$0.key.hasPrefix("oopz-watch:") &&
+                        ($0.value == publisher || (anchorUID > 0 && $0.key == String(anchorUID)))
+                    })?.key
+                    if let fallbackKey = directKey ?? (anchorUID > 0 ? String(anchorUID) : nil) {
+                        self.screens.removeValue(forKey: streamID)
+                        if self.screens[fallbackKey] == nil {
+                            self.screens[fallbackKey] = publisher
+                        }
+                        self.selectAgoraMain(fallbackKey, gen: gen, statusText: "Ex 首帧超时，正在尝试主频道直连...")
+                        return
+                    }
+                }
                 if self.videoStatusText != nil {
                     self.videoStatusText = "尚未收到画面，可点击「重连画面」重试"
                     self.changed()
@@ -2115,6 +2253,7 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
         agoraMainProxy = nil
         agoraMainChannel = ""
         agoraLocalAccount = ""
+        agoraMainLocalUID = 0
         agoraUIDToAccount.removeAll()
         agoraAccountToUID.removeAll()
 
@@ -2525,6 +2664,7 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
 
     fileprivate func handleAgoraDidJoin(engine: AgoraRtcEngineKit, token: UUID, channel: String, uid: UInt) {
         guard sessionToken == token, agoraEngine === engine else { return }
+        agoraMainLocalUID = uid
         if !agoraLocalAccount.isEmpty {
             agoraUIDToAccount[uid] = agoraLocalAccount
             agoraAccountToUID[agoraLocalAccount] = uid
@@ -2579,6 +2719,9 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
         guard sessionToken == token, agoraEngine === engine else { return }
         agoraUIDToAccount[uid] = account
         agoraAccountToUID[account] = uid
+        if !agoraLocalAccount.isEmpty && account == agoraLocalAccount {
+            agoraMainLocalUID = uid
+        }
         let numKey = String(uid)
         if let pending = userVolumes[account] ?? userVolumes[numKey] {
             applyPerUserVolume(userID: account, commonID: numKey, volume: pending)
@@ -2586,6 +2729,9 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
         if screens[numKey] == numKey {
             screens[numKey] = account
             changed()
+        }
+        if agoraWatchExJoined, let conn = agoraWatchConn {
+            resolveAgoraWatchUID(conn: conn)
         }
     }
 
@@ -2603,7 +2749,8 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
         changed()
     }
 
-    fileprivate func handleAgoraRemoteVideoState(engine: AgoraRtcEngineKit, token: UUID, uid: UInt, state: AgoraVideoRemoteState) {
+    fileprivate func handleAgoraRemoteVideoState(engine: AgoraRtcEngineKit, token: UUID, uid: UInt,
+                                                 state: AgoraVideoRemoteState, reason: AgoraVideoRemoteReason) {
         guard sessionToken == token, agoraEngine === engine else { return }
         let numKey = String(uid)
         var publisher = agoraUIDToAccount[uid] ?? numKey
@@ -2622,6 +2769,11 @@ final class Media: NSObject, VDVolcCppClientDelegate, AgoraAudioFrameDelegate, T
             }
             changed()
         } else if state == .stopped {
+            // Agora v4 REMOTE_VIDEO_STATE_REASON_LOCAL_MUTED == 3: ignore local mute so the sharer
+            // stays listed and active watch is not dropped.
+            if reason.rawValue == 3 {
+                return
+            }
             screens.removeValue(forKey: numKey)
             if agoraMainWatchUID == uid {
                 select(nil)

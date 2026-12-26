@@ -116,6 +116,34 @@ func TestOopzFlowEndToEnd(t *testing.T) {
 		case "/im/session/v2/messageBefore":
 			_, _ = w.Write([]byte(`{"code":"0","data":{"messages":[{"messageId":"m-1","person":"oopz-u9","content":"开黑啦","timestamp":1700000000000},{"messageId":"m-2","person":"oopz-u2","content":"来了","referenceMessageId":"m-1","timestamp":1700000005000}]}}`))
 		case "/im/session/v2/sendGimMessage":
+			if r.URL.RawQuery != "" {
+				t.Errorf("sendGimMessage should not have query string, got %q", r.URL.RawQuery)
+			}
+			var reqBody map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+				t.Errorf("failed to decode sendGimMessage body: %v", err)
+			}
+			msgObj, ok := reqBody["message"].(map[string]any)
+			if !ok {
+				t.Errorf("sendGimMessage body missing message wrapper: %+v", reqBody)
+			} else {
+				if msgObj["type"] != "TEXT" || msgObj["area"] != "area-1" || msgObj["channel"] != "ch-t1" {
+					t.Errorf("unexpected sendGimMessage message fields: %+v", msgObj)
+				}
+				if tsStr, ok := msgObj["timestamp"].(string); !ok || len(tsStr) < 12 {
+					t.Errorf("expected string timestamp in sendGimMessage, got %#v", msgObj["timestamp"])
+				}
+				cid, _ := msgObj["clientMessageId"].(string)
+				if len(cid) == 0 || len(cid) > 18 {
+					t.Errorf("expected compact numeric clientMessageId (<=18 digits), got %q", cid)
+				}
+				for i := 0; i < len(cid); i++ {
+					if cid[i] < '0' || cid[i] > '9' {
+						t.Errorf("expected all-digit clientMessageId, got %q", cid)
+						break
+					}
+				}
+			}
 			_, _ = w.Write([]byte(`{"code":"0","data":{"messageId":"m-3","timestamp":1700000010000}}`))
 		case "/im/session/v1/recallGim":
 			_, _ = w.Write([]byte(`{"code":"0","data":{}}`))
@@ -383,5 +411,54 @@ func TestOopzAgoraAccessToken2UIDAndJoinIdentity(t *testing.T) {
 	}
 	if got := extractAgoraAccessToken2UID("007" + strings.Repeat("A", 13000)); got != "" {
 		t.Fatalf("expected oversized token to return empty, got %q", got)
+	}
+}
+
+func TestOopzEnterVoiceRejectsExpiredCredentialsAndCompensatesQuit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "explicit_expired_at",
+			body: `{"code":"0","data":{"roomId":"r1","supplier":"AGORA","agoraAppId":"ag_1","agoraSign":"007tok","userId":"u1","expireAt":1000}}`,
+		},
+		{
+			name: "explicit_zero_expire_seconds",
+			body: `{"code":"0","data":{"roomId":"r1","supplier":"AGORA","agoraAppId":"ag_1","agoraSign":"007tok","userId":"u1","expireSeconds":0}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			quitCalled := false
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/area/v2/channel/enter":
+					_, _ = w.Write([]byte(tc.body))
+				case "/client/v1/area/v1/member/v1/quitChannel":
+					quitCalled = true
+					_, _ = w.Write([]byte(`{"code":"0","data":{}}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			prevBase := oopzGatewayBase
+			oopzGatewayBase = srv.URL
+			oopzSignMethod.Store(0)
+			defer func() {
+				oopzGatewayBase = prevBase
+				oopzSignMethod.Store(0)
+			}()
+
+			auth := oopzAuth{UID: "u1", Signature: "sig-1", DeviceID: "dev-1"}
+			if _, err := enterOopzVoiceChannel(context.Background(), auth, "area-1", "ch-1", "", false); err == nil {
+				t.Fatalf("expected expired credentials error for %s", tc.name)
+			}
+			if !quitCalled {
+				t.Fatalf("expected compensating quitChannel to be called for %s", tc.name)
+			}
+		})
 	}
 }
